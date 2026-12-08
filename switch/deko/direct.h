@@ -10,12 +10,16 @@
 #pragma once
 
 #include <cstddef>
+#include <memory> // RL-NX: Asset accounting attaches to native allocation lifetime.
+#include <array> // RL-NX: Five native constant offsets.
 #include <cstdint>
 #include <webgpu/webgpu.h>
 
 extern "C" {
 void aurora_set_direct_renderer(bool on);
 bool aurora_direct_renderer(void);
+void aurora_set_native_cache(bool on); // RL-NX: Consecutive native GX object reuse.
+bool aurora_native_cache(void); // RL-NX:
 }
 
 namespace kd::direct {
@@ -38,8 +42,13 @@ struct PassDesc {
 struct GxDraw {
   WGPURenderPipeline main = nullptr;
   WGPURenderPipeline prepass = nullptr;
-  WGPUBindGroup textures = nullptr;  // null: keep the texture group bound before (as gx::render)
+  WGPUBindGroup textures = nullptr;
+  bool bindTextures = false; // RL-NX: Explicit replacement, even for a null group.
   uint32_t uniformOffset = 0;
+  WGPUBindGroup storageOverride = nullptr; // RL-NX: Persistent native vertex/array buffers.
+  WGPUBuffer indexOverride = nullptr; // RL-NX: Persistent native index buffer.
+  bool sceneConstants = false; // RL-NX (Stage79): Native ready packet variant.
+  std::array<uint32_t,5> constantOffsets{};
   uint64_t indexOffset = 0;
   const void* immediates = nullptr;
   uint32_t immediateBytes = 0;
@@ -60,11 +69,15 @@ struct ClearDraw {
 // group, and the index buffer.
 struct PassResources {
   WGPUBindGroup staticGroup = nullptr;
+  WGPUBindGroup sceneTransientGroup = nullptr; // RL-NX (Stage94): Bindings 0:0, 0:1, 0:2 for transient scene draws.
   WGPUBindGroup uniformGroup = nullptr;
+  WGPUBindGroup sceneConstantGroup = nullptr; // RL-NX: Same frame storage, distinct schema.
   WGPUBindGroup emptyTextures = nullptr;
   WGPUBuffer indexBuffer = nullptr;
 };
 
+// RL-NX: Owner-only creation boundary; attach before publishing any immutable buffer version.
+void retain_buffer_lifetime(WGPUBuffer buffer, std::shared_ptr<const void> lifetime);
 void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassResources& res);
 void set_viewport(float x, float y, float w, float h, float minDepth, float maxDepth);
 void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h);

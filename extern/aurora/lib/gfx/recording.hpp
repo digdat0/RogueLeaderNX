@@ -1,6 +1,8 @@
 #pragma once
 
 #include "types.hpp"
+#include "../gx/native_constants.hpp" // RL-NX: Explicit batch output reservations.
+#include "uniform_writer.hpp" // RL-NX: bounded frame writer.
 #include "../imgui.hpp"
 
 #include <cstddef>
@@ -44,7 +46,15 @@ namespace aurora::gfx::readback {
 struct Job;
 }
 
+namespace aurora::gx { struct SceneDrawData; } // RL-NX: Leased immutable native packet.
 namespace aurora::gfx {
+// RL-NX: Reserve serially on the coordinator; workers only fill these disjoint stable spans.
+bool reserve_scene_constants(const gx::scene::ConstantLayout& layout, std::array<Range,5>& ranges, std::array<gx::scene::ConstantSpan,5>& spans);
+// RL-NX (Stage81): Atomic preflight for only missing constant blocks and view fog LUTs.
+uint64_t scene_recording_id()noexcept;
+bool reserve_scene_blocks(std::span<const uint32_t> sizes,std::span<const uint32_t> storageSizes,std::vector<Range>& ranges,std::vector<gx::scene::ConstantSpan>& spans,std::vector<Range>& storageRanges,std::vector<gx::scene::ConstantSpan>& storageSpans);
+bool validate_scene_batch(std::span<const gx::SceneDrawData> batch);
+bool push_scene_batch(std::unique_ptr<std::vector<gx::SceneDrawData>> batch); // RL-NX: Coordinator transfers ownership once.
 struct ColorPassDescriptor {
   const char* label = nullptr;
   wgpu::TextureView colorView;
@@ -91,6 +101,9 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
 }
 Range push_uniform(const uint8_t* data, size_t length);
+// RL-NX: Synchronously fill a borrowed aligned frame span; callback must not mutate frame storage elsewhere.
+using UniformFill = void (*)(UniformWriter&, const void*) noexcept;
+bool try_fill_uniform(size_t capacity, UniformFill fill, const void* context, Range& range);
 template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));

@@ -5,6 +5,7 @@
 namespace aurora::gfx {
 
 BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor);
+bool touch_bind_group(BindGroupRef id); // RL-NX: Stage69 validate/touch a prepared resource lease.
 wgpu::BindGroup find_bind_group(BindGroupRef id);
 wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor);
 

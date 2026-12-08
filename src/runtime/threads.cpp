@@ -29,6 +29,8 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "table.h"
+#include "terrain_timing.h" // RL-NX: active-fiber elapsed clock.
+#include "perfmon.h" // RL-NX: physical system counter.
 
 // A fresh fiber starts here: rbx = the fiber, r12 = its entry function (initJb below);
 // AArch64: x19 and x20.
@@ -84,6 +86,7 @@ struct HostFiber {
     bool used = false;
     u32 bootEntry = 0;   // the boot fiber: the DOL's entry point (no OSContext)
     Ctx ctx{};
+    TerrainClock terrainClock{}; // RL-NX: no heap, no guest architectural state.
     u32 resumeCtx = 0;   // set by whoever switches to this fiber
     int id = 0;
 };
@@ -146,9 +149,13 @@ void setTebStack(void* base, void* limit, void* dealloc) {
 
 // Continues `to` where it was; returns when someone switches back to the caller (whose place
 // goes to *fromJb).
-void switchStack(JmpBuf* fromJb, HostFiber* to) {
+void switchStack(JmpBuf* fromJb, HostFiber* to, HostFiber* from) { // RL-NX: explicit clock owner.
     if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     if (rt_setjmp(fromJb) == 0) {
+        // RL-NX: Pause the outgoing fiber and resume only the destination clock.
+        const auto now=rlPmTick();
+        if(from)from->terrainClock.pause(now);
+        to->terrainClock.resume(now);
         setTebStack(to->hi, to->lo, to->lo);
         rt_longjmp(&to->jb, 1);
     }
@@ -156,6 +163,7 @@ void switchStack(JmpBuf* fromJb, HostFiber* to) {
 void switchToRoot(JmpBuf* fromJb) {
     if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     if (rt_setjmp(fromJb) == 0) {
+        s_cur->terrainClock.pause(rlPmTick()); // RL-NX: exclude root and other-fiber elapsed time.
         setTebStack(s_root.base, s_root.limit, s_root.dealloc);
         rt_longjmp(&s_root.jb, 1);
     }
@@ -240,7 +248,7 @@ HostFiber* newFiber() {
     HostFiber* me = s_cur;
     f->resumeCtx = ctx;
     s_cur = f;
-    switchStack(&me->jb, f);
+    switchStack(&me->jb, f, me); // RL-NX: serial guest transfer.
     // Someone switched back to us: resume the context they asked for.
     s_cur = me;
     resumeLocal(me->resumeCtx);
@@ -265,6 +273,9 @@ HostFiber* newFiber() {
 }
 
 }  // namespace
+// RL-NX: Called only from an executing guest terrain wrapper, whose Ctx owns this fiber.
+TerrainClock& terrainFiberClock(Ctx& c){return static_cast<HostFiber*>(c.fiber)->terrainClock;}
+
 
 Ctx& curCtx() { return s_cur->ctx; }
 
@@ -310,7 +321,7 @@ void threadsRun(u32 entry) {
     f->bootEntry = entry;
     initJb(f);
     for (;;) {
-        switchStack(&s_root.jb, s_cur);
+        switchStack(&s_root.jb, s_cur, nullptr); // RL-NX: root is not measured.
         if (void (*fn)() = s_rootFn) {
             s_rootFn = nullptr;
             fn();
@@ -344,6 +355,15 @@ void ctxResumed(Ctx& c) {
     for (int i = 13; i < 32; i++) c.r[i] = rd32(ctx + kGpr + 4 * i);
     c.r[3] = rd32(ctx + kGpr + 12);
     c.r[4] = rd32(ctx + kGpr + 16);
+    // RL-NX (Stage 15): SDA CONST - the gen reads r2 / r13 as constants; a context with other values would run wrong
+    if ((g_sdaConst[0] && c.r[2] != g_sdaConst[0]) || (g_sdaConst[1] && c.r[13] != g_sdaConst[1])) [[unlikely]] {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            logf("ctx", "SDA CONST: context %08X has r2 %08X r13 %08X, the gen assumes %08X %08X (regenerate with R2RECOMP_SDACONST=0)",
+                 ctx, c.r[2], c.r[13], g_sdaConst[0], g_sdaConst[1]);
+        }
+    }
     c.mtcrf(0xFF, rd32(ctx + kCr));
     c.lr = rd32(ctx + kLr);
     c.ctr = rd32(ctx + kCtr);
@@ -435,6 +455,11 @@ void safepoint(Ctx& c, u32 pc) {
     // (illegal instruction 00000000 at 7FC4xxxx/7FCExxxx after ~20 probes). g_irqPending stays set, so the
     // live run handles all of it at its next safepoint.
     if (g_oracleIo) [[unlikely]] return oracleSafepoint();
+    // RL-NX (Stage105): f_7FD462B4 checks inFlightFrames (0x7FE0C418+0x258) > 0 at L_7FD46408 without
+    // OSDisableInterrupts() and loops back to L_7FD46400 -> OSSleepThread(0x7FE0C6F4). Delivering PE_FINISH
+    // at this back-edge safepoint decrements inFlightFrames to 0 and calls OSWakeupThread on an empty queue,
+    // causing L_7FD46400 to sleep forever on level transitions. Defer delivery into OSSleepThread/idleWait.
+    if (pc == 0x7FD46400u) [[unlikely]] return;
     g_safepoints++;
 #if defined(__SWITCH__)
     // RL-NX (Stage 3): the stack accessors (ctx.h rd32S...) assume r1 is in cached MEM1; say so once if it is not

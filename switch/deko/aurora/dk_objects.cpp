@@ -17,6 +17,7 @@ std::recursive_mutex &kartpad_deko_object_mutex();
 extern "C" {
 void kartpad_deko_group_create(WGPUBindGroup, const WGPUBindGroupDescriptor*);
 void kartpad_deko_group_ref(WGPUBindGroup, int);
+void kartpad_deko_group_destroy(WGPUBindGroup); // RL-NX (Stage101)
 WGPUTexture __real_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescriptor const* descriptor);
 void __real_wgpuTextureAddRef(WGPUTexture texture);
 void __real_wgpuTextureRelease(WGPUTexture texture);
@@ -52,6 +53,11 @@ ShadowMap<View> g_views;
 ShadowMap<Samp> g_samplers;
 ShadowMap<BindGroup> g_bindGroups;
 ObjectStats g_stats;  // under g_mutex
+// RL-NX (Stage101): Per-type erase epochs invalidate thread-local caches on any object destruction.
+std::atomic<uint64_t> g_texEpoch{1};
+std::atomic<uint64_t> g_viewEpoch{1};
+std::atomic<uint64_t> g_sampEpoch{1};
+std::atomic<uint64_t> g_bgEpoch{1};
 
 // descriptor slots of released views, retired by the render worker
 std::mutex g_slotMutex;
@@ -68,6 +74,27 @@ template <class T> T* find(ShadowMap<T>& map, const void* h) {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = map.find(h);
     return it == map.end() ? nullptr : it->second;
+}
+// RL-NX (Stage101): Lock-free 64-entry TLS direct-mapped lookup for callers holding a live reference.
+// Safe because caller owns a live ref (so h cannot be freed concurrently) and any erase bumps epoch.
+template <class T> T* find_live(ShadowMap<T>& map, const std::atomic<uint64_t>& eraseEpoch, const void* h) {
+    if (!h) return nullptr;
+    struct Slot { const void* h = nullptr; T* ptr = nullptr; uint64_t epoch = 0; };
+    thread_local Slot cache[64];
+    const uint64_t ep = eraseEpoch.load(std::memory_order_acquire);
+    const size_t idx = (reinterpret_cast<uintptr_t>(h) >> 4) & 63u;
+    Slot& s = cache[idx];
+    if (s.h == h && s.epoch == ep) [[likely]] return s.ptr;
+    T* ptr = nullptr;
+    uint64_t epNow = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = map.find(h);
+        if (it != map.end()) ptr = it->second;
+        epNow = eraseEpoch.load(std::memory_order_relaxed);
+    }
+    if (ptr) { s.h = h; s.ptr = ptr; s.epoch = epNow; }
+    return ptr;
 }
 
 // WebGPU to deko3d conversions: label text, view swizzle, sampler wrap mode.
@@ -129,12 +156,13 @@ void destroy(BindGroup* g) {
 }
 
 // Drops one reference; at zero the shadow leaves its map and the caller destroys it (true).
-template <class T> bool drop(ShadowMap<T>& map, T* obj, uint64_t ObjectStats::*alive) {
+template <class T> bool drop(ShadowMap<T>& map, std::atomic<uint64_t>& eraseEpoch, T* obj, uint64_t ObjectStats::*alive) {
     if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = map.find(obj->handle);
         if (it != map.end() && it->second == obj) map.erase(it);
+        eraseEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage101)
         g_stats.*alive -= 1;
     }
     return true;
@@ -142,7 +170,7 @@ template <class T> bool drop(ShadowMap<T>& map, T* obj, uint64_t ObjectStats::*a
 
 // Release helpers: drop a reference and destroy the shadow (and what it references) at zero.
 void release_tex(Tex* t) {
-    if (drop(g_textures, t, &ObjectStats::textures)) {
+    if (drop(g_textures, g_texEpoch, t, &ObjectStats::textures)) {
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (t->valid) g_stats.imageBytes -= t->mem.size;
@@ -151,10 +179,10 @@ void release_tex(Tex* t) {
     }
 }
 void release_view(View* v) {
-    if (drop(g_views, v, &ObjectStats::views)) destroy(v);
+    if (drop(g_views, g_viewEpoch, v, &ObjectStats::views)) destroy(v);
 }
 void release_sampler(Samp* s) {
-    if (drop(g_samplers, s, &ObjectStats::samplers)) destroy(s);
+    if (drop(g_samplers, g_sampEpoch, s, &ObjectStats::samplers)) destroy(s);
 }
 // SFA-NX: drop a reference without the API lock when it is not the last one (the shadow stays alive, and
 // Dawn's own count is at least the shadow's, so Dawn frees nothing either). The last reference takes the
@@ -168,8 +196,12 @@ template <class T> bool release_not_last(T* obj) {
     }
     return false;
 }
-void release_bind_group(BindGroup* g) {
-    if (drop(g_bindGroups, g, &ObjectStats::bindGroups)) destroy(g);
+bool release_bind_group(BindGroup* g) {
+    if (drop(g_bindGroups, g_bgEpoch, g, &ObjectStats::bindGroups)) {
+        destroy(g);
+        return true;
+    }
+    return false;
 }
 
 // ---- creation
@@ -364,9 +396,9 @@ FormatInfo format_info(WGPUTextureFormat f) {
     return i;
 }
 
-Tex* find_texture(WGPUTexture t) { return find(g_textures, t); }
-View* find_view(WGPUTextureView v) { return find(g_views, v); }
-Samp* find_sampler(WGPUSampler s) { return find(g_samplers, s); }
+Tex* find_texture(WGPUTexture t) { return find_live(g_textures, g_texEpoch, t); } // RL-NX (Stage101)
+View* find_view(WGPUTextureView v) { return find_live(g_views, g_viewEpoch, v); } // RL-NX (Stage101)
+Samp* find_sampler(WGPUSampler s) { return find_live(g_samplers, g_sampEpoch, s); } // RL-NX (Stage101)
 
 // The view's image descriptor slot, written on first use; the empty texture's slot if it has none.
 uint32_t view_slot(View* v) {
@@ -427,7 +459,7 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
         Tex* shadow = make_texture(t, *descriptor);
         std::lock_guard<std::mutex> lock(g_mutex);
         auto [it, inserted] = g_textures.emplace(t, shadow);
-        if (!inserted) it->second = shadow;  // (a stale entry: Dawn reused the address)
+        if (!inserted) { it->second = shadow; g_texEpoch.fetch_add(1, std::memory_order_release); }  // RL-NX (Stage101)
         g_stats.textures++;
         g_stats.texturesCreated++;
         if (shadow->valid) g_stats.imageBytes += shadow->mem.size;
@@ -436,15 +468,13 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
 }
 
 void __wrap_wgpuTextureAddRef(WGPUTexture texture) {
-    // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
-    // worker, which holds the API lock while it records.)
-    if (Tex* t = find(g_textures, texture)) t->refs.fetch_add(1, std::memory_order_relaxed);
+    // RL-NX (Stage101): lock-free TLS find_live avoids g_mutex contention on hot AddRef/Release.
+    if (Tex* t = find_live(g_textures, g_texEpoch, texture)) t->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureAddRef(texture);
 }
 
 void __wrap_wgpuTextureRelease(WGPUTexture texture) {
-    if (Tex* t = find(g_textures, texture); t && release_not_last(t)) {
+    if (Tex* t = find_live(g_textures, g_texEpoch, texture); t && release_not_last(t)) {
         __real_wgpuTextureRelease(texture);
         return;
     }
@@ -504,15 +534,13 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureVie
 }
 
 void __wrap_wgpuTextureViewAddRef(WGPUTextureView view) {
-    // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
-    // worker, which holds the API lock while it records.)
-    if (View* v = find(g_views, view)) v->refs.fetch_add(1, std::memory_order_relaxed);
+    // RL-NX (Stage101): lock-free TLS find_live.
+    if (View* v = find_live(g_views, g_viewEpoch, view)) v->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureViewAddRef(view);
 }
 
 void __wrap_wgpuTextureViewRelease(WGPUTextureView view) {
-    if (View* v = find(g_views, view); v && release_not_last(v)) {
+    if (View* v = find_live(g_views, g_viewEpoch, view); v && release_not_last(v)) {
         __real_wgpuTextureViewRelease(view);
         return;
     }
@@ -562,15 +590,13 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
 }
 
 void __wrap_wgpuSamplerAddRef(WGPUSampler sampler) {
-    // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
-    // worker, which holds the API lock while it records.)
-    if (Samp* s = find(g_samplers, sampler)) s->refs.fetch_add(1, std::memory_order_relaxed);
+    // RL-NX (Stage101): lock-free TLS find_live.
+    if (Samp* s = find_live(g_samplers, g_sampEpoch, sampler)) s->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuSamplerAddRef(sampler);
 }
 
 void __wrap_wgpuSamplerRelease(WGPUSampler sampler) {
-    if (Samp* s = find(g_samplers, sampler); s && release_not_last(s)) {
+    if (Samp* s = find_live(g_samplers, g_sampEpoch, sampler); s && release_not_last(s)) {
         __real_wgpuSamplerRelease(sampler);
         return;
     }
@@ -607,18 +633,30 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupD
     return g;
 }
 
-// Bind group references keep both records in step.
+// RL-NX (Stage101): Bind group non-last AddRef/Release is lock-free via dk::BindGroup::refs;
+// kd::groups entry shares the exact same lifetime and is erased only on the last release.
 void __wrap_wgpuBindGroupAddRef(WGPUBindGroup group) {
+    if (BindGroup* g = find_live(g_bindGroups, g_bgEpoch, group)) {
+        g->refs.fetch_add(1, std::memory_order_relaxed);
+        __real_wgpuBindGroupAddRef(group);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
     kartpad_deko_group_ref(group, 1);
-    if (BindGroup* g = find(g_bindGroups, group)) g->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuBindGroupAddRef(group);
 }
 
 void __wrap_wgpuBindGroupRelease(WGPUBindGroup group) {
+    if (BindGroup* g = find_live(g_bindGroups, g_bgEpoch, group); g && release_not_last(g)) {
+        __real_wgpuBindGroupRelease(group);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    kartpad_deko_group_ref(group, -1);
-    if (BindGroup* g = find(g_bindGroups, group)) release_bind_group(g);
+    if (BindGroup* g = find(g_bindGroups, group)) {
+        if (release_bind_group(g)) kartpad_deko_group_destroy(group);
+    } else {
+        kartpad_deko_group_ref(group, -1);
+    }
     __real_wgpuBindGroupRelease(group);
 }
 

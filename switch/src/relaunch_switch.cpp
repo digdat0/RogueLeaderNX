@@ -19,11 +19,16 @@ void aurora_switch_dk_release_all(void);      // switch/deko/device.cpp: frees a
 int kartpad_end_threads(void);                // clang_tls_switch.c: waits for the threads made through pthread, returns how many remain
 __attribute__((noreturn)) void kartpad_exit_to_loader(void);
 int rlProfThreadsStarted(void);               // prof_switch.cpp: libnx threads nothing can end
+void rlPmShutdown(void);                      // RL-NX (Stage 13): perfmon_switch.cpp - the PERF LOG reporter thread
 }
+void rlnxNativeJobsShutdown(); // RL-NX: no worker may retain caller-owned arrays.
+void rlnxTexJobsShutdown();  // RL-NX: join after the Aurora FIFO drains.
 namespace rt {
+void hotNativeTotals(const char*); // RL-NX: Stage 41.
 void eventsShutdown();                        // events.cpp: the timer thread
 namespace input { void inputShutdown(); }     // input.cpp: the joystick thread
 namespace audio { void shutdown(); }          // audio_switch.cpp: the audio-out thread and audout
+void musyxDspShutdown();                      // RL-NX (Stage 13): hw/musyx_dsp.cpp - the DSP THREAD worker
 }  // namespace rt
 
 // RL-NX: flushed step marker, so a freeze in the teardown names its step in the log
@@ -31,11 +36,16 @@ namespace audio { void shutdown(); }          // audio_switch.cpp: the audio-out
 extern "C" __attribute__((noreturn)) void rlnxRelaunchTeardown(void) {
     const bool relaunch = rlRelaunchPending() != 0;
     pc_log_line("[rl-nx] leaving: %s", relaunch ? "relaunching through hbloader" : "ending the process");
+    rt::hotNativeTotals("exit"); // RL-NX: Stage 41.
     STEP("input"); rt::input::inputShutdown();   // before SDL goes: it calls SDL_UpdateJoysticks
     STEP("events"); rt::eventsShutdown();
+    STEP("dsp"); rt::musyxDspShutdown();          // RL-NX (Stage 13): after events, so no new list is handed over
+    STEP("perf log"); rlPmShutdown();             // RL-NX (Stage 13): the reporter thread
     STEP("audio"); rt::audio::shutdown();
     STEP("aurora"); aurora_shutdown();
     STEP("aurora ended");
+    STEP("native jobs"); rlnxNativeJobsShutdown(); // RL-NX: guest caller has quiesced.
+    STEP("texture jobs"); rlnxTexJobsShutdown();  // RL-NX:
     if (relaunch && rlProfThreadsStarted() == 0) {
         if (kartpad_end_threads() == 0) {
             STEP("gpu release"); aurora_switch_dk_release_all();  // memory still locked to the GPU would stop hbloader mapping the next NRO

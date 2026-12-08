@@ -49,6 +49,10 @@ enum {
     RLPM_DRAIN_MENU,       /* bridgeApplyWanted: a menu switch applied at a vblank */
     RLPM_DRAIN_STATE,      /* state the worker owns (tiling, resets, readbacks, any other bridgeDrain caller) */
     RLPM_DRAIN_VBLANK,     /* vblank(): the per-frame drain before input, hotkeys and window events (ASYNC VBLANK skips it) */
+    /* RL-NX (Stage 15): why vblank() still drained with ASYNC VBLANK on (log 1221: ~3 ms a frame in heavy combat) */
+    RLPM_DRAIN_VB_MENU,    /* ...the pause menu was open */
+    RLPM_DRAIN_VB_SWITCH,  /* ...a - menu switch was pending */
+    RLPM_DRAIN_VB_HOTKEY,  /* ...a hotkey fired (or the menu opened) this vblank */
     RLPM_DRAIN_FIFO,       /* fifo::drain(): waiting for Aurora's FIFO thread (not part of RLPM_GXSYNC) */
     RLPM_DRAIN_N
 };

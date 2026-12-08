@@ -30,6 +30,8 @@ std::filesystem::path directory;
 std::optional<LegacyMigration> migration;
 uint64_t generation = 1;
 bool loaded = false;
+uint64_t lastAssignSourcesGen = 0; // RL-NX (Stage100): skip assign() heap allocs when sources & prefs unchanged.
+bool assignDirty = true; // RL-NX (Stage100)
 // Ports are assigned on every input event and every PAD read. Each SDL gamepad query takes SDL's
 // joystick lock, which a device scan on another thread can hold for hundreds of milliseconds, so
 // assigning makes no SDL calls once it knows a controller: identities do not change while a
@@ -64,7 +66,14 @@ int match(const ControllerIdentity& saved, const ControllerIdentity& current) {
   return serial && saved.vid == current.vid && saved.pid == current.pid ? 1 : 0;
 }
 
-void assign() {
+void assign(bool force = false) {
+  // RL-NX (Stage100): fast-path skip when live sources and port preferences have not changed.
+  const uint64_t sgen = input::sources_generation();
+  if (!force && !assignDirty && sgen == lastAssignSourcesGen) {
+    return;
+  }
+  assignDirty = false;
+  lastAssignSourcesGen = sgen;
   std::vector<input::SourceId> available;
   for (const auto& source : input::sources()) {
     if (source.kind == input::InputSource::Kind::Controller && controller_identity(source.id)) {
@@ -873,7 +882,8 @@ bool set_port_controller(uint32_t port, input::SourceId source) {
 
   preferences[port] = {PortAssignment::Controller, *id};
   assigned[port] = source;
-  assign();
+  assignDirty = true; // RL-NX (Stage100)
+  assign(true);
   ++generation;
   return true;
 }
@@ -882,7 +892,8 @@ void set_port_auto(uint32_t port) {
   detail::initialize_profiles();
   if (port < 4) {
     preferences[port] = {PortAssignment::Auto};
-    assign();
+    assignDirty = true; // RL-NX (Stage100)
+    assign(true);
     ++generation;
   }
 }
@@ -891,7 +902,8 @@ void clear_port(uint32_t port) {
   detail::initialize_profiles();
   if (port < 4) {
     preferences[port] = {};
-    assign();
+    assignDirty = true; // RL-NX (Stage100)
+    assign(true);
     ++generation;
   }
 }
@@ -941,7 +953,8 @@ bool save_profiles() {
 
 bool load_profiles(const std::filesystem::path& path) {
   directory = path;
-  gamepad::resolve_ports = [] { assign(); };
+  gamepad::resolve_ports = [] { assign(true); }; // RL-NX (Stage100)
+  assignDirty = true; // RL-NX (Stage100)
   loaded = true;
   migration.reset();
   keyboards = {};
@@ -1045,7 +1058,8 @@ namespace detail {
 void initialize_profiles() {
   if (!loaded) {
     loaded = true;
-    gamepad::resolve_ports = [] { assign(); };
+    assignDirty = true; // RL-NX (Stage100)
+    gamepad::resolve_ports = [] { assign(true); }; // RL-NX (Stage100)
     (void)controls();
     if (g_config.userPath) {
       load_profiles(io::fs_path_from_string(g_config.userPath));

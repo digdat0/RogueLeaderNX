@@ -1,5 +1,6 @@
 #pragma once
 #include "../ctx.h"
+namespace rlnx::gxmesh {struct Mesh;} // RL-NX: Stage75 opaque mesh lease.
 
 namespace rt {
 
@@ -11,6 +12,9 @@ struct PadState {
 PadState& padState(int port);
 
 // Gather pipe (0xCC008000) -> GX command stream
+// RL-NX: Native packets preserve every 32-byte gather burst and command order.
+bool gxNativeFifoReady();
+void gxNativeFifoAppend(const u8* bytes,u32 length);
 void gxFifoWrite(u32 v, int size);
 struct GxStats {
     u64 bytes = 0, draws = 0, vertices = 0, bp = 0, xf = 0, cp = 0, dl = 0, unknown = 0;
@@ -71,3 +75,15 @@ void peToken(u16 token, bool irq);
 void peFinish();
 
 }  // namespace rt
+
+// RL-NX: Stage 67 producer-sized command snapshot transport.
+namespace rt {
+// RL-NX: Metadata includes count/flags then lengths; payload stays contiguous in original memory.
+using GxDecodedSink=void(*)(const u8*,u32,const u32*,u32);
+void gxSetDecodedSink(GxDecodedSink); void gxGpDecoded(const u8*,u32);
+void gxFlushDecoded(); // RL-NX (Stage100): flush coalesced immediate decoded commands to bridge ring.
+// RL-NX: Stage75 immutable mesh submission and bridge callback, preserving original CP/PE ownership.
+void gxSetMeshSink(void(*)(rlnx::gxmesh::Mesh*),bool(*)(rlnx::gxmesh::Mesh*));
+void gxSetMeshCanAccept(bool(*)(u8)); // RL-NX (Stage104): pre-filter non-mesh runs before find_or_admit.
+void gxGpMesh(rlnx::gxmesh::Mesh*);
+}

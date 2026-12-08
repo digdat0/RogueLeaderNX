@@ -88,6 +88,7 @@ void rootSave() {
     w.buf.clear();
     w.buf.reserve(48u << 20);
     s_savedTb = tbNow();
+    dspFlushForState();  // RL-NX (Stage 13): DSP THREAD - no mix in flight while memory is copied
     memSaveState(w);
     threadsSaveState(w);
     cpuSaveState(w);
@@ -107,6 +108,7 @@ void rootLoad() {
     r.p = s_loadPayload.data();
     r.end = r.p + s_loadPayload.size();
     r.tbDelta = s64(tbNow() - s_loadSavedTb);
+    dspFlushForState();  // RL-NX (Stage 13): DSP THREAD - the worker must not write into the memory being loaded
     memLoadState(r);
     threadsLoadState(r);
     cpuLoadState(r);

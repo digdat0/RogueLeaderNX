@@ -165,10 +165,13 @@ struct Router {
     return std::ranges::find(layers, id, &Layer::id) - layers.begin();
   }
 
+  uint64_t sourcesGen = 1; // RL-NX (Stage100)
+
   Source& add_source(InputSource::Kind kind, InputSource::Origin origin, std::string_view name) {
     auto& source = *sources.emplace_back(std::make_unique<Source>());
     source.info = {.id = nextSource++, .kind = kind, .origin = origin};
     source.name = name;
+    ++sourcesGen; // RL-NX (Stage100)
     return source;
   }
 
@@ -398,6 +401,7 @@ struct Router {
       broadcast(*source, SourceChanged::Change::Disconnected);
       source->live = false;
       source->layers.clear();
+      ++sourcesGen; // RL-NX (Stage100)
     });
   }
 
@@ -819,6 +823,8 @@ std::vector<InputSource> sources() {
   }
   return result;
 }
+
+uint64_t sources_generation() { return g_router.sourcesGen; } // RL-NX (Stage100)
 
 std::optional<InputSource> find_source(SourceId id) {
   const Source* source = g_router.find_source(id);

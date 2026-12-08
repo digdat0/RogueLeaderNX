@@ -1537,6 +1537,9 @@ void capture_image(const DkImageView& view, uint32_t width, uint32_t height,
     if (dkFenceWait(&fence, 1000000000) != DkResult_Success) {
         dklog("pixel capture frame %llu: %s timed out", (unsigned long long)lastFrame, label);
         block_free_deferred(readback.block);
+        // RL-NX: Retirement owns this block now. A same-frame larger capture must not retire it twice or reuse it.
+        readback = {};
+        readbackSize = 0;
         return;
     }
     uint64_t hash = 0xCBF29CE484222325ull;

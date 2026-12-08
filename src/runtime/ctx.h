@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "sjlj.h"
+#include "perfmon.h" // RL-NX: count specialized PSQ operations exactly as the generic helpers.
 
 namespace rt {
 
@@ -349,16 +350,34 @@ inline u8* arenaPtrM(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is 
 inline u8* arenaPtrM(u8* M, u32 a) { return M + u32(a ^ kGuestRamBase); }
 #endif
 #endif
-inline u32 rd8(u8* M, u32 a) { return inArena(a) ? *arenaPtrM(M, a) : rdSlow(a, 1); }
+// RL-NX (Stage104): Inline VM TLB and Locked Cache fast path in non-F accessors (only ~9.3k sites, eliminates ~28k rdSlow/wrSlow calls/frame).
+inline u8* fastPtrM(u8* M, u32 a, u32 n, bool write) {
+    if (inArena(a)) [[likely]] return arenaPtrM(M, a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen) {
+        u8* p = (write ? g_vmWrite : g_vmRead)[o >> 12];
+        if (p && (a & 0xFFFu) <= 0x1000u - n) [[likely]] return p + (a & 0xFFFu);
+    } else if (a - 0xE0000000u <= 0x4000u - n) {
+        return g_lockedCache + (a & 0x3FFFu);
+    }
+    return nullptr;
+}
+inline u32 rd8(u8* M, u32 a) {
+    if (u8* p = fastPtrM(M, a, 1, false)) [[likely]] return *p;
+    return rdSlow(a, 1);
+}
 inline u32 rd16(u8* M, u32 a) {
-    if (inArena(a)) {
+    if (u8* p = fastPtrM(M, a, 2, false)) [[likely]] {
         u16 v;
-        memcpy(&v, arenaPtrM(M, a), 2);
+        memcpy(&v, p, 2);
         return __builtin_bswap16(v);
     }
     return rdSlow(a, 2);
 }
-inline u32 rd32(u8* M, u32 a) { return inArena(a) ? ld32be(arenaPtrM(M, a)) : rdSlow(a, 4); }
+inline u32 rd32(u8* M, u32 a) {
+    if (u8* p = fastPtrM(M, a, 4, false)) [[likely]] return ld32be(p);
+    return rdSlow(a, 4);
+}
 inline u64 rd64(u8* M, u32 a) {
     if (inArenaN(a, 8)) [[likely]] {
         u64 v;
@@ -369,25 +388,25 @@ inline u64 rd64(u8* M, u32 a) {
 }
 inline void wr8(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 1)) [[unlikely]] watchStore(a, v, 1);
-    if (inArena(a)) {
-        *arenaPtrM(M, a) = u8(v);
+    if (u8* p = fastPtrM(M, a, 1, true)) [[likely]] {
+        *p = u8(v);
         return;
     }
     wrSlow(a, v, 1);
 }
 inline void wr16(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 2)) [[unlikely]] watchStore(a, v, 2);
-    if (inArena(a)) {
+    if (u8* p = fastPtrM(M, a, 2, true)) [[likely]] {
         const u16 s = __builtin_bswap16(u16(v));
-        memcpy(arenaPtrM(M, a), &s, 2);
+        memcpy(p, &s, 2);
         return;
     }
     wrSlow(a, v, 2);
 }
 inline void wr32(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 4)) [[unlikely]] watchStore(a, v, 4);
-    if (inArena(a)) {
-        st32be(arenaPtrM(M, a), v);
+    if (u8* p = fastPtrM(M, a, 4, true)) [[likely]] {
+        st32be(p, v);
         return;
     }
     wrSlow(a, v, 4);
@@ -516,26 +535,139 @@ inline void wr32rS(u8* M, u32 a, u32 v) { wr32S(M, a, __builtin_bswap32(v)); }
 // an address that is not plain RAM or the locked cache faults into fastmem_entry.S. In every other build they are
 // the ordinary tested forms, so a fastmem gen runs unchanged in an ordinary build.
 #if defined(__SWITCH__) && defined(RL_NX_FASTMEM)
+// RL-NX (Stage 14): -DRL_NX_FASTMEM_PROBE (the Ryujinx test build: Ryujinx does not deliver guest faults) tests the
+// window page table g_rlFmMap (fastmem_switch.cpp) first and sends an unmapped page to the tested form, so the same gen,
+// mapping and VM aliases run without the fault path.
+// RL-NX: FM PROBE exposes the same map check on hardware while leaving all alias management intact.
+#if defined(RL_NX_FASTMEM_PROBE)
+inline constexpr bool fmProbeOn() { return true; }  // RL-NX: the Ryujinx build always checks the map.
+#elif defined(RL_NX_FASTMEM_RUNTIME_PROBE)
+extern "C" __attribute__((visibility("hidden"))) bool g_rlFmProbe;  // RL-NX: hardware FM PROBE row.
+inline bool fmProbeOn() { return __atomic_load_n(&g_rlFmProbe, __ATOMIC_RELAXED); }  // RL-NX:
+#else
+// RL-NX (Stage102): zero-branch hardware fastmem; eliminates per-access g_rlFmProbe load and branch across all 8,104 functions.
+inline constexpr bool fmProbeOn() { return false; }
+#endif
+extern "C" __attribute__((visibility("hidden"))) unsigned char g_rlFmMap[1u << 20];
+inline bool fmOk(u32 a, u32 n) { return (g_rlFmMap[a >> 12] & g_rlFmMap[(a + n - 1) >> 12]) & 1; }  // RL-NX: read-window bit.
+// RL-NX (Stage 16d): stores need bit 1 (the store window)
+inline bool fmOkW(u32 a, u32 n) { return (g_rlFmMap[a >> 12] & g_rlFmMap[(a + n - 1) >> 12]) & 2; }
+#define RT_FM_PROBE(n, slow) \
+    if (fmProbeOn() && !fmOk(a, n)) [[unlikely]] return slow  // RL-NX:
+#define RT_FM_PROBE_W(n, slow) \
+    if (fmProbeOn() && !fmOkW(a, n)) [[unlikely]] return slow  // RL-NX:
 inline u8* fmPtr(u8* M, u32 a) { return M + a; }
-inline u32 rd8F(u8* M, u32 a) { return *fmPtr(M, a); }
+// RL-NX (Stage 16d): F stores go through the store window, 4 GiB above the read window (fastmem_switch.cpp): it has
+// no read-only VM pages, so a store to one faults into wrSlow and the game's protection fault, as on the hardware.
+// RL-NX (Stage 16e): the store base is hidden from the compiler (empty asm). Written as M + 4 GiB + a, GCC proved the
+// store window and the read window disjoint (same base, offsets 4 GiB apart), so a store never invalidated a loaded
+// value of the same guest address: constant (SDA CONST) addresses reused stale loads and a spin on a flag compiled to
+// an endless loop (hardware log 2220: boot stopped after VI init, guest idle). An opaque base may alias anything.
+inline u8* fmPtrW(u8* M, u32 a) {
+    u8* W = M + (1ull << 32);
+    asm("" : "+r"(W));
+    return W + a;
+}
+// RL-NX (Stage102C): Inline soft-TLB for paged VM (0x7E/0x7F) + direct zero-branch fastmem for static RAM/UC/LC.
+// Eliminates Horizon OS svcMapProcessMemory VM alias corruption (dvdfs.c:735 / level-load corruption) and VM faults.
+inline u32 rd8F(u8* M, u32 a) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        const u8* p = g_vmRead[(a - kVmStart) >> 12];
+        if (p) [[likely]] return p[a & 0xFFFu];
+        return rdSlow(a, 1);
+    }
+    RT_FM_PROBE(1, rd8(M, a));
+    return *fmPtr(M, a);
+}
 inline u32 rd16F(u8* M, u32 a) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        const u8* p = g_vmRead[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFFEu) [[likely]] {
+            u16 v;
+            memcpy(&v, p + (a & 0xFFFu), 2);
+            return __builtin_bswap16(v);
+        }
+        return rdSlow(a, 2);
+    }
+    RT_FM_PROBE(2, rd16(M, a));
     u16 v;
     memcpy(&v, fmPtr(M, a), 2);
     return __builtin_bswap16(v);
 }
-inline u32 rd32F(u8* M, u32 a) { return ld32be(fmPtr(M, a)); }
+inline u32 rd32F(u8* M, u32 a) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        const u8* p = g_vmRead[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFFCu) [[likely]] return ld32be(p + (a & 0xFFFu));
+        return rdSlow(a, 4);
+    }
+    RT_FM_PROBE(4, rd32(M, a));
+    return ld32be(fmPtr(M, a));
+}
 inline u64 rd64F(u8* M, u32 a) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        const u8* p = g_vmRead[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFF8u) [[likely]] {
+            u64 v;
+            memcpy(&v, p + (a & 0xFFFu), 8);
+            return __builtin_bswap64(v);
+        }
+        return rd64(M, a);
+    }
+    RT_FM_PROBE(8, rd64(M, a));
     u64 v;
     memcpy(&v, fmPtr(M, a), 8);
     return __builtin_bswap64(v);
 }
-inline void wr8F(u8* M, u32 a, u32 v) { *fmPtr(M, a) = u8(v); }
+inline void wr8F(u8* M, u32 a, u32 v) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        u8* p = g_vmWrite[(a - kVmStart) >> 12];
+        if (p && !RT_WATCH_HIT(a, 1)) [[likely]] { p[a & 0xFFFu] = u8(v); return; }
+        wrSlow(a, v, 1);
+        return;
+    }
+    RT_FM_PROBE_W(1, wr8(M, a, v));
+    *fmPtr(M, a) = u8(v);
+}
 inline void wr16F(u8* M, u32 a, u32 v) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        u8* p = g_vmWrite[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFFEu && !RT_WATCH_HIT(a, 2)) [[likely]] {
+            const u16 s = __builtin_bswap16(u16(v));
+            memcpy(p + (a & 0xFFFu), &s, 2);
+            return;
+        }
+        wrSlow(a, v, 2);
+        return;
+    }
+    RT_FM_PROBE_W(2, wr16(M, a, v));
     const u16 s = __builtin_bswap16(u16(v));
     memcpy(fmPtr(M, a), &s, 2);
 }
-inline void wr32F(u8* M, u32 a, u32 v) { st32be(fmPtr(M, a), v); }
+inline void wr32F(u8* M, u32 a, u32 v) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        u8* p = g_vmWrite[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFFCu && !RT_WATCH_HIT(a, 4)) [[likely]] {
+            st32be(p + (a & 0xFFFu), v);
+            return;
+        }
+        wrSlow(a, v, 4);
+        return;
+    }
+    RT_FM_PROBE_W(4, wr32(M, a, v));
+    st32be(fmPtr(M, a), v);
+}
 inline void wr64F(u8* M, u32 a, u64 v) {
+    if (u32(a - kVmStart) < kVmLen) [[unlikely]] {
+        u8* p = g_vmWrite[(a - kVmStart) >> 12];
+        if (p && (a & 0xFFFu) <= 0xFF8u && !RT_WATCH_HIT(a, 8)) [[likely]] {
+            v = __builtin_bswap64(v);
+            memcpy(p + (a & 0xFFFu), &v, 8);
+            return;
+        }
+        wr64(M, a, v);
+        return;
+    }
+    RT_FM_PROBE_W(8, wr64(M, a, v));
     v = __builtin_bswap64(v);
     memcpy(fmPtr(M, a), &v, 8);
 }
@@ -799,8 +931,15 @@ inline u8 fcmpvF(Ctx& c, float a, float b) {
     c.fpscr = (c.fpscr & ~0xF000u) | (u32(v) << 12);
     return v;
 }
+// RL-NX (Stage 16): FPCC OFF (emit.cpp cmpFn) - the compare alone, no FPSCR store: one fcmp and a csel chain
+inline u8 fcmpvN(double a, double b) { return a < b ? 8 : a > b ? 4 : a == b ? 2 : 1; }
+inline u8 fcmpvFN(float a, float b) { return a < b ? 8 : a > b ? 4 : a == b ? 2 : 1; }
 void psqLoadQv(Ctx& c, u32 addr, bool w, u32 gqr, double out[2]);    // cpu.cpp: the quantized types
 void psqStoreQv(Ctx& c, u32 addr, bool w, u32 gqr, double p0, double p1);
+// RL-NX (Stage103): register-native float quantized load/store (avoids double[2] stack + float<->double).
+struct PsPairF;
+PsPairF psqLoadQF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr);
+void psqStoreQF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float p0, float p1);
 // Returns the pair instead of writing through references, so the emitter's scan sees `f = q_.a; p = q_.b;` as
 // an ordinary assignment of both locals (an output reference would be invisible to it and miss the spill).
 struct PsPair {
@@ -812,8 +951,9 @@ struct PsPair {
             const u8* q = arenaPtrM(M, addr);
             return {s2d(ld32be(q)), w ? 1.0 : s2d(ld32be(q + 4))};
         }
-        const double p0 = s2d(rd32(M, addr));
-        return {p0, w ? 1.0 : s2d(rd32(M, addr + 4))};
+        // RL-NX (Stage103): use hybrid fastmem rd32F so locked-cache & VM loads never hit rdSlow.
+        const double p0 = s2d(rd32F(M, addr));
+        return {p0, w ? 1.0 : s2d(rd32F(M, addr + 4))};
     }
     double t[2];
     psqLoadQv(c, addr, w, gqr, t);
@@ -827,8 +967,14 @@ struct PsPair {
             if (!w) st32be(q + 4, d2s(f1));
             return;
         }
-        wr32P(M, addr, d2s(f0));  // RL-NX (Stage 4): outside the arena: the gather pipe first
-        if (!w) wr32P(M, addr + 4, d2s(f1));
+        // RL-NX (Stage103): gather pipe first, then hybrid fastmem wr32F (kills LC & VM wrSlow calls).
+        if ((addr & 0xFFFFFFF8u) == 0xCC008000u) {
+            wr32P(M, addr, d2s(f0));
+            if (!w) wr32P(M, addr + 4, d2s(f1));
+            return;
+        }
+        wr32F(M, addr, d2s(f0));
+        if (!w) wr32F(M, addr + 4, d2s(f1));
         return;
     }
     psqStoreQv(c, addr, w, gqr, f0, f1);
@@ -837,36 +983,110 @@ struct PsPair {
 // RL-NX (9.58): the float-FPR forms (r2recomp's single-precision typing, emit.cpp typeFprs). A float FPR holds the
 // single's raw bits, so the float GQR path moves bits with no conversion; the quantized path converts values that
 // are exact singles already (an integer times a power of two, computed in float by psqLoadQ).
+extern const float* const g_psqLoadScale RT_HIDDEN;
+extern const float* const g_psqStoreScale RT_HIDDEN;
 struct PsPairF {
     float a, b;
 };
 [[clang::always_inline]] inline PsPairF psqLdF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
-    if (((gqr >> 16) & 7) < 4) [[likely]] {
+    const u32 type = (gqr >> 16) & 7;
+    if (type < 4) [[likely]] {
         if (inArenaN(addr, 8)) [[likely]] {
             const u8* q = arenaPtrM(M, addr);
             return {bflt(ld32be(q)), w ? 1.0f : bflt(ld32be(q + 4))};
         }
-        const float p0 = bflt(rd32(M, addr));
-        return {p0, w ? 1.0f : bflt(rd32(M, addr + 4))};
+        // RL-NX (Stage103): use hybrid fastmem rd32F so locked-cache & VM loads never hit rdSlow.
+        const float p0 = bflt(rd32F(M, addr));
+        return {p0, w ? 1.0f : bflt(rd32F(M, addr + 4))};
     }
-    double t[2];
-    psqLoadQv(c, addr, w, gqr, t);
-    return {float(t[0]), float(t[1])};
+#if defined(__SWITCH__)
+    // RL-NX (Stage105): Inline quantized float load (1.09 ms/frame on Core 1 in Build 4729).
+    {
+        const u32 one = (type & 1u) ? 2u : 1u;
+        const u32 n = w ? one : (one << 1);
+        if (const u8* p = fastPtrM(M, addr, n, false)) [[likely]] {
+            const float scale = g_psqLoadScale[(gqr >> 24) & 0x3Fu];
+            float p0, p1 = 1.0f;
+            if (type == 4) {
+                p0 = float(p[0]) * scale;
+                if (!w) p1 = float(p[1]) * scale;
+            } else if (type == 5) {
+                u16 v0; memcpy(&v0, p, 2); p0 = float(__builtin_bswap16(v0)) * scale;
+                if (!w) { u16 v1; memcpy(&v1, p + 2, 2); p1 = float(__builtin_bswap16(v1)) * scale; }
+            } else if (type == 6) {
+                p0 = float(s8(p[0])) * scale;
+                if (!w) p1 = float(s8(p[1])) * scale;
+            } else {
+                u16 v0; memcpy(&v0, p, 2); p0 = float(s16(__builtin_bswap16(v0))) * scale;
+                if (!w) { u16 v1; memcpy(&v1, p + 2, 2); p1 = float(s16(__builtin_bswap16(v1))) * scale; }
+            }
+            return {p0, p1};
+        }
+    }
+#endif
+    return psqLoadQF(c, M, addr, w, gqr);
 }
 [[clang::always_inline]] inline void psqStF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
-    if ((gqr & 7) < 4) [[likely]] {
+    const u32 type = gqr & 7;
+    if (type < 4) [[likely]] {
         if (!RT_WATCH_HIT(addr, 8) && inArenaN(addr, 8)) [[likely]] {
             u8* q = arenaPtrM(M, addr);
             st32be(q, fbits(f0));
             if (!w) st32be(q + 4, fbits(f1));
             return;
         }
-        wr32P(M, addr, fbits(f0));  // RL-NX (Stage 4): outside the arena: the gather pipe first
-        if (!w) wr32P(M, addr + 4, fbits(f1));
+        // RL-NX (Stage103): gather pipe first, then hybrid fastmem wr32F (kills LC & VM wrSlow calls).
+        if ((addr & 0xFFFFFFF8u) == 0xCC008000u) {
+            wr32P(M, addr, fbits(f0));
+            if (!w) wr32P(M, addr + 4, fbits(f1));
+            return;
+        }
+        wr32F(M, addr, fbits(f0));
+        if (!w) wr32F(M, addr + 4, fbits(f1));
         return;
     }
-    psqStoreQv(c, addr, w, gqr, double(f0), double(f1));
+#if defined(__SWITCH__)
+    // RL-NX (Stage105): Inline quantized float store (0.51 ms/frame on Core 1 in Build 4729).
+    {
+        const u32 one = (type & 1u) ? 2u : 1u;
+        const u32 n = w ? one : (one << 1);
+        u8* const gp = g_gpCur;
+        const bool pipe = (addr & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+        u8* p = pipe ? gp : (RT_WATCH_HIT(addr, n) ? nullptr : fastPtrM(M, addr, n, true));
+        if (p) [[likely]] {
+            const float scale = g_psqStoreScale[(gqr >> 8) & 0x3Fu];
+            auto qClamp = [](float v, float s, float lo, float hi) -> float {
+                float f = v * s;
+                if (!(f >= lo)) f = lo;
+                if (f > hi) f = hi;
+                return f;
+            };
+            if (type == 4) {
+                p[0] = u8(qClamp(f0, scale, 0.0f, 255.0f));
+                if (!w) p[1] = u8(qClamp(f1, scale, 0.0f, 255.0f));
+            } else if (type == 5) {
+                u16 v0 = __builtin_bswap16(u16(qClamp(f0, scale, 0.0f, 65535.0f))); memcpy(p, &v0, 2);
+                if (!w) { u16 v1 = __builtin_bswap16(u16(qClamp(f1, scale, 0.0f, 65535.0f))); memcpy(p + 2, &v1, 2); }
+            } else if (type == 6) {
+                p[0] = u8(s8(qClamp(f0, scale, -128.0f, 127.0f)));
+                if (!w) p[1] = u8(s8(qClamp(f1, scale, -128.0f, 127.0f)));
+            } else {
+                u16 v0 = __builtin_bswap16(u16(s16(qClamp(f0, scale, -32768.0f, 32767.0f)))); memcpy(p, &v0, 2);
+                if (!w) { u16 v1 = __builtin_bswap16(u16(s16(qClamp(f1, scale, -32768.0f, 32767.0f)))); memcpy(p + 2, &v1, 2); }
+            }
+            if (pipe) {
+                g_gpCur = gp + n;
+                if (gp + n >= g_gpLimitP) gxGatherBurst();
+            }
+            return;
+        }
+    }
+#endif
+    psqStoreQF(c, M, addr, w, gqr, f0, f1);
 }
+
+// RL-NX: One measured quantized vertex loop; generic PSQ remains the fallback.
+#include "psq_loop.h"
 
 // --- RL-NX (Stage 9): VM sites ------------------------------------------------------------------------------
 // r2recomp gives the accesses listed in config/GSWE64/vmsites.txt (the VM census: switch/tools/vm_census.py)
@@ -1008,6 +1228,10 @@ void stswi(Ctx& c, u32 rs, u32 ea, u32 n);
 [[noreturn]] void rfi(Ctx& c, u32 pc);
 void traceEnter(Ctx& c, u32 addr);
 extern bool g_trace;
+// RL-NX: Live REGCALL preference, read only by the guest thread and generated direct callers.
+extern bool g_regCallEnabled;
+inline bool regCallOn() { return __atomic_load_n(&g_regCallEnabled, __ATOMIC_RELAXED); }
+void setRegCall(bool on);
 
 // OSSaveContext returns twice: its caller keeps a jump buffer that a later OSLoadContext
 // of the same context jumps back to (see threads.cpp).

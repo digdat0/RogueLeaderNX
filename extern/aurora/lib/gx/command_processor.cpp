@@ -1,4 +1,11 @@
 #include "command_processor.hpp"
+#include "compiled_mesh.hpp" // RL-NX: Stage75 persistent compiled geometry.
+#include "fifo.hpp" // RL-NX: Stage71 direct draw-done callback.
+#include "native_translator.hpp" // RL-NX: Stage71 one translator, direct semantic entry points.
+#include "native_scene_runtime.hpp" // RL-NX (Stage87): Live Core 0 scene runtime.
+#include "prepared_state.hpp" // RL-NX: Stage69 explicit immutable-plan dependency.
+#include "decoded_stream.hpp" // RL-NX: Stage 67 direct state/draw dispatch.
+#include "index_patterns.hpp" // RL-NX: Stage 29.
 
 #include "../gfx/pipeline_cache.hpp"
 #include "../gfx/recording.hpp"
@@ -8,6 +15,7 @@
 #include "dolphin/gx/GXAurora.h"
 #include "gx.hpp"
 #include "pipeline.hpp"
+#include "native_material.hpp" // RL-NX (Stage78): Shared explicit-state material compiler.
 #include "readback.hpp"
 #include "regs.hpp"
 #include "shader_info.hpp"
@@ -27,11 +35,27 @@
 #include <span>
 #include <vector>
 
+// RL-NX: Independently switchable cached index preparation, one writer on the FIFO thread.
+namespace {
+std::atomic<bool> s_indexPatterns{false};
+std::atomic<uint64_t> s_indexCalls{0},s_indexBytes{0},s_indexRebased{0},s_indexFallbacks{0};
+}
+extern "C" void rlnxIndexPatternsSet(int on){s_indexPatterns.store(on!=0,std::memory_order_relaxed);}
+extern "C" int rlnxIndexPatternsOn(){return s_indexPatterns.load(std::memory_order_relaxed);}
+extern "C" void rlnxIndexPatternsTotals(uint64_t* calls,uint64_t* bytes,uint64_t* rebased,uint64_t* fallbacks){
+ *calls=s_indexCalls.load(std::memory_order_relaxed);*bytes=s_indexBytes.load(std::memory_order_relaxed);
+ *rebased=s_indexRebased.load(std::memory_order_relaxed);*fallbacks=s_indexFallbacks.load(std::memory_order_relaxed);
+}
+// RL-NX: Stage 67 FIFO-owned totals; snapshots every 256 records avoid per-command atomics.
+namespace {std::atomic<uint64_t> s_decodedPublished[6]{};}
+extern "C" void rlnxGxDecodedTotals(uint64_t* out) {
+  for(unsigned i=0;i<6;++i)out[i]=s_decodedPublished[i].load(std::memory_order_relaxed);
+}
 namespace aurora::gx::fifo {
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
-u16 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
+u16 prepare_idx_buffer_original(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
   u16 numIndices = 0;
   // Incomplete primitives draw nothing on hardware. Keep the index list to whole triangles:
   // a strip/fan of fewer than 3 vertices also underflowed the reservation below (8 GiB for an
@@ -123,6 +147,22 @@ u16 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxC
   return numIndices;
 }
 
+// RL-NX: Preserve synthetic line/point indices, unsupported-opcode diagnostics, and large-draw fallback.
+u16 prepare_idx_buffer(ByteBuffer& buf,GXPrimitive prim,u16 base,u16 vertices) noexcept {
+ if(s_indexPatterns.load(std::memory_order_relaxed)) {
+  patterns::Kind kind{};bool supported=true;
+  switch(prim){case GX_QUADS:kind=patterns::Kind::Quads;break;case GX_TRIANGLES:kind=patterns::Kind::Triangles;break;
+   case GX_TRIANGLEFAN:kind=patterns::Kind::Fan;break;case GX_TRIANGLESTRIP:kind=patterns::Kind::Strip;break;default:supported=false;}
+  u16 n=0;
+  if(supported&&patterns::append(buf,kind,base,vertices,n)) {
+   s_indexCalls.fetch_add(1,std::memory_order_relaxed);s_indexBytes.fetch_add(uint64_t(n)*2,std::memory_order_relaxed);
+   if(base)s_indexRebased.fetch_add(1,std::memory_order_relaxed);return n;
+  }
+  s_indexFallbacks.fetch_add(1,std::memory_order_relaxed);
+ }
+ return prepare_idx_buffer_original(buf,prim,base,vertices);
+}
+
 // GX FIFO opcodes - use CP_ prefix to avoid clashing with GXCommandList.h macros
 constexpr u8 CP_CMD_NOP = GX_NOP;
 constexpr u8 CP_CMD_LOAD_CP_REG = GX_LOAD_CP_REG;
@@ -178,6 +218,11 @@ struct DrawCache {
   u32 nbtCacheGen = ~0u;     // GXState::nbtCache in the current uniform
 };
 DrawCache sDrawCache;
+// RL-NX: Stage69 immutable plans are FIFO-owned copies; active only for their tagged draw.
+struct PreparedInput { rlnx::gxprep::InputPlan plan{};u32 version=0;uint64_t checked=~0ull;bool compatible=false; };
+PreparedInput sPreparedInputs[8]{};
+const rlnx::gxprep::InputPlan* sActiveInputPlan=nullptr;
+GXVtxFmt sActiveInputFmt=GX_MAX_VTXFMT; // RL-NX: Stage69 scoped plan is format-specific.
 
 FogRangeLutKey fog_range_lut_key() noexcept {
   const auto& state = g_gxState.fog;
@@ -289,38 +334,42 @@ PosLayout pos_layout(GXVtxFmt fmt) noexcept {
   const auto& state = g_gxState;
   const auto& vtxFmt = state.vtxFmts[fmt];
   PosLayout l;
+  if(sActiveInputPlan && fmt==sActiveInputFmt) { // RL-NX: Stage69 reuse shared input layout, bind array memory live.
+    const auto& p=*sActiveInputPlan;const auto& a=state.arrays[GX_VA_POS];
+    l.valid=p.posType!=0;l.posOffset=p.posOffset;l.posType=static_cast<GXAttrType>(p.posType);
+    l.compType=static_cast<GXCompType>(p.compType);l.cnt=p.components;l.size=p.componentSize;l.frac=p.frac;
+    l.mtxIdxOffset=p.matrixOffset;l.array=static_cast<const u8*>(a.data);l.arraySize=a.size;
+    l.arrayStride=a.stride;l.arrayLe=a.le;return l;
+  }
+  // RL-NX (Stage101): attrs 0..8 (PNMTXIDX..TEX7MTXIDX) are always 1B direct/index8 or 2B index16.
+  const auto posType = state.vtxDesc[GX_VA_POS];
+  if (posType == GX_NONE) {
+    return l;
+  }
   u32 offset = 0;
-  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_POS; ++i) {
-    const auto attr = static_cast<GXAttr>(i);
-    const auto type = state.vtxDesc[i];
-    const auto& attrFmt = vtxFmt.attrs[i];
-    if (type == GX_NONE) {
-      continue;
-    }
-    if (attr == GX_VA_POS) {
-      l.posOffset = offset;
-      l.posType = type;
-      l.compType = attrFmt.type;
-      l.cnt = comp_cnt_count(attr, attrFmt.cnt);
-      l.size = comp_type_size(attr, attrFmt.type);
-      l.frac = attrFmt.frac;
-      const auto& array = state.arrays[GX_VA_POS];
-      l.array = static_cast<const u8*>(array.data);
-      l.arraySize = array.size;
-      l.arrayStride = array.stride;
-      l.arrayLe = array.le;
-      l.valid = true;
-      return l;
-    }
-    if (attr == GX_VA_PNMTXIDX) {
-      l.mtxIdxOffset = static_cast<int>(offset);
-    }
-    if (type == GX_DIRECT) {
-      offset += comp_type_size(attr, attrFmt.type) * comp_cnt_count(attr, attrFmt.cnt);
-    } else {
-      offset += type == GX_INDEX8 ? 1 : 2;
+  if (const auto t0 = state.vtxDesc[GX_VA_PNMTXIDX]; t0 != GX_NONE) {
+    l.mtxIdxOffset = 0;
+    offset += (t0 == GX_INDEX16) ? 2u : 1u;
+  }
+  for (int i = GX_VA_TEX0MTXIDX; i < GX_VA_POS; ++i) {
+    const auto t = state.vtxDesc[i];
+    if (t != GX_NONE) {
+      offset += (t == GX_INDEX16) ? 2u : 1u;
     }
   }
+  const auto& attrFmt = vtxFmt.attrs[GX_VA_POS];
+  l.posOffset = offset;
+  l.posType = posType;
+  l.compType = attrFmt.type;
+  l.cnt = comp_cnt_count(GX_VA_POS, attrFmt.cnt);
+  l.size = comp_type_size(GX_VA_POS, attrFmt.type);
+  l.frac = attrFmt.frac;
+  const auto& array = state.arrays[GX_VA_POS];
+  l.array = static_cast<const u8*>(array.data);
+  l.arraySize = array.size;
+  l.arrayStride = array.stride;
+  l.arrayLe = array.le;
+  l.valid = true;
   return l;
 }
 
@@ -676,9 +725,10 @@ Mat4x4<float> shader_projection() noexcept {
   return proj;
 }
 
-void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noexcept {
+// RL-NX (Stage104): Allow callers with an already-computed PosLayout to avoid recomputing pos_layout(fmt).
+void note_zfreeze_reference_layout(const PosLayout& layout, const u8* lastVerts, u32 vtxSize) noexcept {
   auto& z = sZRef;
-  z.layout = pos_layout(fmt);
+  z.layout = layout;
   if (!z.layout.valid || 3 * vtxSize > z.verts.size()) {
     z.pending = false;
     return;
@@ -694,6 +744,10 @@ void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noex
   z.depthRange = lvp.zfar - lvp.znear;
   z.vp = g_gxState.renderViewport;
   z.pending = true;
+}
+
+void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noexcept {
+  note_zfreeze_reference_layout(pos_layout(fmt), lastVerts, vtxSize);
 }
 
 // The binormal / tangent cache (GXState::nbtCache): a draw whose format has NBT normals leaves its
@@ -862,8 +916,13 @@ void update_zfreeze_plane() noexcept {
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
+// RL-NX: Stage 67 typed records call the same state and draw handlers as the legacy FIFO.
+static void draw_prim(GXPrimitive,GXVtxFmt,u16,ByteReader&,const rlnx::gxprep::InputPlan* =nullptr) noexcept; // RL-NX: Stage69.
+static bool handle_decoded(ByteReader& reader) noexcept;
+
 
 ProcessResult process(const u8* data, u32 size) noexcept {
+  if(native::active())native::violation(true); // RL-NX: Stage71 no hidden legacy decoder fallback.
   ZoneScoped;
   ByteReader reader{{data, size}};
 
@@ -872,6 +931,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     u8 opcode = cmd & CP_OPCODE_MASK;
 
     switch (opcode) {
+    case rlnx::gxdecode::Opcode: // RL-NX: Stage 67 process-local records, never public GX bytes.
+      if(handle_decoded(reader))return {static_cast<u32>(reader.offset()),true};
+      break;
     case CP_CMD_NOP:
       continue;
 
@@ -1053,6 +1115,27 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
+  // RL-NX (Stage90): Route immediate draws through NativeSceneRuntime (transient frame-ring
+  // geometry + O(1) MRU material cache + zero-copy 5-block component dedup + parallel writes).
+  if (rlnxNativeSceneActive()) {
+    if (auto* sceneRt = scene::NativeSceneRuntime::ensure_active()) {
+      uint32_t instCount = 1;
+      if (prim == GX_LINES) instCount = vtxCount / 2;
+      else if (prim == GX_LINESTRIP) instCount = vtxCount - 1;
+      else if (prim == GX_POINTS) instCount = vtxCount;
+      if (sceneRt->try_submit_immediate_draw(prim, fmt, vtxCount, vertRange, idxRange,
+                                             numIndices, instCount, immediates, state)) {
+        cache.hasPipeline = false;
+        cache.uniformRange = {};
+        cache.lastDrawFmt = fmt;
+        cache.lineMode = lineMode;
+        cache.zFreezePlaneGen = state.zFreezePlaneGen;
+        cache.nbtCacheGen = state.nbtCacheGen;
+        state.dirty = 0;
+        return;
+      }
+    }
+  }
   const auto targetLayoutKey = gfx::get_render_target_layout().key;
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
@@ -1060,8 +1143,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     const bool hadPipeline = cache.hasPipeline;
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
-    populate_pipeline_config(cache.config, prim, fmt);
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
+    // RL-NX: Compatibility and native scene compilation use identical explicit semantic inputs.
+    const auto material = scene::compile_material(state, prim, fmt);
+    cache.config = material.pipeline;
+    cache.shaderInfo = material.shader;
 #ifndef NDEBUG
     validate_shader_config(cache.config.shaderConfig, cache.shaderInfo, g_gxState.numTexGens);
 #endif
@@ -1194,10 +1279,16 @@ static constexpr u16 trunc_vtx_count(GXPrimitive prim, u16 vtxCount) noexcept {
   }
 }
 
-static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
+static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader,
+                      const rlnx::gxprep::InputPlan* inputPlan) noexcept {
+  // RL-NX: Stage69 scoped immutable input state; early returns restore legacy decoding.
+  struct InputScope {const rlnx::gxprep::InputPlan* previous;GXVtxFmt previousFmt;
+    ~InputScope(){sActiveInputPlan=previous;sActiveInputFmt=previousFmt;}} inputScope{sActiveInputPlan,sActiveInputFmt};
+  sActiveInputPlan=inputPlan;sActiveInputFmt=fmt;
   ZoneScoped;
   u32 vtxSize;
-  if (g_gxState.lastVtxFmt == fmt)
+  if(inputPlan)vtxSize=inputPlan->stride; // RL-NX: Stage69 bridge already decoded this format.
+  else if (g_gxState.lastVtxFmt == fmt)
     LIKELY { vtxSize = g_gxState.lastVtxSize; }
   else
     UNLIKELY { vtxSize = calc_vtx_size(fmt); }
@@ -1205,6 +1296,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   u32 totalVtxBytes = vtxCount * vtxSize;
   if (totalVtxBytes > reader.remaining())
     UNLIKELY { handle_draw_overrun(totalVtxBytes, reader); }
+  // RL-NX: Consume the full encoded payload exactly once, even when the draw is shortened or dropped.
   const auto vertexData = reader.take(totalVtxBytes);
 
   vtxCount = trunc_vtx_count(prim, vtxCount);
@@ -1218,11 +1310,11 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
                        : prim == GX_POINTS ? 1
                                            : 3;
   if (vtxCount < minVerts) {
-    reader.take(totalVtxBytes);
+    // RL-NX: The payload above already advanced to the next command.
     return;
   }
 
-  const u8* verts = reader.data() + reader.offset();
+  const u8* verts = vertexData.data(); // RL-NX: Inspect this draw, not the following command.
   // A draw with nothing changed since the previous one (glyphs of a text, pieces of an element)
   // keeps its widescreen scales: no per-draw work, and an element moves as one.
   // (Screen-position sprites each have their own center, draws filling the screen their own
@@ -1289,7 +1381,13 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
-  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
+  const bool canMergeLegacy = lastDraw != nullptr && lastDraw->instanceCount == 1;
+  // RL-NX (Stage90): Preserve consecutive identical-state merging on the native scene immediate tail.
+  auto* sceneRt = (cleanState && !canMergeLegacy && rlnxNativeSceneActive()) ? scene::NativeSceneRuntime::get() : nullptr;
+  gfx::Range sceneLastVert{};
+  auto* sceneTail = sceneRt ? sceneRt->pending_immediate_tail(vtxCount, sceneLastVert) : nullptr;
+  const bool canMergeScene = sceneTail != nullptr;
+  const bool canMerge = canMergeLegacy || canMergeScene;
 
   // The frame's buffers are fixed-size: a draw that would overflow one is dropped (and counted)
   // rather than ending the program. Index bound: lines expand to 12 bytes a vertex at most, and
@@ -1302,9 +1400,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
         storageNeed += g_gxState.arrays[i].size + 256;
       }
     }
-    const size_t idxNeed = size_t(vtxCount) * 12 + (canMerge ? size_t(lastDraw->vtxCount) * 2 : 0) + 64 * 1024;
+    const size_t prevVtx = canMergeLegacy ? size_t(lastDraw->vtxCount) : (canMergeScene ? size_t(sceneTail->vertices) : 0);
+    const size_t idxNeed = size_t(vtxCount) * 12 + (canMerge ? prevVtx * 2 : 0) + 64 * 1024;
     if (!gfx::frame_has_room(totalVtxBytes + 64 * 1024, idxNeed, 64 * 1024, storageNeed)) {
-      reader.take(totalVtxBytes);
+      // RL-NX: Dropping GPU work must not consume the next command.
       gfx::note_dropped_draw();
       return;
     }
@@ -1313,8 +1412,37 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vtxCount * vtxSize, canMerge ? 0 : 4);
 
+  // RL-NX (Stage90): Merge consecutive identical-state immediate draws into native scene batch tail.
+  if (canMergeScene) {
+    u32 numIndices = 0;
+    gfx::Range idxRange{};
+    static ByteBuffer idxBuf;
+    const bool hadIndexRange = sceneTail->indices.size != 0;
+    const bool lastPlain = sceneTail->indexCount == 0 && !hadIndexRange;
+    const bool indexed = !lastPlain || prim != GX_TRIANGLES || (sceneTail->vertices % 3) != 0;
+    if (indexed && lastPlain) {
+      sceneTail->indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, sceneTail->vertices);
+    }
+    if (indexed) {
+      numIndices += prepare_idx_buffer(idxBuf, prim, sceneTail->vertices, vtxCount);
+      idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
+      idxBuf.clear();
+    }
+    CHECK(sceneLastVert.offset + sceneLastVert.size == vertRange.offset,
+          "Non-consecutive scene immediate vertex ranges ({} < {})",
+          sceneLastVert.offset + sceneLastVert.size, vertRange.offset);
+    if (hadIndexRange) {
+      CHECK(sceneTail->indices.offset + sceneTail->indices.size == idxRange.offset,
+            "Non-consecutive scene immediate index ranges ({} < {})",
+            sceneTail->indices.offset + sceneTail->indices.size, idxRange.offset);
+    }
+    sceneRt->commit_immediate_merge(vertRange.size, idxRange, vtxCount, numIndices);
+    gfx::detail::increment_merged_draw_count();
+    return;
+  }
+
   // Try to merge with previous draw call
-  if (canMerge) {
+  if (canMergeLegacy) {
     u32 numIndices = 0;
     gfx::Range idxRange;
     static ByteBuffer idxBuf;
@@ -1356,6 +1484,151 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   handle_draw_unmerged(prim, fmt, vtxCount, vertRange);
 }
 
+// RL-NX (Stage75): Replace per-primitive geometry preparation with a compiled mesh submission.
+// Policy-dependent paths replay original draws; no draw ordering, state, or memory-observation boundary moves.
+static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
+ auto& state=g_gxState;auto& cache=sDrawCache;const auto fmt=static_cast<GXVtxFmt>(mesh.format);
+ if(state.projType==GX_ORTHOGRAPHIC||state.fillScreen||state.zFreeze||state.cullMode==GX_CULL_ALL||reads_nbt_cache(fmt)||
+    state.vtxDesc[GX_VA_POS]==GX_NONE||calc_vtx_size(fmt)!=mesh.stride)return false;
+ const auto layout=pos_layout(fmt);const auto& plan=mesh.input;
+ if(!layout.valid||layout.posOffset!=plan.posOffset||unsigned(layout.posType)!=plan.posType||
+    unsigned(layout.compType)!=plan.compType||layout.cnt!=plan.components||layout.size!=plan.componentSize||
+    layout.frac!=plan.frac||layout.mtxIdxOffset!=plan.matrixOffset)return false;
+ const auto ps=widescreen_scale(fmt,mesh.vertices.data(),mesh.vertexCount,mesh.stride,GX_TRIANGLES);
+ if(ps.x!=state.projXScale||ps.y!=state.projYScale||ps.xOffset!=state.projXOffsetScale||ps.xAdd!=state.projXAdd||ps.yAdd!=state.projYAdd){
+  state.projXScale=ps.x;state.projYScale=ps.y;state.projXOffsetScale=ps.xOffset;state.projXAdd=ps.xAdd;state.projYAdd=ps.yAdd;state.dirty|=DirtyUniform;
+ }
+ const bool clean=state.dirty==0&&fmt==cache.lastDrawFmt&&cache.lineMode==0;
+ auto* previous=clean?gfx::get_last_draw_command<DrawData>():nullptr;
+ if(previous&&previous->instanceCount==1&&uint64_t(previous->vtxCount)+mesh.vertexCount>65535)return false; // RL-NX: preserve original overflow path.
+ const bool merge=previous&&previous->instanceCount==1;
+ size_t storage=64*1024;for(int i=GX_VA_POS;i<=GX_VA_TEX7;++i)if((state.vtxDesc[i]==GX_INDEX8||state.vtxDesc[i]==GX_INDEX16)&&state.arrays[i].cachedRange.size==0)storage+=state.arrays[i].size+256;
+ const size_t indexBytes=mesh.indices.size()*2+(merge?size_t(previous->vtxCount)*2:0)+64*1024;
+ // RL-NX: Preserve partial-frame overflow behavior by replaying smaller original draws if the bundle cannot fit.
+ if(!gfx::frame_has_room(mesh.vertices.size()+64*1024,indexBytes,64*1024,storage))return false;
+ // RL-NX: State-cache generation and reference observations retain original per-draw order;
+ // geometry conversion, array scans, resource setup and GPU uploads are performed once per mesh.
+ // RL-NX (Stage104): No state changes occur between mesh draws; only the final draw's zfreeze ref and NBT survive.
+ if(!mesh.draws.empty()){
+  const auto& draw=mesh.draws.back();
+  const auto* last=mesh.vertices.data()+size_t(draw.vertexBase)*mesh.stride;
+  note_zfreeze_reference_layout(layout,last+(draw.vertices-3)*mesh.stride,mesh.stride);
+  note_nbt(fmt,last+(draw.vertices-1)*mesh.stride);
+ }
+ // RL-NX (Stage87): Persistent GPU geometry + cached material + split-component native scene path.
+ if(rlnxNativeSceneActive()){
+  if(auto* sceneRt=scene::NativeSceneRuntime::ensure_active()){
+   if(sceneRt->try_submit_compiled_mesh(mesh,state)){
+    cache.hasPipeline=false;cache.uniformRange={};
+    cache.lastDrawFmt=fmt;cache.lineMode=0;
+    cache.zFreezePlaneGen=state.zFreezePlaneGen;cache.nbtCacheGen=state.nbtCacheGen;
+    state.dirty=0;
+    for(size_t i=1;i<mesh.draws.size();++i)gfx::detail::increment_merged_draw_count();
+    return true;
+   }
+  }
+ }
+ if(merge){
+  static std::vector<u16> rebased;rebased.clear();const bool indexed=previous->idxRange.size!=0;
+  if(!indexed){rebased.reserve(previous->vtxCount+mesh.indexCount);for(u32 i=0;i<previous->vtxCount;++i)rebased.push_back(u16(i));}
+  else rebased.reserve(mesh.indexCount);
+  for(u16 i:mesh.indices)rebased.push_back(u16(previous->vtxCount+i));
+  const auto v=gfx::push_verts(mesh.vertices.data(),mesh.vertices.size(),0);
+  const auto ix=gfx::push_indices(reinterpret_cast<const u8*>(rebased.data()),rebased.size()*2,indexed?0:4);
+  CHECK(previous->vertRange.offset+previous->vertRange.size==v.offset,"mesh vertex append must be contiguous");
+  if(indexed)CHECK(previous->idxRange.offset+previous->idxRange.size==ix.offset,"mesh index append must be contiguous");
+  previous->vertRange.size+=v.size;previous->vtxCount+=mesh.vertexCount;
+  if(indexed){previous->idxRange.size+=ix.size;previous->indexCount+=mesh.indexCount;}
+  else{previous->idxRange=ix;previous->indexCount=u32(rebased.size());}
+ }else{
+  const auto v=gfx::push_verts(mesh.vertices.data(),mesh.vertices.size(),4);
+  const auto ix=gfx::push_indices(reinterpret_cast<const u8*>(mesh.indices.data()),mesh.indices.size()*2,4);
+  push_gx_draw(GX_TRIANGLES,fmt,u16(mesh.vertexCount),v,ix,mesh.indexCount);
+ }
+ for(size_t i=merge?0:1;i<mesh.draws.size();++i)gfx::detail::increment_merged_draw_count();
+ return true;
+}
+
+// RL-NX: Stage 67 both transports use one array-state consumer and dirty/cache rules.
+static void apply_array(u32 attrIdx,void* newData,u32 arraySize,bool le) noexcept {
+    auto& array = g_gxState.arrays[attrIdx];
+    if (array.data != newData || array.size != arraySize || array.le != le) {
+      if (array.le != le) {
+        // Endianness is baked into the shader
+        g_gxState.dirty |= DirtyPipeline;
+      }
+      array.data = newData;
+      array.size = arraySize;
+      array.le = le;
+      array.cachedRange = {};
+      g_gxState.dirty |= DirtyImmediates;
+    }
+}
+
+// RL-NX: Stage 67 native fields are copied out, not dereferenced at unaligned stream addresses.
+static bool handle_decoded(ByteReader& reader) noexcept {
+  using namespace rlnx::gxdecode;
+  const auto fields=reader.take(7);
+  Header h{};std::memcpy(reinterpret_cast<u8*>(&h)+1,fields.data(),7);
+  static u64 calls=0,totals[6]{};
+  AURORA_ASSERT(unsigned(h.kind)<7,"invalid decoded kind {}",unsigned(h.kind));
+  if(unsigned(h.kind)<5)totals[unsigned(h.kind)]+=h.kind==Kind::Bp?h.count:1;
+  else if(h.kind==Kind::PreparedDraw)++totals[3];
+  totals[5]+=h.kind==Kind::Bp?4*h.count+8:h.kind==Kind::Xf?4*h.count+8:h.kind==Kind::Array?17:h.kind==Kind::InputPlan?sizeof(rlnx::gxprep::InputPlan)+8:h.kind==Kind::PreparedDraw?12:8; // RL-NX: Stage69 native metadata accounting.
+  if((calls&255)==0)for(unsigned i=0;i<6;++i)s_decodedPublished[i].store(totals[i],std::memory_order_relaxed);
+  if(++calls==1)Log.info("GX DECODED FIFO executed: typed state/draw records");
+  switch(h.kind) {
+  case Kind::InputPlan: {
+    AURORA_ASSERT(h.count<8,"invalid input format {}",h.count);
+    auto& saved=sPreparedInputs[h.count];
+    std::memcpy(&saved.plan,reader.take(sizeof(saved.plan)).data(),sizeof(saved.plan));saved.version=h.arg;saved.checked=~0ull;
+    rlnx::gxprep::note(0);break;
+  }
+  case Kind::PreparedDraw: {
+    const u32 version=load<u32>(reader.take(4).data());auto& saved=sPreparedInputs[h.arg&7];
+    AURORA_ASSERT(version && saved.version==version,"stale prepared input plan");
+    // RL-NX: Stage69 validate once per input mutation, including raw/API CP paths.
+    // Unsupported/incomplete formats keep the original decoder rather than trusting a plan.
+    if(saved.checked!=g_gxState.inputGeneration) {
+      const auto fmt=static_cast<GXVtxFmt>(h.arg&7);const auto l=pos_layout(fmt);const auto& p=saved.plan;
+      saved.compatible=calc_vtx_size(fmt)==p.stride && l.valid==(p.posType!=0) &&
+        (!l.valid || (l.posOffset==p.posOffset && unsigned(l.posType)==p.posType &&
+         unsigned(l.compType)==p.compType && l.cnt==p.components && l.size==p.componentSize &&
+         l.frac==p.frac && l.mtxIdxOffset==p.matrixOffset));
+      saved.checked=g_gxState.inputGeneration;
+    }
+    if(saved.compatible) {
+      static bool reported=false;if(!reported){reported=true;Log.info("GX PREPARED input executed: shared vertex plan");}
+      rlnx::gxprep::note(1);
+    }
+    draw_prim(static_cast<GXPrimitive>(h.arg&CP_OPCODE_MASK),static_cast<GXVtxFmt>(h.arg&CP_VAT_MASK),h.count,reader,saved.compatible?&saved.plan:nullptr);
+    break;
+  }
+  case Kind::Bp:
+    for(u32 i=0;i<h.count;++i) {
+      const u32 value=load<u32>(reader.take(4).data());handle_bp(value);
+      // RL-NX: Stop at the same draw-done boundary. Producer seals draw-done runs immediately.
+      if(value>>24==GX_BP_REG_DRAWDONE) {
+        AURORA_ASSERT(i+1==h.count,"decoded draw-done must end its BP run");return true;
+      }
+    }
+    break;
+  case Kind::Cp: handle_cp(u8(h.count),h.arg);break;
+  case Kind::Xf: handle_xf(u16(h.arg),reader.take(u32(h.count)*4));break;
+  case Kind::Draw:
+    draw_prim(static_cast<GXPrimitive>(h.arg&CP_OPCODE_MASK),static_cast<GXVtxFmt>(h.arg&CP_VAT_MASK),h.count,reader);
+    break;
+  case Kind::Array: {
+    AURORA_ASSERT(h.count<16,"invalid decoded array slot {}",h.count);
+    const auto data=reinterpret_cast<void*>(load<u64>(reader.take(8).data()));
+    const bool le=reader.read<u8>()==1;
+    apply_array(h.count+GX_VA_POS,data,h.arg,le);
+    break;
+  }
+  default: FATAL("invalid decoded record {}",unsigned(h.kind));
+  }
+  return false;
+}
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
   const auto prim = static_cast<GXPrimitive>(cmd & CP_OPCODE_MASK);
@@ -1405,19 +1678,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u32 arraySize = reader.read<u32>();
     const bool le = reader.read<u8>() == 1;
 
-    auto& array = g_gxState.arrays[attrIdx];
-    const auto newData = reinterpret_cast<void*>(arrayAddr);
-    if (array.data != newData || array.size != arraySize || array.le != le) {
-      if (array.le != le) {
-        // Endianness is baked into the shader
-        g_gxState.dirty |= DirtyPipeline;
-      }
-      array.data = newData;
-      array.size = arraySize;
-      array.le = le;
-      array.cachedRange = {};
-      g_gxState.dirty |= DirtyImmediates;
-    }
+    apply_array(attrIdx,reinterpret_cast<void*>(arrayAddr),arraySize,le);
   } else if (subCmd == GX_AURORA_LOAD_TEXOBJ) {
     const auto texMapId = reader.read<u8>();
     CHECK(texMapId < MaxTextures, "invalid texture map id {}", texMapId);
@@ -1628,6 +1889,7 @@ void handle_aurora(ByteReader& reader) noexcept {
 }
 
 void clear_draw_cache() noexcept {
+  clear_prepared_resources(); // RL-NX: Stage69 no prepared resource lease crosses a frame.
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
@@ -1635,3 +1897,268 @@ void clear_draw_cache() noexcept {
 }
 
 } // namespace aurora::gx::fifo
+
+// RL-NX: Stage71 all mutable decoded GX state and recording belong to the translator thread.
+// GPU resource/uniform/geometry preparation reuses the tested implementation directly, not its byte decoder.
+namespace {
+std::atomic<void(*)()> sTranslatorSync{nullptr}; // RL-NX: Stage71 drained external-owner handoff.
+std::atomic<bool> sTranslatorWanted{false},sTranslatorActive{false},sTranslatorBooted{false};
+// RL-NX: Stage73 requested and effective scheduler modes never change ownership mid-frame.
+std::atomic<bool> sScheduledWanted{false},sScheduledActive{false};
+std::atomic<uint64_t> sTranslatorPublished[8]{};
+uint64_t sTranslatorTotals[8]{};
+void translatorNote(unsigned i) {
+ ++sTranslatorTotals[i];static uint32_t n=0;
+ if((++n&255)==0)for(unsigned j=1;j<8;++j)sTranslatorPublished[j].store(sTranslatorTotals[j],std::memory_order_relaxed);
+}
+}
+extern "C" void rlnxGxTranslatorSet(int on) {
+ sTranslatorWanted.store(on!=0,std::memory_order_relaxed);
+ aurora::Module{"gx-translator"}.info("GX TRANSLATOR requested {}{} (R2_GX_TRANSLATOR)",on?"on":"off",sTranslatorBooted.load()?"; restart to apply":"");
+}
+extern "C" int rlnxGxTranslatorOn(){return sTranslatorWanted.load(std::memory_order_relaxed);}
+extern "C" int rlnxGxTranslatorActive(){return sTranslatorActive.load(std::memory_order_relaxed);}
+extern "C" void rlnxGxScheduledSet(int on){
+ sScheduledWanted.store(on!=0,std::memory_order_relaxed);
+ aurora::Module{"gx-translator"}.info("GX SCHEDULED requested {}{}",on?"on":"off",sTranslatorBooted.load()?"; restart to apply":"");
+}
+extern "C" int rlnxGxScheduledOn(){return sScheduledWanted.load(std::memory_order_relaxed);}
+extern "C" int rlnxGxScheduledActive(){return sScheduledActive.load(std::memory_order_relaxed);}
+extern "C" void rlnxGxTranslatorBoot(){
+ sTranslatorActive.store(sTranslatorWanted.load(std::memory_order_relaxed),std::memory_order_relaxed);
+ sScheduledActive.store(rlnxGxTranslatorActive()&&rlnxGxScheduledOn(),std::memory_order_relaxed); // RL-NX: Stage73.
+ sTranslatorBooted.store(true,std::memory_order_relaxed);
+ aurora::Module{"gx-translator"}.info("GX SCHEDULED active {}: typed preparation jobs, ordered async frame boundaries",rlnxGxScheduledActive()?"on":"off");
+ aurora::Module{"gx-translator"}.info("GX TRANSLATOR active {}: {}",rlnxGxTranslatorActive()?"on":"off",rlnxGxScheduledActive()?"game -> original snapshots -> translator -> typed preparation jobs -> native render packets":"game -> original snapshots -> single translator/preparation -> native render packets"); // RL-NX: Stage73 mode-specific ownership.
+}
+extern "C" void rlnxGxTranslatorTotals(uint64_t* out){for(unsigned i=0;i<8;++i)out[i]=sTranslatorPublished[i].load(std::memory_order_relaxed);}
+namespace aurora::gx::native {
+static constexpr Module Log{"gx-translator"}; // RL-NX: Stage71 invariant diagnostics.
+void install_sync(void(*sync)()){sTranslatorSync.store(sync,std::memory_order_release);}
+// RL-NX: Stage73 consumer callbacks must never wait for their upstream producer or themselves.
+void synchronize(){if(fifo::native_owner())return;if(auto sync=sTranslatorSync.load(std::memory_order_acquire))sync();if(rlnxGxScheduledActive())fifo::drain();}
+void source_command(){auto n=++sTranslatorTotals[0];if((n&255)==0)sTranslatorPublished[0].store(n,std::memory_order_relaxed);}
+void source_commands(uint32_t count){sTranslatorTotals[0]+=count;sTranslatorPublished[0].store(sTranslatorTotals[0],std::memory_order_relaxed);} // RL-NX: Stage75 bulk source accounting.
+void violation(bool decode){
+ const unsigned i=decode?7:6;++sTranslatorTotals[i];sTranslatorPublished[i].store(sTranslatorTotals[i],std::memory_order_relaxed);
+ FATAL("GX TRANSLATOR invariant: legacy {} reached",decode?"decoder":"rewritten FIFO writer");
+}
+namespace immediate { // RL-NX: Stage73 sole preparation-owner implementations.
+void bp(uint32_t v){if(v>>24==0x52)translatorNote(5);fifo::handle_bp(v);if(v>>24==GX_BP_REG_DRAWDONE)fifo::notify_draw_done();}
+void cp(uint8_t reg,uint32_t v){fifo::handle_cp(reg,v);}
+void xf(uint16_t addr,std::span<const uint8_t> words){fifo::handle_xf(addr,words);}
+void draw(uint8_t op,uint16_t count,std::span<const uint8_t> vertices){
+ static bool once=false;if(!once){once=true;Module{"gx-translator"}.info("GX TRANSLATOR draw executed: no rewritten FIFO, no Aurora command decoder");}
+ translatorNote(1);ByteReader reader{vertices};
+ fifo::draw_prim(static_cast<GXPrimitive>(op&GX_OPCODE_MASK),static_cast<GXVtxFmt>(op&7),count,reader);
+ AURORA_ASSERT(reader.empty(),"native draw did not consume its original vertex span");
+}
+// RL-NX: Stage71 input fields are already decoded by the translator; no command interpreter here.
+void indexed_xf(uint32_t slot,uint32_t index,uint16_t dst,uint16_t count){
+ AURORA_ASSERT(slot>=12&&slot<16,"native indexed XF slot");const auto& a=g_gxState.arrays[GX_VA_POS+slot];
+ const u32 offset=index*a.stride;AURORA_ASSERT(a.data&&offset<=a.size&&u32(count)*4<=a.size-offset,"native indexed XF bounds");
+ fifo::copy_xf_data(dst,static_cast<const u8*>(a.data)+offset,count,a.le?std::endian::little:std::endian::big);
+}
+void invalidate_vertices(){for(auto& a:g_gxState.arrays)a.cachedRange={};g_gxState.dirty|=DirtyImmediates;}
+void array(uint32_t n,const void* data,uint32_t size,bool le){translatorNote(2);AURORA_ASSERT(n<16,"native array slot");fifo::apply_array(n+GX_VA_POS,const_cast<void*>(data),size,le);}
+void texture(uint8_t texMapId,const void* newData,uint32_t newWidth,uint32_t newHeight,uint32_t newFormat,uint32_t newTlut,bool mips,uint32_t newTexObjId,uint32_t newTexDataVersion){
+ translatorNote(3);AURORA_ASSERT(texMapId<MaxTextures,"native texture slot");auto& slot=g_gxState.loadedTextures[texMapId];
+ const u8 newFlags=(slot.flags&~0x81u)|(mips?1u:0u);
+ if(slot.data!=newData||slot.mWidth!=newWidth||slot.mHeight!=newHeight||slot.mFormat!=newFormat||slot.tlut!=newTlut||slot.flags!=newFlags||slot.texObjId!=newTexObjId||slot.texDataVersion!=newTexDataVersion){
+  slot.data=newData;slot.mWidth=newWidth;slot.mHeight=newHeight;slot.mFormat=newFormat;slot.tlut=static_cast<GXTlut>(newTlut);slot.flags=newFlags;slot.texObjId=newTexObjId;slot.texDataVersion=newTexDataVersion;g_gxState.dirty|=DirtyTextures;
+ }
+}
+void tlut(uint8_t idx,const void* data,uint32_t format,uint16_t entries,uint32_t id,uint32_t version){
+ translatorNote(4);AURORA_ASSERT(idx<MaxTluts,"native TLUT slot");auto& slot=g_gxState.loadedTluts[idx];const u8 flags=slot.flags&~0x80u;
+ if(slot.data!=data||slot.format!=format||slot.numEntries!=entries||slot.tlutObjId!=id||slot.tlutDataVersion!=version||slot.flags!=flags){
+  if(slot.tlutObjId!=id||slot.tlutDataVersion!=version)gx::texture::invalidate_bindings();
+  slot.data=data;slot.format=static_cast<GXTlutFmt>(format);slot.numEntries=entries;slot.tlutObjId=id;slot.tlutDataVersion=version;slot.flags=flags;g_gxState.dirty|=DirtyTextures;
+ }
+}
+void texture_pointer(uint8_t idx,const void* data){AURORA_ASSERT(idx<MaxTextures,"native texture slot");auto& slot=g_gxState.loadedTextures[idx];if(slot.data!=data){slot.data=data;slot.texObjId=0;slot.texDataVersion=0;g_gxState.dirty|=DirtyTextures;}}
+void copy_source(int32_t x,int32_t y,int32_t w,int32_t h,bool display){if(display)g_gxState.dispCopySrc={x,y,w,h};else g_gxState.texCopySrc={x,y,w,h};}
+void copy_destination(uint32_t w,uint32_t h,uint32_t fmt,bool half){g_gxState.texCopyDstWidth=w;g_gxState.texCopyDstHeight=h;g_gxState.texCopyFmt=static_cast<GXTexFmt>(fmt);g_gxState.texCopyDstWide=true;}
+void copy_pointer(const void* p){g_gxState.texCopyDest=p;}
+void display_destination(int32_t y,uint32_t h){g_gxState.dispCopyDstY=y;g_gxState.xfbHeight=h;}
+void screen_space(bool on){if(on!=g_gxState.screenSpace2D){g_gxState.screenSpace2D=on;g_gxState.dirty|=DirtyUniform;}}
+void fill_screen(bool on,float x,float y){if(on!=g_gxState.fillScreen||x!=g_gxState.fillShiftX||y!=g_gxState.fillShiftY){g_gxState.fillScreen=on;g_gxState.fillShiftX=x;g_gxState.fillShiftY=y;g_gxState.dirty|=DirtyUniform;}}
+void viewport(float x,float y,float w,float h,float nearZ,float farZ){set_render_viewport({x,y,w,h,nearZ,farZ});}
+void scissor(int32_t x,int32_t y,int32_t w,int32_t h){set_render_scissor({x,y,w,h});}
+void projection(const float* values){for(int r=0;r<4;++r)for(int c=0;c<4;++c)g_gxState.proj[r][c]=values[r*4+c];for(u32 reg=0x20;reg<=0x26;++reg)g_gxState.xfRegValid.reset(reg);g_gxState.dirty|=DirtyUniform;}
+void polygon_offset(float a,float b,float c,float d,float e){auto& s=g_gxState;if(s.frontOffset!=a||s.frontScale!=b||s.backOffset!=c||s.backScale!=d||s.clamp!=e){s.frontOffset=a;s.frontScale=b;s.backOffset=c;s.backScale=d;s.clamp=e;s.dirty|=DirtyPipeline;}}
+void draws_blocking(bool v){if(v!=g_gxState.drawsBlocking){g_gxState.drawsBlocking=v;g_gxState.dirty|=DirtyPipeline;}}
+void clear(uint8_t flags,int32_t x,int32_t y,int32_t w,int32_t h,uint8_t r,uint8_t g,uint8_t b,uint8_t a,uint32_t z){clear_efb({x,y,w,h},flags&8,flags&1,flags&2,flags&4,GXColor{r,g,b,a},z);}
+void offscreen(uint32_t w,uint32_t h,bool begin){if(begin)gfx::begin_offscreen(w,h);else gfx::end_offscreen();}
+void destroy(uint32_t kind,uint64_t v){if(kind==0)evict_texture_object(uint32_t(v));else if(kind==1)evict_tlut_object(uint32_t(v));else evict_copy_texture(reinterpret_cast<const void*>(v));}
+void debug(uint32_t kind,const char* p,uint32_t size){if(kind==0)gfx::push_debug_group(std::string(p,size));else if(kind==1)pop_debug_group();else gfx::insert_debug_marker(std::string(p,size));}
+void draw_sized(uint8_t op,std::span<const uint8_t> vertices){if(vertices.empty())return;auto fmt=static_cast<GXVtxFmt>(op&7);const u32 stride=g_gxState.lastVtxFmt==fmt?g_gxState.lastVtxSize:fifo::calc_vtx_size(fmt);AURORA_ASSERT(stride&&vertices.size()%stride==0&&vertices.size()/stride<=0xffff,"native sized draw");draw(op,uint16_t(vertices.size()/stride),vertices);}
+void draw_indexed(uint8_t op,uint16_t count,std::span<const uint8_t> indices,std::span<const uint8_t> vertices){
+ AURORA_ASSERT((op&GX_OPCODE_MASK)==GX_TRIANGLES&&indices.size()%2==0,"native indexed draw");
+ const auto fmt=static_cast<GXVtxFmt>(op&7);const u32 stride=g_gxState.lastVtxFmt==fmt?g_gxState.lastVtxSize:fifo::calc_vtx_size(fmt);
+ AURORA_ASSERT(vertices.size()==u32(count)*stride,"native indexed vertex span"); // RL-NX: Stage71 never expose a partial vertex block.
+ const auto idx=gfx::push_indices(indices.data(),indices.size(),4);const auto vert=gfx::push_verts(vertices.data(),vertices.size(),4);
+ if(!indices.empty())fifo::push_gx_draw(GX_TRIANGLES,static_cast<GXVtxFmt>(op&7),count,vert,idx,indices.size()/2);
+}
+} // namespace immediate
+// RL-NX: Stage73 compile-time typed jobs; no operation tag switch or GX interpretation.
+// RL-NX: Stage73 adjacent BP commits share one typed job and one capture, not one allocation/call each.
+namespace { uint32_t sPendingBp[128];uint32_t sPendingBpCount=0; }
+void flush_pending(){
+ // RL-NX (Stage99B): check !sPendingBpCount first to avoid ~20k/frame out-of-line TLS native_owner() calls.
+ if(!sPendingBpCount||fifo::native_owner())return;
+ const auto count=sPendingBpCount;sPendingBpCount=0;
+ fifo::submit_native([=](const uint8_t* values,const uint8_t*){
+   for(uint32_t i=0;i<count;++i){uint32_t v;memcpy(&v,values+i*4,4);immediate::bp(v);}
+ },{reinterpret_cast<const uint8_t*>(sPendingBp),count*4});
+}
+void bp(uint32_t v){
+ // RL-NX (Stage99B): if already batching BP values, queue is known enabled -> skip out-of-line TLS check.
+ if(sPendingBpCount==0 && !fifo::native_queue_enabled()){immediate::bp(v);return;}
+ sPendingBp[sPendingBpCount++]=v;if(sPendingBpCount==128)[[unlikely]]flush_pending();
+}
+void cp(uint8_t reg,uint32_t v){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::cp(reg,v);});}
+void xf(uint16_t addr,std::span<const uint8_t> words){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::xf(addr,{_payload0,words.size()});},words);}
+void draw(uint8_t op,uint16_t count,std::span<const uint8_t> vertices){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::draw(op,count,{_payload0,vertices.size()});},vertices);}
+void indexed_xf(uint32_t slot,uint32_t index,uint16_t dst,uint16_t count){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::indexed_xf(slot,index,dst,count);});}
+void invalidate_vertices(){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::invalidate_vertices();});}
+void array(uint32_t n,const void* data,uint32_t size,bool le){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::array(n,data,size,le);});}
+void texture(uint8_t texMapId,const void* newData,uint32_t newWidth,uint32_t newHeight,uint32_t newFormat,uint32_t newTlut,bool mips,uint32_t newTexObjId,uint32_t newTexDataVersion){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::texture(texMapId,newData,newWidth,newHeight,newFormat,newTlut,mips,newTexObjId,newTexDataVersion);});}
+void tlut(uint8_t idx,const void* data,uint32_t format,uint16_t entries,uint32_t id,uint32_t version){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::tlut(idx,data,format,entries,id,version);});}
+void texture_pointer(uint8_t idx,const void* data){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::texture_pointer(idx,data);});}
+void copy_source(int32_t x,int32_t y,int32_t w,int32_t h,bool display){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::copy_source(x,y,w,h,display);});}
+void copy_destination(uint32_t w,uint32_t h,uint32_t fmt,bool half){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::copy_destination(w,h,fmt,half);});}
+void copy_pointer(const void* p){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::copy_pointer(p);});}
+void display_destination(int32_t y,uint32_t h){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::display_destination(y,h);});}
+void screen_space(bool on){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::screen_space(on);});}
+void fill_screen(bool on,float x,float y){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::fill_screen(on,x,y);});}
+void viewport(float x,float y,float w,float h,float nearZ,float farZ){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::viewport(x,y,w,h,nearZ,farZ);});}
+void scissor(int32_t x,int32_t y,int32_t w,int32_t h){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::scissor(x,y,w,h);});}
+void projection(const float* values){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::projection(reinterpret_cast<const float*>(_payload0));},std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(values),64});}
+void polygon_offset(float a,float b,float c,float d,float e){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::polygon_offset(a,b,c,d,e);});}
+void draws_blocking(bool v){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::draws_blocking(v);});}
+void clear(uint8_t flags,int32_t x,int32_t y,int32_t w,int32_t h,uint8_t r,uint8_t g,uint8_t b,uint8_t a,uint32_t z){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::clear(flags,x,y,w,h,r,g,b,a,z);});}
+void offscreen(uint32_t w,uint32_t h,bool begin){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::offscreen(w,h,begin);});}
+void destroy(uint32_t kind,uint64_t v){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::destroy(kind,v);});}
+void debug(uint32_t kind,const char* p,uint32_t size){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::debug(kind,reinterpret_cast<const char*>(_payload0),size);},std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(p),size});}
+void draw_sized(uint8_t op,std::span<const uint8_t> vertices){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::draw_sized(op,{_payload0,vertices.size()});},vertices);}
+void draw_indexed(uint8_t op,uint16_t count,std::span<const uint8_t> indices,std::span<const uint8_t> vertices){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::draw_indexed(op,count,{_payload0,indices.size()},{_payload1,vertices.size()});},indices,vertices);}
+// RL-NX: Stage75 one owned preparation job per mesh; compiled arrays are never copied into the job arena.
+void mesh(rlnx::gxmesh::Mesh* mesh){
+ flush_pending();mesh->retain();
+ fifo::submit_native([=](const uint8_t*,const uint8_t*){
+  if(fifo::draw_compiled_mesh(*mesh)){
+   static bool first=true;if(first){first=false;Module{"gx-mesh"}.info("GX MESHES executed: reusable compiled geometry, one preparation submission per run");} // RL-NX: Stage75 actual execution proof.
+   rlnx::gxmesh::counters[3].fetch_add(mesh->draws.size(),std::memory_order_relaxed);
+   rlnx::gxmesh::counters[4].fetch_add(1,std::memory_order_relaxed);
+   for(size_t i=0;i<mesh->draws.size();++i)translatorNote(1);
+  }else{
+   rlnx::gxmesh::counters[5].fetch_add(1,std::memory_order_relaxed);
+   for(const auto& d:mesh->draws)immediate::draw(d.op,uint16_t(d.vertices),{mesh->original.data()+d.offset+3,size_t(d.vertices)*mesh->stride});
+  }
+  mesh->release();
+ });
+}
+// RL-NX (Stage87): Ordered coarse native scene pass executed directly on Core 0.
+void scene_pass(const aurora::gx::scene::NativePassPayload* payload){
+ if(!payload)return;
+ flush_pending();
+ fifo::submit_native([payload](const uint8_t*,const uint8_t*){
+  if(auto* sceneRt=scene::NativeSceneRuntime::ensure_active()){
+   (void)sceneRt->execute_scene_pass(*payload,g_gxState);
+  }
+  delete payload;
+ });
+}
+// RL-NX (Stage89): Core 1 -> Core 0 ordered Hoth whole-pass submission.
+void submit_hoth_pass(std::vector<NativeHothBucketSubmit>&& buckets){
+ if(buckets.empty())return;
+ auto* payload=new aurora::gx::scene::NativePassPayload{};
+ payload->family=1;
+ payload->draws.reserve(buckets.size());
+ for(auto& b:buckets){
+  aurora::gx::scene::NativePassDraw d{};
+  d.vertices=std::move(b.vertices);
+  d.indices.resize(b.indices.size()*sizeof(uint16_t));
+  if(!b.indices.empty())std::memcpy(d.indices.data(),b.indices.data(),d.indices.size());
+  d.vertexCount=b.vertexCount;d.indexCount=b.indexCount;
+  d.primitive=GX_TRIANGLES;d.vtxFmt=GX_VTXFMT0;d.inheritViewFromGx=true;
+  auto& ms = d.materialState;
+  ms.cullMode = static_cast<GXCullMode>(b.cullMode);
+  ms.zCompLocBeforeTex = b.zCompLocBeforeTex;
+  ms.depthCompare = b.depthCompare;
+  ms.depthUpdate = b.depthUpdate;
+  ms.blendMode = static_cast<GXBlendMode>(b.blendMode);
+  ms.blendFacSrc = static_cast<GXBlendFactor>(b.blendSrc);
+  ms.blendFacDst = static_cast<GXBlendFactor>(b.blendDst);
+  ms.blendOp = static_cast<GXLogicOp>(b.blendOp);
+  ms.numChans = b.numChans;
+  ms.numTevStages = b.numTevStages;
+  ms.numTexGens = b.numTexGens;
+  for (u32 k = 0; k < 4u; ++k) {
+    ms.colorRegs[k] = Vec4<float>{b.kcolors[k][0], b.kcolors[k][1], b.kcolors[k][2], b.kcolors[k][3]};
+  }
+  for (u32 m = 0; m < b.texMtxCount && m < MaxTexMtx; ++m) {
+    ms.texMtxs[m] = Mat3x4<float>{
+        Vec4<float>{b.texMtx2x4[m][0], b.texMtx2x4[m][1], b.texMtx2x4[m][2], b.texMtx2x4[m][3]},
+        Vec4<float>{b.texMtx2x4[m][4], b.texMtx2x4[m][5], b.texMtx2x4[m][6], b.texMtx2x4[m][7]},
+        Vec4<float>{0.f, 0.f, 1.f, 0.f},
+    };
+  }
+  for (u32 g = 0; g < b.numTexGens && g < MaxTexCoord; ++g) {
+    ms.tcgs[g].type = static_cast<GXTexGenType>(b.texGens[g].type);
+    ms.tcgs[g].src = static_cast<GXTexGenSrc>(b.texGens[g].src);
+    ms.tcgs[g].mtx = static_cast<GXTexMtx>(b.texGens[g].mappedMtx);
+    ms.tcgs[g].normalize = b.texGens[g].normalize != 0;
+    ms.tcgs[g].postMtx = static_cast<GXPTTexMtx>(b.texGens[g].postMtx);
+  }
+  for (u32 t = 0; t < b.numTevStages && t < MaxTevStages; ++t) {
+    const auto& src = b.tevStages[t];
+    auto& dst = ms.tevStages[t];
+    dst.texCoordId = static_cast<GXTexCoordID>(src.texCoord);
+    dst.texMapId = static_cast<GXTexMapID>(src.texMap);
+    dst.channelId = static_cast<GXChannelID>(src.channel);
+    dst.colorPass.a = static_cast<GXTevColorArg>(src.colorIn[0]);
+    dst.colorPass.b = static_cast<GXTevColorArg>(src.colorIn[1]);
+    dst.colorPass.c = static_cast<GXTevColorArg>(src.colorIn[2]);
+    dst.colorPass.d = static_cast<GXTevColorArg>(src.colorIn[3]);
+    dst.alphaPass.a = static_cast<GXTevAlphaArg>(src.alphaIn[0]);
+    dst.alphaPass.b = static_cast<GXTevAlphaArg>(src.alphaIn[1]);
+    dst.alphaPass.c = static_cast<GXTevAlphaArg>(src.alphaIn[2]);
+    dst.alphaPass.d = static_cast<GXTevAlphaArg>(src.alphaIn[3]);
+    dst.colorOp.op = static_cast<GXTevOp>(src.colorOp);
+    dst.colorOp.bias = static_cast<GXTevBias>(src.colorBias);
+    dst.colorOp.scale = static_cast<GXTevScale>(src.colorScale);
+    dst.colorOp.clamp = src.colorClamp != 0;
+    dst.colorOp.outReg = static_cast<GXTevRegID>(src.colorOutReg);
+    dst.alphaOp.op = static_cast<GXTevOp>(src.alphaOp);
+    dst.alphaOp.bias = static_cast<GXTevBias>(src.alphaBias);
+    dst.alphaOp.scale = static_cast<GXTevScale>(src.alphaScale);
+    dst.alphaOp.clamp = src.alphaClamp != 0;
+    dst.alphaOp.outReg = static_cast<GXTevRegID>(src.alphaOutReg);
+    dst.tevSwapRas = static_cast<GXTevSwapSel>(src.rasSwap);
+    dst.tevSwapTex = static_cast<GXTevSwapSel>(src.texSwap);
+    dst.kcSel = static_cast<GXTevKColorSel>(src.kColorSel);
+    dst.kaSel = static_cast<GXTevKAlphaSel>(src.kAlphaSel);
+  }
+  payload->draws.push_back(std::move(d));
+ }
+ scene_pass(payload);
+}
+void command(const uint8_t* p,uint32_t size){
+ AURORA_ASSERT(size,"empty native GX command");const u8 op=p[0];
+ if(op>=0x80){AURORA_ASSERT(size>=3,"short native draw");draw(op,read_bits<u16>(p+1),{p+3,size-3});return;}
+ switch(op&GX_OPCODE_MASK){
+ case 0:break;
+ case GX_LOAD_BP_REG&GX_OPCODE_MASK:AURORA_ASSERT(size==5,"native BP size");bp(read_bits<u32>(p+1));break;
+ case GX_LOAD_CP_REG:AURORA_ASSERT(size==6,"native CP size");cp(p[1],read_bits<u32>(p+2));break;
+ case GX_LOAD_XF_REG:{AURORA_ASSERT(size>=5,"native XF size");auto header=read_bits<u32>(p+1);AURORA_ASSERT(size==5+4*((header>>16)+1),"native XF span");xf(uint16_t(header),{p+5,size-5});break;}
+ case GX_LOAD_INDX_A:case GX_LOAD_INDX_B:case GX_LOAD_INDX_C:case GX_LOAD_INDX_D:{
+  AURORA_ASSERT(size==5,"native indexed XF size");const u32 header=read_bits<u16>(p+3);
+  indexed_xf(12+((op&GX_OPCODE_MASK)-GX_LOAD_INDX_A)/8,read_bits<u16>(p+1),header&0xfff,(header>>12)+1);break;
+ }
+ case GX_CMD_INVL_VC:invalidate_vertices();break;
+ case GX_CMD_CALL_DL:break; // RL-NX: producer already snapshots/inlines original lists.
+ default:FATAL("unsupported native GX opcode {:02x}",op);
+ }
+}
+} // namespace aurora::gx::native

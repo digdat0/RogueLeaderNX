@@ -145,6 +145,7 @@ struct TextureBind {
   : ref(std::move(handle)), texObj(obj), generation(bindGeneration) {}
   void reset() noexcept { ref.reset(); }
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor() const noexcept;
+  [[nodiscard]] wgpu::SamplerDescriptor get_descriptor(uint16_t forced,uint32_t configuredAnisotropy) const noexcept; // RL-NX: Stage69 one atomic option snapshot.
   operator bool() const noexcept { return ref.operator bool(); }
 };
 } // namespace aurora::gfx

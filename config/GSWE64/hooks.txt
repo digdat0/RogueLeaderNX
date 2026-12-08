@@ -1,5 +1,6 @@
 # <kind> <name|address>
 #   hle     replace with hle_<name> (src/runtime); the translated body stays as <fn>_orig
+#   gqr0    retain runtime GQR0 in this body, including its translated original (RL-NX Stage 58)
 #   savectx the function returns twice (its callers keep a jump buffer)
 #   entry   extra function entry the analysis cannot see
 #   noentry drop a false-positive entry
@@ -80,6 +81,12 @@ abi     PSMTXMultVec
 hle     PSMTXInvRigid
 abi     PSMTXInvRigid
 
+# RL-NX: Stage 22a whole-buffer native reverb; existing bodies remain fallbacks.
+hle     ReverbHIChannel
+abi     ReverbHIChannel
+hle     ReverbHIBatch
+abi     ReverbHIBatch
+
 # RL-NX (Stage 10): .movie frames through libjpeg-turbo (src/runtime/hle_movie.cpp; - menu NATIVE MOVIE)
 hle     MovieFrame512
 abi     MovieFrame512
@@ -87,3 +94,113 @@ hle     MovieFrame640
 abi     MovieFrame640
 hle     MovieFrameAny
 abi     MovieFrameAny
+
+# RL-NX: Native FIFO row; keep the complete original fallbacks and their call summaries.
+hle     GxObjectMatrix
+abi     GxObjectMatrix
+hle     GxArrayNative
+abi     GxArrayNative
+hle     GxVatNative
+abi     GxVatNative
+hle     GxCurrentMatrix
+abi     GxCurrentMatrix
+hle     GxMatrixIndexSync
+abi     GxMatrixIndexSync
+hle     GxDisplayListNative
+abi     GxDisplayListNative
+hle     GxPositionStream
+abi     GxPositionStream
+hle     GxNormalStream
+abi     GxNormalStream
+hle     GxTextureStream
+abi     GxTextureStream
+hle     GxPositionMatrix
+abi     GxPositionMatrix
+hle     GxNormalMatrix
+abi     GxNormalMatrix
+hle     GxTextureMatrix
+abi     GxTextureMatrix
+hle     GxPositionIndexed
+abi     GxPositionIndexed
+hle     GxNormalIndexed
+abi     GxNormalIndexed
+hle     GxTextureIndexed
+abi     GxTextureIndexed
+
+# RL-NX: NATIVE VECTORS; preserve original entry points and call-site summaries.
+hle     VectorLengthNative
+abi     VectorLengthNative
+hle     VectorNormalizeNative
+abi     VectorNormalizeNative
+hle     VectorNormalizeOutNative
+abi     VectorNormalizeOutNative
+hle     VectorDistanceNative
+abi     VectorDistanceNative
+hle     VectorNormalizeFastNative
+abi     VectorNormalizeFastNative
+hle     ObjectVertexBatch
+abi     ObjectVertexBatch
+
+# RL-NX: Stage 29 timing wrappers, original ABI summaries retained.
+hle TerrainMeterBAD28
+abi TerrainMeterBAD28
+hle TerrainMeterBC054
+abi TerrainMeterBC054
+hle TerrainMeterBB73C
+abi TerrainMeterBB73C
+# RL-NX: Stage 41. Keep this hook opaque until its fallback reads are proven for ABI summaries.
+hle SelectCachedLights
+# RL-NX: Stage 42 opaque until caller-summary reads are proven.
+hle SegmentBoundsHot
+# RL-NX: Stage 43 opaque hooks retain translated originals.
+hle SphereCullHot
+hle BoxCullHot
+hle ObjectCullHot
+# RL-NX: Stage 45 natives read only original Ctx inputs, preserve ABI state and retain original fallbacks.
+hle NextLiveObjectHot
+abi NextLiveObjectHot
+hle ObjectHandleHot
+abi ObjectHandleHot
+hle CachedPositionHot
+abi CachedPositionHot
+# RL-NX: Stage 46 texture reads a subset of original Ctx inputs; slab GQR guard keeps its hook opaque.
+hle TexturePreloadedHot
+abi TexturePreloadedHot
+hle MovingBoxSlabHot
+# RL-NX: Stage 48 integer kernels read original Ctx inputs. Stage 51 v23 retains runtime GQR0 in the matrix original, making its guard and callers ABI-safe.
+gqr0 ScaledMatrixHot # RL-NX: Stage 58 replaces the v23 address-specific rule.
+hle ScaledMatrixHot
+abi ScaledMatrixHot # RL-NX: Stage 51 original now reads runtime GQR0 transitively.
+hle MoveNodeFrontHot
+abi MoveNodeFrontHot
+hle AmbientColorHot
+abi AmbientColorHot
+hle ObjectTagMatchHot
+abi ObjectTagMatchHot
+hle TevColorHot
+abi TevColorHot
+hle BeginCleanHot
+abi BeginCleanHot
+hle HandlePositionHot
+abi HandlePositionHot # RL-NX: Stage 51 original now reads runtime GQR0 transitively.
+# RL-NX: Stage 50 hooks read only original Ctx argument slots.
+hle TextureCoordScaleHot
+abi TextureCoordScaleHot
+hle ObjectPositionAccessorHot
+abi ObjectPositionAccessorHot
+# RL-NX: Stage 53 natives read a subset of their originals' Ctx inputs.
+hle VertexDescriptorHot
+abi VertexDescriptorHot
+hle VertexAttributeFormatHot
+abi VertexAttributeFormatHot
+hle TevOrderHot
+abi TevOrderHot
+hle TextureCoordGeneratorHot
+abi TextureCoordGeneratorHot
+# RL-NX: Stage 57 curve reads only original Ctx arguments.
+hle AnimationCurveHot
+abi AnimationCurveHot
+# RL-NX: Stage 59 native GQR guard matches the runtime-GQR original input.
+gqr0 OrientedSegmentBoxHot
+hle OrientedSegmentBoxHot
+abi OrientedSegmentBoxHot

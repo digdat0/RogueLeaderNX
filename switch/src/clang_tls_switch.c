@@ -228,6 +228,7 @@ void melee_nx_sqlite_flush_all(void);
 /* Commit pending cache batches before flushing the underlying file handles. */
 void aurora_flush_caches(void);
 void melee_nx_log_shutdown(void);
+void melee_nx_log_flush(void); // RL-NX: diagnostic abort commits queued error records.
 
 void rlnxClockRestore(void);  /* RL-NX: clock_switch.c - the original apm configuration back (GPU clock), apm closed */
 __attribute__((noreturn)) static void kartpad_fast_exit(void) {
@@ -344,7 +345,13 @@ __attribute__((noreturn)) void __wrap__exit(int code) {
     kartpad_fast_exit();
 }
 
-__attribute__((noreturn)) void __wrap_abort(void) { kartpad_fast_exit(); }
+// RL-NX: abort is a diagnostic failure, not a normal exit. Preserve the fatal log and request a crash report.
+__attribute__((noreturn)) void __wrap_abort(void) {
+    melee_nx_log_flush();
+    rlnxClockRestore();
+    diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_BadInput));
+    __builtin_unreachable();
+}
 
 // pthread_create with an 8 MiB stack floor and the TLS trampoline. A caller's attributes are used as
 // they are when their stack is already big enough.

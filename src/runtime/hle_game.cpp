@@ -678,8 +678,10 @@ void hle_HeightTerrainSpans(Ctx& c) {
 // it four times the room (16384 records; the indices stay u16). The largest bucket tail after the
 // call is the number of records used: the most so far is logged (every 512 more), and once a
 // count the list cannot hold.
+bool tryNativeHothTerrainPass(Ctx& c) noexcept; // RL-NX (Stage87): hle_scene_terrain.cpp
 static u32 s_tilesMax = 0;
 void hle_HeightTerrainTiles(Ctx& c) {
+    if (tryNativeHothTerrainPass(c)) return; // RL-NX (Stage87): preflighted native Hoth pass.
     f_7FCC0A00_orig(c);
     constexpr u32 kState = 0x7FDF5E60;
     const u32 buckets = rd32(kState + 0xBC);

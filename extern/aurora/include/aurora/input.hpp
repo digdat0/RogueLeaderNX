@@ -315,6 +315,7 @@ void reconcile();
 bool set_sensor_enabled(SourceId source, SensorKind sensor, bool enabled);
 [[nodiscard]] std::optional<SensorSample> raw_sensor(SourceId source, SensorKind sensor);
 [[nodiscard]] std::vector<InputSource> sources();
+[[nodiscard]] uint64_t sources_generation(); // RL-NX (Stage100): monotonic counter for source connect/disconnect.
 [[nodiscard]] std::optional<InputSource> find_source(SourceId source);
 // The controller's name, or the name given to create_source. Kept after disconnect.
 [[nodiscard]] std::string source_name(SourceId source);

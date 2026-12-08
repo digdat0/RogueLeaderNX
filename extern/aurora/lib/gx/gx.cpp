@@ -1,4 +1,5 @@
 #include "gx.hpp"
+#include "prepared_state.hpp" // RL-NX: Stage69 exact FIFO-owned resource reuse.
 
 #include "pipeline.hpp"
 #include "texture.hpp"
@@ -37,6 +38,7 @@ wgpu::Texture sEmptyTexture;
 wgpu::TextureView sEmptyTextureView;
 wgpu::BindGroupLayout sTextureBindGroupLayout;
 wgpu::PipelineLayout sPipelineLayout;
+wgpu::PipelineLayout sScenePipelineLayout; // RL-NX: Distinct constant binding schema.
 
 std::atomic<int> sPendingViewportPolicy{-1};
 
@@ -45,11 +47,11 @@ T round_away_from_zero(float value) noexcept {
   return static_cast<T>(value < 0.0f ? std::floor(value) : std::ceil(value));
 }
 
-std::pair<f32, f32> polygon_offset_for_cull_mode(GXCullMode cullMode) noexcept {
+std::pair<f32, f32> polygon_offset_for_cull_mode(const GXState& state, GXCullMode cullMode) noexcept {
   if (cullMode == GX_CULL_FRONT) {
-    return {g_gxState.backOffset, g_gxState.backScale};
+    return {state.backOffset, state.backScale};
   }
-  return {g_gxState.frontOffset, g_gxState.frontScale};
+  return {state.frontOffset, state.frontScale};
 }
 
 wgpu::BlendFactor to_blend_factor(GXBlendFactor fac, bool isDst) {
@@ -361,7 +363,7 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
   };
   const wgpu::RenderPipelineDescriptor descriptor{
       .label = label,
-      .layout = sPipelineLayout,
+      .layout = config.shaderConfig.sceneConstants ? sScenePipelineLayout : sPipelineLayout, // RL-NX:
       .vertex =
           {
               .module = shader,
@@ -396,17 +398,18 @@ void normalize_pipeline_config(PipelineConfig& config) noexcept {
   }
 }
 
-void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
+// RL-NX (Stage78): Material compilation reads the supplied immutable state exclusively.
+void populate_pipeline_config(PipelineConfig& config, const GXState& state, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
 
-  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  const auto& vtxFmt = state.vtxFmts[fmt];
   config.shaderConfig = {};
-  config.shaderConfig.fogType = g_gxState.fog.type;
-  config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
+  config.shaderConfig.fogType = state.fog.type;
+  config.shaderConfig.fogRangeEnabled = state.fog.rangeEnabled;
   u8 vtxOffset = 0;
   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
     const auto attr = static_cast<GXAttr>(i);
-    const auto type = g_gxState.vtxDesc[i];
+    const auto type = state.vtxDesc[i];
     auto& mapping = config.shaderConfig.attrs[i];
     if (type == GX_NONE) {
       mapping = {};
@@ -431,13 +434,13 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       break;
     }
     case GX_INDEX8:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
+      mapping.stride = state.arrays[i].stride;
+      mapping.le = state.arrays[i].le;
       vtxOffset += nbt3 ? 3 : 1;
       break;
     case GX_INDEX16:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
+      mapping.stride = state.arrays[i].stride;
+      mapping.le = state.arrays[i].le;
       vtxOffset += nbt3 ? 6 : 2;
       break;
     default:
@@ -453,20 +456,20 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     config.shaderConfig.lineMode = 3;
   } else {
     config.shaderConfig.lineMode = 0;
-    config.shaderConfig.zFreeze = g_gxState.zFreeze;
+    config.shaderConfig.zFreeze = state.zFreeze;
   }
-  config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
-  for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
-    config.shaderConfig.tevStages[i] = g_gxState.tevStages[i];
+  config.shaderConfig.tevSwapTable = state.tevSwapTable;
+  for (u8 i = 0; i < state.numTevStages; ++i) {
+    config.shaderConfig.tevStages[i] = state.tevStages[i];
   }
-  config.shaderConfig.tevStageCount = g_gxState.numTevStages;
+  config.shaderConfig.tevStageCount = state.numTevStages;
   normalize_pipeline_config(config);
-  for (u8 i = 0; i < g_gxState.numIndStages; ++i) {
-    config.shaderConfig.indStages[i] = g_gxState.indStages[i];
+  for (u8 i = 0; i < state.numIndStages; ++i) {
+    config.shaderConfig.indStages[i] = state.indStages[i];
   }
-  config.shaderConfig.numIndStages = g_gxState.numIndStages;
+  config.shaderConfig.numIndStages = state.numIndStages;
   for (u8 i = 0; i < MaxColorChannels; ++i) {
-    const auto& cc = g_gxState.colorChannelConfig[i];
+    const auto& cc = state.colorChannelConfig[i];
     if (cc.lightingEnabled) {
       config.shaderConfig.colorChannels[i] = cc;
     } else {
@@ -476,16 +479,16 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       };
     }
   }
-  for (u8 i = 0; i < g_gxState.numTexGens; ++i) {
-    config.shaderConfig.tcgs[i] = g_gxState.tcgs[i];
+  for (u8 i = 0; i < state.numTexGens; ++i) {
+    config.shaderConfig.tcgs[i] = state.tcgs[i];
   }
-  if (g_gxState.alphaCompare) {
-    config.shaderConfig.alphaCompare = g_gxState.alphaCompare;
+  if (state.alphaCompare) {
+    config.shaderConfig.alphaCompare = state.alphaCompare;
   }
-  const auto cullMode = config.shaderConfig.lineMode == 0 ? g_gxState.cullMode : GX_CULL_NONE;
-  const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(cullMode);
-  const bool hasAlpha = efb_has_alpha(g_gxState.pixelFmt);
-  const bool alphaUpdate = hasAlpha && g_gxState.alphaUpdate;
+  const auto cullMode = config.shaderConfig.lineMode == 0 ? state.cullMode : GX_CULL_NONE;
+  const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(state, cullMode);
+  const bool hasAlpha = efb_has_alpha(state.pixelFmt);
+  const bool alphaUpdate = hasAlpha && state.alphaUpdate;
   const auto blendFactor = [hasAlpha](GXBlendFactor factor) {
     if (!hasAlpha) {
       if (factor == GX_BL_DSTALPHA) {
@@ -499,23 +502,56 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   };
   config = {
       .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
+      .depthFunc = state.depthFunc,
       .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
+      .blendMode = state.blendMode,
+      .blendFacSrc = blendFactor(state.blendFacSrc),
+      .blendFacDst = blendFactor(state.blendFacDst),
+      .blendOp = state.blendOp,
+      .dstAlpha = alphaUpdate ? state.dstAlpha : UINT32_MAX,
       .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
       .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
+      .polygonOffsetClampBits = std::bit_cast<uint32_t>(state.clamp),
+      .depthCompare = state.depthCompare,
+      .depthUpdate = state.depthUpdate,
       .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
+      .colorUpdate = state.colorUpdate,
   };
 }
 
+// RL-NX: The compatibility path shares the exact semantic implementation.
+void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
+  populate_pipeline_config(config, g_gxState, primitive, fmt);
+}
+
+// RL-NX: Stage69 sampler key lists every input used by TextureBind::get_descriptor.
+// No padding/labels/pointers to mutable guest data participate in identity.
+namespace {
+struct PreparedSamplerKey {
+  u32 mode0,mode1,flags,forced,configured;
+  bool operator==(const PreparedSamplerKey&) const=default;
+};
+struct PreparedBindingKey {
+  uint64_t generation=0;uintptr_t layout=0;
+  std::array<uintptr_t,MaxTextures> views{},samplers{};
+  bool operator==(const PreparedBindingKey&) const=default;
+};
+rlnx::gxprep::ExactCache<PreparedSamplerKey,wgpu::Sampler,128> sPreparedSamplers;
+rlnx::gxprep::ExactCache<PreparedBindingKey,GXBindGroups,256> sPreparedBindings;
+WGPUSampler prepared_sampler(const gfx::TextureBind& tex) {
+  const PreparedSamplerKey key{tex.texObj.mode0,tex.texObj.mode1,
+    u32(tex.ref->isReplacement)|(u32(tex.ref->hasArbitraryMips)<<1),
+    gfx::g_forcedAnisotropy.load(std::memory_order_relaxed),webgpu::g_graphicsConfig.textureAnisotropy};
+  auto hash=rlnx::gxprep::mix(key.mode0,key.mode1);hash=rlnx::gxprep::mix(hash,key.flags);hash=rlnx::gxprep::mix(hash,key.forced);hash=rlnx::gxprep::mix(hash,key.configured);
+  if(auto* cached=sPreparedSamplers.find(key,hash)){rlnx::gxprep::note(4);return cached->Get();}
+  auto sampler=gfx::sampler_ref(tex.get_descriptor(uint16_t(key.forced),key.configured));sPreparedSamplers.put(key,hash,sampler);
+  rlnx::gxprep::note(5);return sampler.Get();
+}
+}
+void clear_prepared_resources() noexcept {
+  // RL-NX: Frame-local keys cannot survive device/layout/texture teardown or retain old resources.
+  sPreparedBindings.clear();sPreparedSamplers.clear();
+}
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   ZoneScoped;
 
@@ -524,20 +560,36 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     return {};
   }
 
-  // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
-  std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
-  for (u32 i = 0; i < MaxTextures; ++i) {
-    const auto& tex = g_gxState.textures[i];
-    WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
-    WGPUBindGroupEntry& samplerEntry = textureEntries[i * 2 + 1];
-    textureEntry.binding = i * 2;
-    samplerEntry.binding = i * 2 + 1;
-    if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
-      textureEntry.textureView = tex.ref->sampleTextureView.Get();
-      samplerEntry.sampler = gfx::sampler_ref(tex.get_descriptor()).Get();
+  const bool prepared=rlnxGxPreparedOn()!=0; // RL-NX: Stage69 one mode snapshot.
+  PreparedBindingKey key{};uint64_t keyHash=0;
+  if(prepared) {
+    key.generation=texture::current_bind_generation();key.layout=reinterpret_cast<uintptr_t>(sTextureBindGroupLayout.Get());
+    keyHash=rlnx::gxprep::mix(key.generation,key.layout);
+    for(u32 i=0;i<MaxTextures;++i) {
+      const auto& tex=g_gxState.textures[i];
+      const bool used=tex && (info.sampledTextures[i]||info.sampledIndTextures[i]);
+      key.views[i]=reinterpret_cast<uintptr_t>(used?tex.ref->sampleTextureView.Get():sEmptyTextureView.Get());
+      key.samplers[i]=reinterpret_cast<uintptr_t>(used?prepared_sampler(tex):sEmptySampler.Get());
+      keyHash=rlnx::gxprep::mix(rlnx::gxprep::mix(keyHash,key.views[i]),key.samplers[i]);
+    }
+    if(auto* cached=sPreparedBindings.find(key,keyHash))if(gfx::touch_bind_group(cached->textureBindGroup)) {
+      static bool reported=false;if(!reported){reported=true;Log.info("GX PREPARED resources reused: exact binding plan");}
+      rlnx::gxprep::note(2);return *cached;
+    }
+  }
+  // RL-NX: Stage69 a prepared hit returns above: no full descriptor construction or hashing.
+  std::array<WGPUBindGroupEntry,MaxTextures*2> textureEntries{};
+  for(u32 i=0;i<MaxTextures;++i) {
+    auto& view=textureEntries[i*2];auto& sampler=textureEntries[i*2+1];
+    view.binding=i*2;sampler.binding=i*2+1;
+    if(prepared) {
+      view.textureView=reinterpret_cast<WGPUTextureView>(key.views[i]);
+      sampler.sampler=reinterpret_cast<WGPUSampler>(key.samplers[i]);
     } else {
-      textureEntry.textureView = sEmptyTextureView.Get();
-      samplerEntry.sampler = sEmptySampler.Get();
+      const auto& tex=g_gxState.textures[i];
+      const bool used=tex && (info.sampledTextures[i]||info.sampledIndTextures[i]);
+      view.textureView=used?tex.ref->sampleTextureView.Get():sEmptyTextureView.Get();
+      sampler.sampler=used?gfx::sampler_ref(tex.get_descriptor()).Get():sEmptySampler.Get();
     }
   }
   const WGPUBindGroupDescriptor textureBindGroupDescriptor{
@@ -546,12 +598,13 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entryCount = textureEntries.size(),
       .entries = textureEntries.data(),
   };
-  return {
-      .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
-  };
+  const GXBindGroups result{.textureBindGroup=gfx::bind_group_ref(textureBindGroupDescriptor)};
+  if(prepared){sPreparedBindings.put(key,keyHash,result);rlnx::gxprep::note(3);}
+  return result; // RL-NX: Stage69 misses keep original descriptor/creation path.
 }
 
 void initialize() noexcept {
+  clear_prepared_resources(); // RL-NX: Stage69.
   {
     std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2> textureEntries;
     for (u32 i = 0; i < MaxTextures; ++i) {
@@ -624,11 +677,22 @@ void initialize() noexcept {
         .immediateSize = sizeof(DrawImmediateData),
     };
     sPipelineLayout = g_device.CreatePipelineLayout(&desc);
+    // RL-NX: Texture/storage slots and immediates are identical; only group 1 changes.
+    auto sceneLayouts = layouts;
+    sceneLayouts[0] = gfx::detail::resources().sceneGeometryLayout; // RL-NX: Frame fog storage is separate.
+    sceneLayouts[1] = gfx::detail::resources().sceneConstantLayout;
+    auto sceneDesc = desc;
+    sceneDesc.label = "Native scene pipeline layout";
+    sceneDesc.bindGroupLayouts = sceneLayouts.data();
+    sScenePipelineLayout = g_device.CreatePipelineLayout(&sceneDesc);
   }
 }
 
 void shutdown() noexcept {
+  clear_prepared_resources(); // RL-NX: Stage69.
   // TODO we should probably store this all in g_state.gx instead
+  sScenePipelineLayout = {}; // RL-NX: Drop native layout during device shutdown.
+  sPipelineLayout = {};
   sTextureBindGroupLayout = {};
   for (auto& item : g_gxState.textures) {
     item.ref.reset();

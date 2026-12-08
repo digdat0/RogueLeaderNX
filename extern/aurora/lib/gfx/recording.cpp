@@ -15,6 +15,7 @@
 #include "../gx/fifo.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
+#include "../gx/native_coordinator.hpp" // RL-NX: Drain before recorder boundaries.
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -343,6 +344,7 @@ bool check_recording(const char* name) {
 }
 
 void push_command(CommandType type, const Command::Data& data) {
+  gx::scene::native_scene_barrier(); // RL-NX: Preserve pending native/legacy order.
   if (g_recorder.currentRenderPass == UINT32_MAX)
     UNLIKELY {
       Log.warn("Dropping command {}", magic_enum::enum_name(type));
@@ -583,6 +585,7 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
 }
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
+  gx::scene::native_scene_barrier(); // RL-NX: Preserve pending native/legacy order.
   seal_pass(frame, passIndex);
   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
@@ -744,6 +747,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, 
 }
 
 RecordedFrame end_recording() {
+  gx::scene::native_scene_frame_end(); // RL-NX: Quiesce workers before mapped frame retirement.
   CHECK(g_recorder.active(), "No active recording session");
   AURORA_ASSERT(!g_recorder.inOffscreen, "end_frame called while offscreen rendering is active");
   AURORA_ASSERT(g_recorder.currentRenderPass == UINT32_MAX,
@@ -785,6 +789,7 @@ RecordedFrame end_recording() {
 }
 
 void shutdown_recording() {
+  gx::scene::native_scene_frame_end(); // RL-NX: No outstanding writes during recorder teardown.
   for (auto& pool : g_passSnapshotPools) {
     pool = {};
   }
@@ -969,6 +974,33 @@ void end_color_pass() {
   g_recorder.currentRenderPass = UINT32_MAX;
 }
 
+// RL-NX: Match the same encoder tag used by get_last_draw_command.
+#ifdef AURORA_GFX_DEKO3D
+bool detail::is_gx_draw(const DrawCommand& draw) noexcept {
+  return draw.encoder == encode_draw<gx::render, gx::DrawData> || detail::is_scene_draw(draw);
+}
+
+// RL-NX: Distinguish ready native draws without decoding or reconstructing their state.
+bool detail::is_scene_draw(const DrawCommand& draw) noexcept {
+  return draw.encoder == encode_draw<gx::render_scene, gx::SceneDrawRef>;
+}
+const gx::SceneDrawData& detail::scene_draw_payload(DrawCommand& draw) noexcept {
+  return *inline_payload<gx::SceneDrawRef>(draw.payload.data()).draw; // RL-NX: Frame-held immutable lease.
+}
+const gx::DrawData& detail::gx_draw_payload(DrawCommand& draw) noexcept {
+  return inline_payload<gx::DrawData>(draw.payload.data());
+}
+
+// RL-NX: EFB copies can put a partial clear before the following GX geometry.
+bool detail::is_clear_draw(const DrawCommand& draw) noexcept {
+  return draw.encoder == encode_draw<clear::render, clear::DrawData>;
+}
+
+const clear::DrawData& detail::clear_draw_payload(DrawCommand& draw) noexcept {
+  return inline_payload<clear::DrawData>(draw.payload.data());
+}
+#endif
+
 template <>
 gx::DrawData* get_last_draw_command() {
   if (g_recorder.currentRenderPass >= current_render_passes().size()) {
@@ -992,6 +1024,7 @@ Vec2<uint32_t> get_render_target_size() noexcept {
 }
 
 void set_viewport(const Viewport& cmd) noexcept {
+  gx::scene::native_scene_barrier(); // RL-NX: Preserve pending native/legacy order.
   if (cmd != g_recorder.cachedViewport) {
     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
     g_recorder.cachedViewport = cmd;
@@ -999,6 +1032,7 @@ void set_viewport(const Viewport& cmd) noexcept {
 }
 
 void set_scissor(const ClipRect& cmd) noexcept {
+  gx::scene::native_scene_barrier(); // RL-NX: Preserve pending native/legacy order.
   if (cmd != g_recorder.cachedScissor) {
     push_command(CommandType::SetScissor, Command::Data{.setScissor = cmd});
     g_recorder.cachedScissor = cmd;
@@ -1517,6 +1551,69 @@ bool push_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSi
   return true;
 }
 
+// RL-NX: Submission owner publishes a ready packet; existing frame order/retirement applies.
+bool reserve_scene_constants(const gx::scene::ConstantLayout& layout, std::array<Range,5>& ranges, std::array<gx::scene::ConstantSpan,5>& spans) {
+  if (!check_recording("reserve_scene_constants")) return false;
+  auto& frame=current_frame_packet();
+  // RL-NX: Async outputs require the fixed mapped frame allocation, not reallocatable host storage.
+  if (frame.uniforms.owned()) return false;
+  const auto alignment=detail::resources().limits.minUniformBufferOffsetAlignment;
+  size_t needed=gx::MaxUniformSize;
+  for (auto size:layout.sizes) {
+    if (size<16 || size>gx::MaxUniformSize) return false;
+    needed+=size+alignment;
+  }
+  if (!frame_has_room(0,0,needed,0)) return false;
+  for (size_t i=0;i<5;++i) ranges[i]=map(frame.uniforms,layout.sizes[i],alignment);
+  for (size_t i=0;i<5;++i) spans[i]={frame.uniforms.data()+ranges[i].offset,ranges[i].size};
+  return true;
+}
+// RL-NX (Stage81): A ready native batch must have a live unsealed destination pass.
+uint64_t scene_recording_id()noexcept {
+  if(!g_recorder.active()||g_recorder.currentRenderPass>=current_render_passes().size()||current_render_passes()[g_recorder.currentRenderPass].sealed)return 0;
+  return current_frame_packet().frameId;
+}
+bool reserve_scene_blocks(std::span<const uint32_t> sizes,std::span<const uint32_t> storageSizes,std::vector<Range>& ranges,std::vector<gx::scene::ConstantSpan>& spans,std::vector<Range>& storageRanges,std::vector<gx::scene::ConstantSpan>& storageSpans){
+  if(!scene_recording_id())return false;
+  auto& frame=current_frame_packet();if(frame.uniforms.owned()||frame.storage.owned())return false;
+  const auto ua=detail::resources().limits.minUniformBufferOffsetAlignment,sa=detail::resources().limits.minStorageBufferOffsetAlignment;
+  uint64_t needed=gx::MaxUniformSize,storage=0;
+  for(auto size:sizes){if(size<16||size>gx::MaxUniformSize)return false;needed+=uint64_t(size)+ua;}
+  for(auto size:storageSizes){if(!size)return false;storage+=uint64_t(size)+sa;}
+  if(needed>UniformBufferSize||storage>StorageBufferSize||!frame_has_room(0,0,size_t(needed),size_t(storage)))return false;
+  ranges.clear();spans.clear();storageRanges.clear();storageSpans.clear();
+  ranges.reserve(sizes.size());spans.reserve(sizes.size());storageRanges.reserve(storageSizes.size());storageSpans.reserve(storageSizes.size());
+  for(auto size:sizes){auto range=map(frame.uniforms,size,ua);ranges.push_back(range);spans.push_back({frame.uniforms.data()+range.offset,range.size});}
+  for(auto size:storageSizes){auto range=map(frame.storage,size,sa);storageRanges.push_back(range);storageSpans.push_back({frame.storage.data()+range.offset,range.size});}
+  return true;
+}
+bool validate_scene_batch(std::span<const gx::SceneDrawData> batch){
+  if(!scene_recording_id())return false;
+  const auto alignment=detail::resources().limits.minUniformBufferOffsetAlignment;
+  for (const auto& draw:batch) {
+    // RL-NX (Stage90): Transient immediate scene draws have geometry==nullptr and bind frame indices/verts.
+    if (!draw.textureGroup || !draw.preparedPipeline.main || !draw.instanceCount) return false;
+    const auto indexBytes = draw.geometry ? draw.geometry->source().indices.size() : current_frame_packet().indices.size();
+    if (draw.indexCount && ((draw.idxRange.offset&1) || draw.idxRange.offset>indexBytes ||
+        uint64_t(draw.indexCount)*2>draw.idxRange.size || draw.idxRange.size>indexBytes-draw.idxRange.offset)) return false;
+    for (size_t i=0;i<5;++i) {
+      const auto offset=draw.constantOffsets[i],size=draw.constantSizes[i];
+      if (size<16 || size>gx::MaxUniformSize || (alignment && offset%alignment) ||
+          uint64_t(offset)+size>current_frame_packet().uniforms.size() || uint64_t(offset)+gx::MaxUniformSize>UniformBufferSize) return false;
+    }
+  }
+  return true;
+}
+bool push_scene_batch(std::unique_ptr<std::vector<gx::SceneDrawData>> batch) {
+  gx::scene::native_scene_barrier(); // RL-NX: Public direct ingress is ordered with queued native work.
+  if(!batch||!validate_scene_batch(*batch))return false;
+  // RL-NX: One allocation/lease per coarse batch, not per draw; pointees remain stable and immutable.
+  std::shared_ptr<const std::vector<gx::SceneDrawData>> owner(std::move(batch));
+  const auto* records=owner.get();
+  current_frame_packet().sceneLeases.push_back(std::move(owner));
+  for (const auto& draw:*records) push_draw_command(make_draw_command<gx::render_scene>(gx::SceneDrawRef{&draw}));
+  return true;
+}
 template <>
 void push_draw_command(gx::DrawData data) {
   push_draw_command(make_draw_command<gx::render>(data));
@@ -1549,6 +1646,7 @@ void finish() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
+    gx::scene::native_scene_frame_end(); // RL-NX: Finish component writes before uniform tail/pass seal.
     frame.uniforms.append_zeroes(gx::MaxUniformSize);
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
@@ -1577,6 +1675,26 @@ Range push_uniform(const uint8_t* data, size_t length) {
     return {};
   }
   return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
+}
+
+// RL-NX: Reserve before exposing a pointer; commit only the bytes the writer actually appended.
+bool try_fill_uniform(size_t capacity, UniformFill fill, const void* context, Range& range) {
+  if (!g_recorder.active() || !fill || capacity == 0) return false;
+  auto& target = current_frame_packet().uniforms;
+  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
+  const size_t begin = target.size();
+  const size_t aligned = alignment ? AURORA_ALIGN(begin, alignment) : begin;
+  if (aligned < begin || capacity > SIZE_MAX - aligned) return false;
+  const size_t padding = aligned - begin;
+  // RL-NX: A conservative upper bound may not fit although the old exact-size copy does; leave it untouched.
+  if (!target.owned() && aligned + capacity > target.capacity()) return false;
+  target.reserve_extra(padding + capacity);
+  if (padding) target.append_zeroes(padding);
+  UniformWriter writer{target.data() + aligned, capacity}; // RL-NX: no scratch buffer or growth checks.
+  fill(writer, context);
+  target.commit_written(writer.size());
+  range = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(writer.size())};
+  return true;
 }
 
 Range push_storage(const uint8_t* data, size_t length) {

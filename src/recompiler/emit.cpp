@@ -10,6 +10,7 @@
 #include <bitset>   // RL-NX (9.57): call-site summaries
 #include <fstream>
 #include <map>
+#include <regex> // RL-NX: match complete generated direct-call statements.
 
 #include "ppc.h"
 
@@ -154,7 +155,9 @@ bool isFloatFpr(u32 n) { return (g_fFloat >> n) & 1; }
 // then needs no runtime type test - the float path is chosen at compile time. Every mtspr GQR0 goes through
 // gqr0Check (ctx.h), which logs once if a nonzero type ever arrives. R2RECOMP_GQR0=0 reads c.gqr[0] as before.
 bool g_gqr0Const = true;
-std::string gqrArg(u32 i) { return i == 0 && g_gqr0Const ? std::string("0u") : fmt("c.gqr[%u]", i); }
+// RL-NX: Stage 51. A guarded matrix hook must retain runtime GQR0 in its original.
+bool g_nativeRuntimeGqr0 = false;
+std::string gqrArg(u32 i) { return i == 0 && g_gqr0Const && !g_nativeRuntimeGqr0 ? std::string("0u") : fmt("c.gqr[%u]", i); }
 
 // RL-NX (Stage 1): ABI-only write-back. Under the PowerPC EABI that every compiled function follows, a caller can
 // rely only on r1, r2, r13-r31, f14-f31, cr2-cr4 surviving a call and on r3/r4, f1/f2 (and their ps1 halves) as
@@ -194,7 +197,16 @@ std::string toFloatExpr(std::string e) {
     return e;
 }
 // a compare of two float-typed FPRs compares the floats (no widening); anything else the doubles
-const char* cmpFn(u32 a, u32 b) { return g_psFloat && isFloatFpr(a) && isFloatFpr(b) ? "fcmpvF" : "fcmpv"; }
+// RL-NX (Stage 16): FPCC OFF. The only FPSCR readers in the game are mffs in the OS context save and the fctiw
+// rounding-mode save/restore (no mcrfs, no branch on FPCC), so a float compare need not write FPSCR[FPCC]: the
+// N forms return the CR field only (no Ctx store, branchless). R2RECOMP_FPCC=1 keeps the FPSCR-writing forms.
+bool g_fpcc = false;
+// returns the call up to and including the first argument's separator: "fcmpvF(c, " or "fcmpvFN("
+const char* cmpFn(u32 a, u32 b) {
+    const bool f = g_psFloat && isFloatFpr(a) && isFloatFpr(b);
+    if (g_fpcc) return f ? "fcmpvF(c, " : "fcmpv(c, ";
+    return f ? "fcmpvFN(" : "fcmpvN(";
+}
 bool usesTok(const std::string& e0, const std::string& e1, const char* t) {
     return e0.find(t) != std::string::npos || e1.find(t) != std::string::npos;
 }
@@ -285,6 +297,7 @@ bool g_vmFns = true;
 bool g_fastmem = false;
 bool g_fnIo = false;      // the function builds an IO / uncached / EFB address
 bool g_fmChecked = false; // set while a tested instruction is emitted
+bool g_fmDol = true;      // RL-NX (Stage 16): the DOL takes F forms too (R2RECOMP_FMDOL=0: modules only, as Stage 11-15)
 unsigned long long g_fmCount = 0;  // statistics: accesses given the F forms
 unsigned long long g_vmSiteCount = 0;  // statistics: instructions given the V forms
 std::string withBase(const std::string& s) {
@@ -348,6 +361,20 @@ struct Summary {
     bool indirect = false;  // RL-NX (Stage 8): calls through a pointer (dispatch), taken as an ABI call
 };
 std::map<u32, Summary> g_summ;  // by entry; filled by Emitter::write's first pass
+// RL-NX (Stage102): Full register-passing ABI for non-opaque direct functions (leaf & non-leaf, up to 6 int args + optional r3 return).
+struct RegCallSpec {
+    std::vector<unsigned> args;
+    bool retR3 = false;
+};
+std::map<u32, RegCallSpec> g_regCalls;
+bool g_regCall = false;
+unsigned long long g_regCallSites = 0;
+std::string regCallParams(u32 entry, bool fields) {
+    std::string result;
+    for (unsigned reg : g_regCalls.at(entry).args)
+        result += fields ? fmt(", c.r[%u]", reg) : fmt(", u32 arg%u", reg);
+    return result;
+}
 bool g_summOn = true;
 bool g_summStrict = false;
 bool g_summPass = false;   // the first pass: collect, do not expand
@@ -1116,7 +1143,7 @@ bool Emitter::fp63(u32 w, std::string& o) const {
     case 31: line(fmt("%s = -fma_(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
     }
     switch (xo10(w)) {
-    case 0: case 32: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2)
+    case 0: case 32: line(fmt("%s = %s%s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2, 16)
     case 12: line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); return fin();
     case 14: line(fmt("%s = ctiwBits(fctiw(c, %s, false));", F(D).c_str(), F(B).c_str())); return fin();
     case 15: line(fmt("%s = ctiwBits(fctiwz_(%s));", F(D).c_str(), F(B).c_str())); return fin();  // RL-NX (Stage 2): inline
@@ -1179,8 +1206,8 @@ bool Emitter::ps(const Function&, u32 pc, u32 w, std::string& o) const {
         return fin();
     };
     switch (xo10(w)) {
-    case 0: case 32: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2)
-    case 64: case 96: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), P(A).c_str(), P(B).c_str())); return true;
+    case 0: case 32: line(fmt("%s = %s%s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2, 16)
+    case 64: case 96: line(fmt("%s = %s%s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), P(A).c_str(), P(B).c_str())); return true;  // RL-NX (Stage 16)
     case 40: return lanes("fneg_(b0)", "fneg_(b1)", false);
     case 72: return lanes("b0", "b1", false);
     case 136: return lanes("fnabs_(b0)", "fnabs_(b1)", false);
@@ -1273,6 +1300,64 @@ unsigned sdaRewrite(std::string& body, u32 base) {
             }
         }
     return n;
+}
+// RL-NX (Stage 15): SDA CONST. r2 and r13 hold _SDA2_BASE_ / _SDA_BASE_ from __init_registers on (the OS's low-level
+// handlers borrow r2 as scratch and put it back; they write it, so they keep it as a local). In a function that never
+// writes the register its value is a compile-time constant: every read becomes the literal, the entry load and every
+// reload of it disappear, and the host register it used is free for the allocator (fewer spills). The values come from
+// the boot code's lis/ori pairs (findSdaBases); a DOL without exactly one pair for each keeps the S forms only.
+// table.cpp exports them (g_sdaConst) and threads.cpp checks every resumed context against them.
+// R2RECOMP_SDACONST=0 turns it off.
+bool g_sdaConst = true;
+u32 g_sdaVal[32] = {};  // [2], [13]: the constants (0 = unknown)
+unsigned long long g_sdaConstSites = 0;  // statistics: reads replaced
+unsigned sdaConstRewrite(std::string& body, u32 base) {
+    if (!g_sdaVal[base]) return 0;
+    const std::string r = fmt("r%u", base), lit = fmt("0x%08Xu", g_sdaVal[base]);
+    unsigned n = 0;
+    for (size_t k = body.find(r); k != std::string::npos; k = body.find(r, k)) {
+        const bool lead = k > 0 && (std::isalnum((unsigned char)body[k - 1]) || body[k - 1] == '_' || body[k - 1] == '.');
+        const bool tail = k + r.size() < body.size() && (std::isalnum((unsigned char)body[k + r.size()]) || body[k + r.size()] == '_');
+        if (lead || tail) {
+            k += r.size();
+            continue;
+        }
+        body.replace(k, r.size(), lit);
+        k += lit.size();
+        n++;
+    }
+    return n;
+}
+// lis rN,hi ; ori rN,rN,lo (or addi rN,rN,lo) in the text sections. r13 must have exactly one value. r2 is also built
+// that way as scratch by the OS's handlers (their values are not _SDA2_BASE_), so r2 takes the pair within 16 bytes of
+// the r13 pair: __init_registers sets the two together.
+void findSdaBases(const Image& img) {
+    std::map<u32, std::set<u32>> at[32];  // reg -> value -> sites
+    for (const Section& s : img.sections) {
+        if (!s.text) continue;
+        for (u32 pc = s.addr; pc + 8 <= s.end(); pc += 4) {
+            const u32 a = img.word(pc), b = img.word(pc + 4);
+            for (u32 reg : {2u, 13u}) {
+                if (a >> 16 != (0x3C00u | (reg << 5))) continue;  // addis rN, 0, hi
+                const u32 hi = (a & 0xFFFF) << 16;
+                if (b >> 16 == (0x6000u | (reg << 5) | reg)) at[reg][hi | (b & 0xFFFF)].insert(pc);                   // ori
+                else if (b >> 16 == (0x3800u | (reg << 5) | reg)) at[reg][hi + u32(int32_t(int16_t(b & 0xFFFF)))].insert(pc);  // addi
+            }
+        }
+    }
+    g_sdaVal[13] = at[13].size() == 1 ? at[13].begin()->first : 0;
+    g_sdaVal[2] = 0;
+    if (g_sdaVal[13]) {
+        std::set<u32> near;
+        for (auto& [v, sites] : at[2])
+            for (u32 pc : sites)
+                for (u32 q : at[13].begin()->second)
+                    if ((pc > q ? pc - q : q - pc) <= 16) near.insert(v);
+        if (near.size() == 1) g_sdaVal[2] = *near.begin();
+    }
+    for (u32 reg : {2u, 13u})
+        fprintf(stderr, "r2recomp: SDA CONST r%u: %s (%zu lis/ori values in the text)\n", reg,
+                g_sdaVal[reg] ? fmt("0x%08X", g_sdaVal[reg]).c_str() : "off", at[reg].size());
 }
 bool g_live = true;
 unsigned long long g_lvEntrySkip = 0, g_lvStoreSkip = 0, g_lvReloadSkip = 0;  // statistics
@@ -1624,6 +1709,15 @@ void solveReads() {
 }  // namespace
 
 void Emitter::function(const Function& f, std::string& o, const std::string& name) const {
+    // RL-NX: Stage 51. This original and its guarded native now read identical
+    // Ctx inputs, permitting an ABI hook without propagating opaque call spills.
+    // GQRs live directly in Ctx, outside the caller's localized register slots.
+    struct NativeGqrScope {
+        bool prior;
+        // RL-NX: Stage 58 use explicit hooks metadata instead of a hard-coded game address.
+        explicit NativeGqrScope(bool runtime) : prior(g_nativeRuntimeGqr0) { g_nativeRuntimeGqr0 = runtime; }
+        ~NativeGqrScope() { g_nativeRuntimeGqr0 = prior; }
+    } nativeGqrScope(cfg_.runtimeGqr0.count(f.entry)!=0);
     typeFprs(img_, f);  // RL-NX (9.58): float FPRs, prologue saves, epilogue restores
     // RL-NX (Stage 4): does this function load the gather pipe's base (addis rD, 0, 0xCC01)?
     g_fnPipe = false;
@@ -1667,7 +1761,11 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         g_vmSite = g_vmInline && (cfg_.vmSites.count(pc) || (g_vmFns && cfg_.vmFns.count(f.entry)));  // RL-NX (Stage 9); VMFNS: audit 2026-11-27
         // RL-NX (Stage 11): only the game's paged modules (0x7E000000-0x7FFFFFFF) take F forms; the DOL holds the SDK, whose
         // GX/OS code reaches the CP/PE/PI registers through pointers kept in globals (__cpReg ...), which no lis shows
-        g_fmChecked = g_fnIo || cfg_.fmSites.count(pc) || cfg_.fmFns.count(f.entry) || f.entry - 0x7E000000u >= 0x02000000u;
+        // RL-NX (Stage 16): FMDOL. The census (fmchecked.txt) has the DOL's other accesses too (139 sites, 97 functions),
+        // so the DOL takes F forms like the modules except at those; a pointer-reached IO access the census missed
+        // faults into rdSlow/wrSlow (console) or fails the PROBE build's map test. R2RECOMP_FMDOL=0 keeps the DOL tested.
+        g_fmChecked = g_fnIo || cfg_.fmSites.count(pc) || cfg_.fmFns.count(f.entry) ||
+                      (!g_fmDol && f.entry - 0x7E000000u >= 0x02000000u);
         const size_t insnAt = body.size();
         if (!insn(f, pc, w, body, usesJb)) body += fmt("    illegal(c, %s, %s);\n", hex(pc).c_str(), hex(w).c_str());
         if (g_vmSite) {  // RL-NX (Stage 9): the paired-single forms are not accessor names withBase sees
@@ -1692,9 +1790,13 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
             if (!w.count(Slot{'r', base})) {
                 const unsigned k = sdaRewrite(body, base);
                 if (!g_summPass) g_sdaSites += k;
+                if (g_sdaConst) {  // RL-NX (Stage 15): SDA CONST
+                    const unsigned m = sdaConstRewrite(body, base);
+                    if (!g_summPass) g_sdaConstSites += m;
+                }
             }
     }
-    o += "void " + name + "(Ctx& c) {\n";
+    o += "void " + name + "(Ctx& __restrict c) {\n";
     o += fmt("    if (g_trace) [[unlikely]] traceEnter(c, %s);\n", hex(f.entry).c_str());
     // RL-NX (PERF_PLAN 0b-ii): the oracle probe point - only in a RL_NX_ORACLE build, so shipped code carries
     // no call at all (oracle.cpp runs the interpreter and this body from identical bytes and compares them).
@@ -1702,6 +1804,12 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     if (usesJb) o += "    JmpBuf jb;\n";
     // RL-NX (9.55): the guest RAM base, read once (after the oracle probe, which may swap it while it runs)
     o += "    u8* const M = memBase(); (void)M;\n";
+    // RL-NX: Profiled terrain vertex loop. Format guards are hoisted; each access still validates residency.
+    if(g_locals) { // RL-NX: Stage 39 keeps each profiled loop independently selectable.
+        if(f.entry==0x7FCC3494u)o += "    const bool qpsLoop = psqLoopEnter(c); // RL-NX: original independent QPS LOOP.\n";
+        if(f.entry==0x7FCC37DCu)o += "    const bool qpsLoop = psqLoop37Enter(c); // RL-NX: QPS 37DC and entry GQRs.\n";
+        if(f.entry==0x7FCC33C4u)o += "    const bool qpsLoop = psqLoop33Enter(c); // RL-NX: QPS 33C4 and entry GQRs.\n";
+    }
     if (g_locals) {
         // RL-NX (9.55, locals v2): every slot the body mentions becomes a local loaded at entry; the spill
         // marker stores every slot the body writes, the reload marker reloads every slot it mentions. A
@@ -1873,6 +1981,25 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         }
         if (!g_live) body.swap(out);  // RL-NX (Stage 11): the liveness expansion swapped already
     }
+    // RL-NX: Stage 39 rewrites only selected quantized operations after liveness expansion; safepoints remain intact.
+    if((f.entry==0x7FCC3494u||f.entry==0x7FCC37DCu||f.entry==0x7FCC33C4u) && g_locals) {
+        const char* words[]={"", "0x08070804u", "0x07070807u", "0x01040104u", "0x01060106u", "0x00040004u", "0x10050707u", "0x00060006u"};
+        const unsigned first=f.entry==0x7FCC3494u?5u:1u; // RL-NX: original loop's coverage is unchanged.
+        for(unsigned i=first;i<=7;++i)for(const char* operation:{"Ld","St"}) {
+            const std::string old=fmt("psq%sF(c, M, ea, ",operation);
+            size_t at=0;
+            while((at=body.find(old,at))!=std::string::npos) {
+                const size_t end=body.find(';',at);
+                const std::string key=fmt("c.gqr[%u]",i);
+                const size_t q=body.find(key,at);
+                if(q<end) {
+                    body.insert(q+key.size(),", qpsLoop");
+                    const std::string replacement=fmt("psqLoop%sF<%s>(c, M, ea, ",operation,words[i]);
+                    body.replace(at,old.size(),replacement);at+=replacement.size();
+                }else at+=old.size();
+            }
+        }
+    }
     if (needEntryGoto) o += fmt("    goto L_%08X;\n", f.entry);
     o += body;
     o += "}\n\n";
@@ -1944,10 +2071,21 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_pipeFast = !(pp && *pp == '0');
         const char* pf = getenv("R2RECOMP_PSFLOAT");  // RL-NX (Stage 2)
         g_psFloat = !(pf && *pf == '0');
+        const char* fd = getenv("R2RECOMP_FMDOL");  // RL-NX (Stage 16)
+        g_fmDol = !(fd && *fd == '0');
+        const char* fc = getenv("R2RECOMP_FPCC");  // RL-NX (Stage 16): off unless =1
+        g_fpcc = fc && *fc == '1';
         const char* fm = getenv("R2RECOMP_FASTMEM");  // RL-NX (Stage 11): off unless =1
         g_fastmem = g_locals && fm && *fm == '1';
+        // RL-NX (Stage 14): FASTMEM aliases the VM pages into the window (fastmem_switch.cpp), so the census VM sites take
+        // the F forms too instead of the inline soft-TLB V forms (R2RECOMP_FMVM=0 keeps the V forms)
+        const char* fv = getenv("R2RECOMP_FMVM");
+        if (g_fastmem && !(fv && *fv == '0')) g_vmInline = false;
         const char* sd = getenv("R2RECOMP_SDAFAST");  // RL-NX (Stage 11)
         g_sdaFast = !(sd && *sd == '0');
+        const char* sc = getenv("R2RECOMP_SDACONST");  // RL-NX (Stage 15)
+        g_sdaConst = g_sdaFast && g_locals && !(sc && *sc == '0');
+        if (g_sdaConst) findSdaBases(img_);
         const char* lv = getenv("R2RECOMP_LIVE");  // RL-NX (Stage 11)
         g_live = g_locals && !(lv && *lv == '0');
         const char* so = getenv("R2RECOMP_SO0");  // RL-NX (Stage 11)
@@ -2033,19 +2171,117 @@ bool Emitter::write(const std::string& outDir, int files) {
         fprintf(stderr, "\n");
     }
 
+    // RL-NX (Stage102): Full register-passing ABI (R2RECOMP_REGCALL=1).
+    // Two-stage emission: generate bodies first to discover exact entry argument loads,
+    // emit 1-line forwarding stubs (zero code duplication), and rewrite all direct calls branch-free.
+    g_regCall = getenv("R2RECOMP_REGCALL") && !strcmp(getenv("R2RECOMP_REGCALL"), "1");
+    g_regCalls.clear();
+    g_regCallSites = 0;
+
+    std::vector<std::string> bodies(list.size());
+    for (size_t idx = 0; idx < list.size(); ++idx) {
+        auto* f = list[idx];
+        if (auto it = cfg_.hooks.find(f->entry); it != cfg_.hooks.end()) {
+            bodies[idx] = "void " + fn(f->entry) + "(Ctx& __restrict c) { hle_" + it->second + "(c); }\n";
+            function(*f, bodies[idx], fn(f->entry) + "_orig");
+            continue;
+        }
+        function(*f, bodies[idx], fn(f->entry));
+        if (!g_regCall || !g_live || !g_abiOn) continue;
+        const auto& summary = g_summ[f->entry];
+        if (summary.opaque || cfg_.saveCtx.count(f->entry) || !f->tailEntries.empty() ||
+            f->insns.empty() || f->insns.front() != f->entry) continue;
+        const std::string& body = bodies[idx];
+        if (body.find("rfi(c") != std::string::npos || body.find("RT_SAVECTX") != std::string::npos) continue;
+        const size_t declStart = body.find("    u8* const M");
+        const size_t firstInsn = body.find("    // ", declStart == std::string::npos ? 0 : declStart);
+        if (declStart == std::string::npos || firstInsn == std::string::npos) continue;
+        RegCallSpec spec;
+        for (unsigned r = 3; r <= 10 && spec.args.size() < 6; ++r) {
+            const std::string load = fmt("r%u = c.r[%u]", r, r);
+            const size_t at = body.find(load, declStart);
+            if (at != std::string::npos && at < firstInsn) spec.args.push_back(r);
+        }
+        spec.retR3 = summary.write.test(3);
+        if (!spec.args.empty() || spec.retR3) g_regCalls.emplace(f->entry, std::move(spec));
+    }
+    fprintf(stderr, "r2recomp: REGCALL full-ABI candidates: %zu\n", g_regCalls.size());
+
     // header
     {
         std::string h = "// Generated by r2recomp. Do not edit.\n#pragma once\n#include \"ctx.h\"\n\nnamespace rt {\n";
         for (auto* f : list) {
-            h += "void " + fn(f->entry) + "(Ctx& c);";
+            h += "void " + fn(f->entry) + "(Ctx& __restrict c);";
             if (auto it = cfg_.names.find(f->entry); it != cfg_.names.end()) h += "  // " + it->second;
             h += "\n";
-            if (cfg_.hooks.count(f->entry)) h += "void " + fn(f->entry) + "_orig(Ctx& c);\n";
+            if (cfg_.hooks.count(f->entry)) h += "void " + fn(f->entry) + "_orig(Ctx& __restrict c);\n";
         }
+        for (const auto& [entry, spec] : g_regCalls)
+            h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", spec.retR3 ? "u32" : "void",
+                     fn(entry).c_str(), regCallParams(entry, false).c_str());
         for (auto& [a, n] : cfg_.hooks) h += "void hle_" + n + "(Ctx& c);\n";
         h += "}  // namespace rt\n";
         if (!writeFile(outDir + "/funcs.h", h)) return false;
     }
+    // Rewrite direct call sites branch-free and emit 1-line forwarding stubs
+    auto isIdentChar = [](char ch) -> bool {
+        return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+    };
+    auto rewriteCalls = [&](const std::string& src) -> std::string {
+        if (g_regCalls.empty()) return src;
+        std::string rewritten;
+        rewritten.reserve(src.size() + src.size() / 16);
+        size_t start = 0;
+        while (start < src.size()) {
+            size_t end = src.find('\n', start);
+            if (end == std::string::npos) end = src.size();
+            std::string line = src.substr(start, end - start);
+            size_t pos = line.find("f_");
+            while (pos != std::string::npos) {
+                if (pos + 14 <= line.size() && line.compare(pos + 10, 4, "(c);") == 0 &&
+                    (pos == 0 || !isIdentChar(line[pos - 1]))) {
+                    bool isHex = true;
+                    for (size_t k = 2; k < 10; ++k) {
+                        const char ch = line[pos + k];
+                        if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F'))) { isHex = false; break; }
+                    }
+                    if (isHex) {
+                        const u32 target = u32(std::strtoul(line.substr(pos + 2, 8).c_str(), nullptr, 16));
+                        auto it = g_regCalls.find(target);
+                        if (it != g_regCalls.end()) {
+                            const auto& spec = it->second;
+                            std::string params;
+                            for (unsigned r : spec.args) {
+                                const std::string spill = fmt("c.r[%u] = r%u;", r, r);
+                                const size_t sp = line.find(spill);
+                                if (sp != std::string::npos && sp < pos) params += fmt(", r%u", r);
+                                else params += fmt(", c.r[%u]", r);
+                            }
+                            const std::string reload = " r3 = c.r[3];";
+                            const size_t after = pos + 14;
+                            const size_t reloadAt = spec.retR3 ? line.find(reload, after) : std::string::npos;
+                            const std::string callExpr =
+                                (reloadAt != std::string::npos ? "r3 = " : (spec.retR3 ? "(void)" : "")) +
+                                fmt("%s_reg(c%s);", line.substr(pos, 10).c_str(), params.c_str());
+                            line.replace(pos, 14, callExpr);
+                            if (reloadAt != std::string::npos) {
+                                const size_t newReloadAt = reloadAt + (callExpr.size() - 14);
+                                line.erase(newReloadAt, reload.size());
+                            }
+                            ++g_regCallSites;
+                            pos += callExpr.size();
+                            continue;
+                        }
+                    }
+                }
+                pos = line.find("f_", pos + 2);
+            }
+            rewritten += line + "\n";
+            start = end + 1;
+        }
+        return rewritten;
+    };
+
     // bodies, split by instruction count
     size_t total = 0;
     for (auto* f : list) total += f->insns.size();
@@ -2059,12 +2295,36 @@ bool Emitter::write(const std::string& outDir, int files) {
         o.clear();
         return writeFile(outDir + fmt("/code_%03d.cpp", file++), full);
     };
-    for (auto* f : list) {
-        if (auto it = cfg_.hooks.find(f->entry); it != cfg_.hooks.end()) {
-            o += "void " + fn(f->entry) + "(Ctx& c) { hle_" + it->second + "(c); }\n";
-            function(*f, o, fn(f->entry) + "_orig");
+    for (size_t idx = 0; idx < list.size(); ++idx) {
+        auto* f = list[idx];
+        std::string body = rewriteCalls(bodies[idx]);
+        if (auto it = g_regCalls.find(f->entry); it != g_regCalls.end()) {
+            const auto& spec = it->second;
+            const std::string signature = "void " + fn(f->entry) + "(Ctx& __restrict c)";
+            body.replace(0, signature.size(),
+                         std::string(spec.retR3 ? "u32 " : "void ") + fn(f->entry) + "_reg(Ctx& __restrict c" +
+                         regCallParams(f->entry, false) + ")");
+            const size_t declStart = body.find("    u8* const M");
+            for (unsigned r : spec.args) {
+                const std::string load = fmt("r%u = c.r[%u]", r, r);
+                const size_t at = body.find(load, declStart);
+                if (at == std::string::npos) {
+                    fprintf(stderr, "REGCALL missing argument load in %08X\n", f->entry);
+                    return false;
+                }
+                body.replace(at, load.size(), fmt("r%u = arg%u", r, r));
+            }
+            if (spec.retR3) {
+                for (size_t at = body.find("return;"); at != std::string::npos; at = body.find("return;", at + 15))
+                    body.replace(at, 7, "return c.r[3];");
+                body.insert(body.rfind("}\n"), "    return c.r[3];\n");
+            }
+            o += body;
+            o += fmt("void %s(Ctx& __restrict c) { %s%s_reg(c%s); }\n\n",
+                     fn(f->entry).c_str(), spec.retR3 ? "(void)" : "",
+                     fn(f->entry).c_str(), regCallParams(f->entry, true).c_str());
         } else {
-            function(*f, o, fn(f->entry));
+            o += body;
         }
         acc += f->insns.size();
         if (acc >= per) {
@@ -2073,6 +2333,7 @@ bool Emitter::write(const std::string& outDir, int files) {
         }
     }
     if (!flush()) return false;
+    fprintf(stderr, "r2recomp: REGCALL direct sites: %llu\n", g_regCallSites); // RL-NX: generation evidence.
     if (g_vmInline)  // RL-NX (Stage 9)
         fprintf(stderr, "r2recomp: VM sites: %zu instructions + %zu functions listed, %llu instructions given the V forms (both passes)\n", cfg_.vmSites.size(), cfg_.vmFns.size(), g_vmSiteCount);
     if (g_floatOn && g_locals)  // RL-NX (9.58)
@@ -2087,6 +2348,7 @@ bool Emitter::write(const std::string& outDir, int files) {
     if (g_gqr0Const) fprintf(stderr, "r2recomp: GQR0 constant (plain floats)\n");  // RL-NX (Stage 1)
     if (g_so0) fprintf(stderr, "r2recomp: XER[SO] constant 0\n");  // RL-NX (Stage 11)
     if (g_sdaFast) fprintf(stderr, "r2recomp: small data: %llu r2/r13 accesses take the stack forms\n", g_sdaSites);  // RL-NX (Stage 11)
+    if (g_sdaConst) fprintf(stderr, "r2recomp: SDA CONST: %llu r2/r13 reads are constants\n", g_sdaConstSites);  // RL-NX (Stage 15)
     if (g_fastmem)  // RL-NX (Stage 11)
         fprintf(stderr, "r2recomp: FASTMEM: %llu accesses given the F forms (both passes), %zu sites + %zu functions kept tested\n",
                 g_fmCount, cfg_.fmSites.size(), cfg_.fmFns.size());
@@ -2108,7 +2370,10 @@ bool Emitter::write(const std::string& outDir, int files) {
         t += "const FuncEntry g_origTable[] = {\n";
         for (auto& [a, n] : cfg_.hooks)
             if (an_.funcs.count(a)) t += fmt("    {%s, %s_orig},\n", hex(a).c_str(), fn(a).c_str());
-        t += "    {0, nullptr},\n};\n}  // namespace rt\n";
+        t += "    {0, nullptr},\n};\n";
+        // RL-NX (Stage 15): SDA CONST - the values this gen assumes for r2 / r13 (0 = not assumed); threads.cpp checks them
+        t += fmt("const u32 g_sdaConst[2] = {0x%08Xu, 0x%08Xu};\n", g_sdaConst ? g_sdaVal[2] : 0u, g_sdaConst ? g_sdaVal[13] : 0u);
+        t += "}  // namespace rt\n";
         if (!writeFile(outDir + "/table.cpp", t)) return false;
     }
     return true;

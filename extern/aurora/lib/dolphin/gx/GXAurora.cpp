@@ -12,6 +12,7 @@
 #include "../../gx/readback.hpp"
 #include "../../gx/uber.hpp"
 
+namespace direct=aurora::gx::native; // RL-NX: Stage71 complete semantic API, existing owner only.
 static void GXWriteString(const char* label) {
   auto length = strlen(label);
 
@@ -25,13 +26,25 @@ static void GXWriteString(const char* label) {
 }
 
 void GXPushDebugGroup(const char* label) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::debug(0,label,std::min<size_t>(strlen(label),65535));return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_DEBUG_GROUP_PUSH);
   GXWriteString(label);
 }
 
-void GXPopDebugGroup() { GX_WRITE_AURORA(GX_AURORA_DEBUG_GROUP_POP); }
+void GXPopDebugGroup() {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::debug(1,nullptr,0);return;} // RL-NX: Stage71.
+ GX_WRITE_AURORA(GX_AURORA_DEBUG_GROUP_POP); }
 
 void GXInsertDebugMarker(const char* label) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::debug(2,label,std::min<size_t>(strlen(label),65535));return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_DEBUG_MARKER_INSERT);
   GXWriteString(label);
 }
@@ -41,22 +54,34 @@ void AuroraSetViewportPolicy(AuroraViewportPolicy policy) { aurora::gx::set_view
 // These change state the FIFO processor reads: commands already sent are processed first
 // (with a worker thread, it may still be busy with them).
 void AuroraSetDisplayAspect(float aspect) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
   aurora::window::set_frame_buffer_display_aspect(aspect);
 }
 
 void AuroraSetLetterboxFill(bool fill) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
   g_gxState.letterboxFill = fill;
 }
 
 void AuroraSetForcedAnisotropy(uint16_t level) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
   aurora::gfx::g_forcedAnisotropy.store(std::clamp<uint16_t>(level, 1, 16), std::memory_order_relaxed);
 }
 
 void AuroraSetUberShaders(int mode) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
+#ifdef AURORA_GFX_DEKO3D
+  // RL-NX (Stage97): Keep ubershaders off on Switch Deko3D unless R2_UBER explicitly overrides.
+  if (!std::getenv("R2_UBER")) mode = 0;
+#endif
   aurora::gx::g_uberMode = mode <= 0   ? aurora::gx::UberMode::Off
                            : mode == 1 ? aurora::gx::UberMode::Hybrid
                                        : aurora::gx::UberMode::Exclusive;
@@ -64,11 +89,15 @@ void AuroraSetUberShaders(int mode) {
 }
 
 void AuroraSetHudAnchoring(bool anchor) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
   g_gxState.hudAnchoring = anchor;
 }
 
 void AuroraSetWidenedAspects(const float* aspects, u32 count) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
   aurora::gx::fifo::drain();
   count = std::min<u32>(count, static_cast<u32>(g_gxState.widenedAspects.size()));
   for (u32 i = 0; i < count; ++i) {
@@ -93,11 +122,19 @@ void AuroraGXSync() {
 }
 
 void AuroraSetDrawsBlocking(bool blocking) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::draws_blocking(blocking);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_SET_DRAWS_BLOCKING);
   GX_WRITE_U8(blocking);
 }
 
 void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::viewport(left,top,wd,ht,nearz,farz);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
   GX_WRITE_F32(left);
   GX_WRITE_F32(top);
@@ -108,6 +145,10 @@ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz)
 }
 
 void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::scissor(left,top,wd,ht);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_LOAD_SCISSOR_RENDER);
   GX_WRITE_U32(left);
   GX_WRITE_U32(top);
@@ -116,6 +157,10 @@ void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht) {
 }
 
 void GXSetProjectionFull(const void* mtx) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::projection(static_cast<const float*>(mtx));return;} // RL-NX: Stage71.
+
   const f32* values = reinterpret_cast<const f32*>(mtx);
   GX_WRITE_AURORA(GX_AURORA_LOAD_PROJECTION_FULL);
   for (int i = 0; i < 16; ++i) {
@@ -124,6 +169,10 @@ void GXSetProjectionFull(const void* mtx) {
 }
 
 void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::polygon_offset(mFrontOffset,mFrontScale,mBackOffset,mBackScale,mClamp);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX2_SET_POLYGON_OFFSET);
   GX_WRITE_F32(mFrontOffset);
   GX_WRITE_F32(mFrontScale);
@@ -133,6 +182,10 @@ void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32
 }
 
 void GXCreateFrameBuffer(u32 width, u32 height) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::offscreen(width,height,true);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_BEGIN_OFFSCREEN);
   GX_WRITE_U32(width);
   GX_WRITE_U32(height);
@@ -140,12 +193,20 @@ void GXCreateFrameBuffer(u32 width, u32 height) {
 }
 
 void GXRestoreFrameBuffer() {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::offscreen(0,0,false);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_END_OFFSCREEN);
   aurora::gx::fifo::publish();
 }
 
 static void GXWriteClear(bool wholeTarget, GXBool color, GXBool alpha, GXBool depth, GXColor clearColor, u32 clearZ,
                          u32 left, u32 top, u32 width, u32 height) {
+  if(direct::active())direct::synchronize(); // RL-NX: Stage71 owner/producer handoff.
+
+  if(direct::active()){direct::clear((color?1:0)|(alpha?2:0)|(depth?4:0)|(wholeTarget?8:0),left,top,width,height,clearColor.r,clearColor.g,clearColor.b,clearColor.a,clearZ);return;} // RL-NX: Stage71.
+
   GX_WRITE_AURORA(GX_AURORA_CLEAR);
   GX_WRITE_U8((color ? 0x01 : 0) | (alpha ? 0x02 : 0) | (depth ? 0x04 : 0) | (wholeTarget ? 0x08 : 0));
   GX_WRITE_U32(left);

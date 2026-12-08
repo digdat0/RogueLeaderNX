@@ -1,4 +1,5 @@
 #include "uber.hpp"
+#include "native_constants.hpp" // RL-NX: Same native constant bindings as specialized shaders.
 
 #include "../gfx/hash.hpp"
 #include "../webgpu/gpu.hpp"
@@ -10,7 +11,13 @@
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gx {
+#ifdef AURORA_GFX_DEKO3D
+// RL-NX (Stage96): Disable ubershaders on Switch Deko3D (perf_switch.cpp intended uber=0;
+// 14 KiB ubershader took 39-47 s in uam at boot and caused Maxwell GPU fence hangs on Select Craft).
+UberMode g_uberMode = UberMode::Off;
+#else
 UberMode g_uberMode = UberMode::Hybrid;
+#endif
 
 namespace {
 void replace_all(std::string& s, std::string_view token, std::string_view value) {
@@ -833,6 +840,7 @@ PipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
   uber.shaderConfig = {};
   uber.shaderConfig.lineMode = config.shaderConfig.lineMode;
   uber.shaderConfig.zFreeze = config.shaderConfig.zFreeze;
+  uber.shaderConfig.sceneConstants = config.shaderConfig.sceneConstants; // RL-NX: Never mix layout variants.
   // The destination alpha value reaches the blend constant at draw time; only whether there is one
   // (and whether it is 0, see create_pipeline) changes the pipeline.
   if (uber.dstAlpha != UINT32_MAX && uber.dstAlpha != 0) {
@@ -992,6 +1000,8 @@ static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, DstAlphaM
   return src;
 }
 
+// RL-NX (Stage79): Pure immutable metadata; the actual shader template is the only layout source.
+scene::ConstantLayout scene_uber_constant_layout() { return scene::constant_layout(UberTemplate); }
 wgpu::ShaderModule build_uber_shader(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
                                      DstAlphaMode dstAlphaMode) noexcept {
   ZoneScoped;
@@ -1001,8 +1011,9 @@ wgpu::ShaderModule build_uber_shader(const PipelineConfig& config, const gfx::Re
       normalAttachment = i;
     }
   }
-  const auto source = build_uber_shader_source(config.shaderConfig.lineMode, config.shaderConfig.zFreeze,
+  auto source = build_uber_shader_source(config.shaderConfig.lineMode, config.shaderConfig.zFreeze,
                                                dstAlphaMode, normalAttachment);
+  if (config.shaderConfig.sceneConstants) source = scene::split_constant_shader(std::move(source)); // RL-NX:
   wgpu::ShaderSourceWGSL wgslDescriptor{};
   wgslDescriptor.code = source.c_str();
   const auto label = fmt::format("GX Ubershader {} {} {} {}", config.shaderConfig.lineMode,

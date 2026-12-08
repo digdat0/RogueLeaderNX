@@ -97,6 +97,12 @@ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
   return id;
 }
 
+// RL-NX: Stage69 exact prepared-key hits still honor cache clear/expiry and frame retention.
+bool touch_bind_group(BindGroupRef id) {
+  std::lock_guard lock{g_bindGroupCacheMutex};
+  auto it=g_cachedBindGroups.find(id);if(it==g_cachedBindGroups.end())return false;
+  it->second.lastUsedFrame=current_frame();return true;
+}
 wgpu::BindGroup find_bind_group(BindGroupRef id) {
   std::lock_guard lock{g_bindGroupCacheMutex};
   const auto it = g_cachedBindGroups.find(id);

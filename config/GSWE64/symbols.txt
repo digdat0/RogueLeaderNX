@@ -100,4 +100,71 @@
 80055DA0 MovieFrame512           # RL-NX (Stage 10): (decoder ctx r3, Y r4, Cb r5, Cr r6) decodes a whole 512-wide .movie JPEG frame into GX I8 tiled planes (MCU rows through 0x80055F60; ctx from 0x8005481C: +0x0C frame start, +0x6C entropy start, +0x70/+0x72 SOF w/h). Native in src/runtime/hle_movie.cpp
 80055E30 MovieFrame640           # RL-NX (Stage 10): the same for 640-wide frames (IDCT 0x80057970). Native in hle_movie.cpp
 80055EC0 MovieFrameAny           # RL-NX (Stage 10): the same for other widths (r7 = width; IDCT 0x80059380). Native in hle_movie.cpp
+8002759C ReverbHIChannel          # RL-NX: 160 samples through six delay lines; native_reverb.h
+80027AA8 ReverbHIBatch            # RL-NX: cross-talk then three independent channels
 7FC904DC PSMTXInvRigid           # RL-NX (Stage 9): (dst r3, src r4) copy, transpose the 3x3, translation = -(R^T t). Native in hle_mtx.cpp
+
+# RL-NX: Stage 23 whole-array GX packets, verified against the original stream.
+7FD27418 GxObjectMatrix
+80032738 GxArrayNative
+8003269C GxVatNative
+80037BB4 GxCurrentMatrix
+80037BDC GxMatrixIndexSync
+800375AC GxDisplayListNative
+800376F0 GxPositionStream
+80037724 GxNormalStream
+80037758 GxTextureStream
+8003777C GxPositionMatrix
+800377E8 GxNormalMatrix
+80037898 GxTextureMatrix
+800377B8 GxPositionIndexed
+80037828 GxNormalIndexed
+8003791C GxTextureIndexed
+
+# RL-NX: Stage 24 native vector math and whole-array object vertices.
+7FC90A9C VectorLengthNative
+7FC90D50 VectorNormalizeNative
+7FC90DE4 VectorNormalizeOutNative
+7FC90B08 VectorDistanceNative
+7FC90DB8 VectorNormalizeFastNative
+7FC27E10 ObjectVertexBatch
+
+# RL-NX: Stage 29 terrain timing roots; preserve original guest bodies.
+7FCBAD28 TerrainMeterBAD28
+7FCBC054 TerrainMeterBC054
+7FCBB73C TerrainMeterBB73C
+# RL-NX: Stage 41 resident cached-light selection.
+7FD2F26C SelectCachedLights
+# RL-NX: Stage 42 collision bounds quick path.
+7FC09B68 SegmentBoundsHot
+# RL-NX: Stage 43 view culling.
+7FD2900C SphereCullHot
+7FD29220 BoxCullHot
+7FD2934C ObjectCullHot
+# RL-NX: Stage 45 resident object helpers.
+7FC0CE48 NextLiveObjectHot
+7FC0DC60 ObjectHandleHot
+7FC12734 CachedPositionHot
+# RL-NX: Stage 46 texture submission and full slab clipping.
+800350DC TexturePreloadedHot
+7FCA8518 MovingBoxSlabHot
+# RL-NX: Stage 48 resident ranked kernels.
+7FC0A8B4 ScaledMatrixHot
+7FD43364 MoveNodeFrontHot
+800344AC AmbientColorHot
+7FC0D820 ObjectTagMatchHot
+800366EC TevColorHot
+80033130 BeginCleanHot
+7FC12848 HandlePositionHot
+# RL-NX: Stage 50 ranked callers and texture-coordinate scale.
+80035974 TextureCoordScaleHot
+7FC0E1E0 ObjectPositionAccessorHot
+# RL-NX: Stage 53 ranked SDK vertex/texture state kernels.
+80031E54 VertexDescriptorHot
+80032340 VertexAttributeFormatHot
+80036AEC TevOrderHot
+800327D4 TextureCoordGeneratorHot
+# RL-NX: Stage 57 bounded animation record sampling.
+80009FF8 AnimationCurveHot
+# RL-NX: Stage 59 oriented segment/box interval clipping.
+7FCA8EAC OrientedSegmentBoxHot

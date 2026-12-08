@@ -1,6 +1,7 @@
 #include "render_worker.hpp"
 
 #include "../thread.hpp"
+#include "../gx/native_scheduler.hpp" // RL-NX (Stage80): Render has priority over pure scene preparation.
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +37,10 @@ void worker_main(std::stop_token token) {
 
   while (true) {
     bool closed = false;
-    auto item = g_queue.pop_for(IdlePumpInterval, closed);
+    // RL-NX: Check rendering first before every bounded helper range, with no extra core2 thread.
+    auto item = g_queue.pop_for(std::chrono::milliseconds(0), closed);
+    if (!item && !closed && !token.stop_requested() && gx::scene::help_native_scene_once()) continue;
+    if (!item && !closed) item = g_queue.pop_for(IdlePumpInterval, closed);
     if (!item) {
       if (closed || token.stop_requested()) {
         break;

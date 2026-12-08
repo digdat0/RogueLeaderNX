@@ -284,6 +284,7 @@ u16 GXReadDrawSync() { return 0; }
 void GXSetMisc(GXMiscToken token, u32 val) {}
 
 void GXFlush() {
+  if(aurora::gx::native::active()){aurora::gx::native::synchronize();return;} // RL-NX: Stage71 source commands already committed; no SDK byte stream.
   if (__gx->dirtyState) {
     __GXSetDirtyState();
   }

@@ -8,7 +8,16 @@
 #include <unordered_map>
 
 #include "runtime.h"
+#include "vm_frame.h" // RL-NX: architectural DSI restoration.
 #include "perfmon.h"  // RL-NX: rl_pm VM counters
+
+// RL-NX (Stage 14): FASTMEM aliases each writable VM page onto its frame in the 4 GiB window (fastmem_switch.cpp)
+#if defined(RL_NX_FASTMEM)
+extern "C" void rlnx_fm_vm_map(unsigned idx, void* frame, int readOnly);  // RL-NX (Stage 16c): readOnly added
+extern "C" void rlnx_fm_vm_unmap(unsigned idx);
+extern "C" void rlnx_fm_vm_unmap_all(void);
+extern "C" void* rlnx_fm_vm_frame(unsigned idx, int* storeAlias);  // RL-NX (Stage 16h): VM CHECK
+#endif
 
 namespace rt {
 
@@ -20,6 +29,21 @@ u32 s_sr[16];
 u32 s_sdr1 = 0;
 u64 s_faults = 0;
 bool s_log = false;
+// RL-NX (Stage 16c): FM RO ALIAS (- menu row, R2_FM_RO_ALIAS, default on). Stage 14 left read-only VM pages (the game
+// modules' code and constant data) out of the window, so every F-form read of them faulted into rdSlow, every time:
+// hardware log 2138 had 5.9 M faults in 30 s (1.36 M at one load in f_7FD5D6B0) and the boot crawled at ~1 fps
+// before the stormtrooper movie. With the row on they are aliased as well. The window cannot be read-only
+// (svcMapProcessMemory aliases are SharedCode, which svcSetMemoryPermission refuses), so an F store to such a page
+// would land without the game's protection fault; fastmem_switch.cpp checksums these pages and logs any change.
+bool s_fmRoAlias = true, s_fmRoAliasWant = true, s_fmRoAliasInit = false;
+bool s_fmVmAlias = true, s_fmVmAliasWant = true;  // RL-NX: isolate paged aliases from the base RAM/cache windows.
+// RL-NX (Stage 16g): FM DIRTY FILL (- menu row, R2_FM_DIRTY_FILL, default off). Stage 14 set the changed (C) bit of every
+// writable VM page when the soft TLB filled it, so its stores could go straight into the store window. The game's pager
+// then saw pages that were only read as dirty and wrote them back to ARAM, which a plain build (C only on a real write)
+// never does; hardware logs 0919 and 1023 (fastmem) crashed or panicked in dvdfs.c right after picking a ship, while
+// plain17-2112 (same gen) played the mission. With the row off a clean writable page is aliased in the read window only;
+// its first F store faults into wrSlow, vmMiss sets C as on a plain build and the page joins the store window.
+bool s_fmDirtyFill = false, s_fmDirtyFillWant = false;
 
 inline u32 physRd32(u32 pa) {
     const u8* p = physPtr(pa, 4);
@@ -128,12 +152,41 @@ void pageFault(Ctx& c) {
     c.r[4] = frame;
     c.lr = 0;
     dispatch(c, pager);
-    // the entry's epilogue reloads everything from the frame; the pager does not edit it
-    const u32 curFn = c.curFn;
-    c = saved;
-    c.curFn = curFn;
+    // RL-NX: Do not roll back DMA/system SPRs or host fiber/continuation side effects.
+    // Keep the old path selectable until the hardware transition test is complete.
+    if (vmFrameOn()) {
+        static u64 changed = 0;
+        if (c.dmaU != saved.dmaU || c.dmaL != saved.dmaL ||
+            c.pendingJmp != saved.pendingJmp || c.resumeCtxAddr != saved.resumeCtxAddr) {
+            const u64 n=++changed;
+            if (n <= 8 || !(n & (n-1)))
+                logf("vm-frame", "side effects #%llu: DMA %08X/%08X -> %08X/%08X; continuation %p/%08X -> %p/%08X",
+                     (unsigned long long)n, saved.dmaU, saved.dmaL, c.dmaU, c.dmaL,
+                     saved.pendingJmp, saved.resumeCtxAddr, c.pendingJmp, c.resumeCtxAddr);
+        }
+        restoreVmFrame(c, saved);
+    } else {
+        const u32 curFn = c.curFn;
+        c = saved;
+        c.curFn = curFn;
+    }
 }
 }  // namespace
+
+// RL-NX: Stage 16l, saved VM FRAME row; initialize on the guest thread.
+static bool s_vmFrame = false, s_vmFrameInit = false;
+bool vmFrameOn() {
+    if (!s_vmFrameInit) {
+        s_vmFrameInit=true;
+        if (const char* p=getenv("R2_VM_FRAME")) s_vmFrame=*p && *p!='0';
+        logf("vm-frame", "VM FRAME: %s (R2_VM_FRAME / - menu VM FRAME)", s_vmFrame ? "architectural register restore" : "legacy whole-context restore");
+    }
+    return __atomic_load_n(&s_vmFrame, __ATOMIC_RELAXED);
+}
+void setVmFrame(bool on) {
+    vmFrameOn();
+    __atomic_store_n(&s_vmFrame,on,__ATOMIC_RELAXED);
+}
 
 // R2_VM_SLOTS: the pager's slots by state and, for slots holding a page, by 1 MiB of the VM
 // (0x7F0..0x7FF), with the 64 KiB regions that changed since the last report.
@@ -163,8 +216,69 @@ void vmAramReport() {
 
 void vmFlushAll() {
     rl_pm.vmFlush++;
+#if defined(RL_NX_FASTMEM)
+    rlnx_fm_vm_unmap_all();  // RL-NX (Stage 14): the window's VM aliases are TLB entries too
+#endif
     memset(g_vmRead, 0, sizeof g_vmRead);
     memset(g_vmWrite, 0, sizeof g_vmWrite);
+}
+
+// RL-NX (Stage 16c): FM RO ALIAS. The menu thread only records the wish; the game thread applies it at the next vblank
+// (fmRoAliasFrame), flushing the soft TLB and the window so every page is filled again under the new rule.
+static void fmRoAliasLoad() {
+    if (s_fmRoAliasInit) return;
+    s_fmRoAliasInit = true;
+    if (const char* v = getenv("R2_FM_VM_ALIAS")) s_fmVmAlias = s_fmVmAliasWant = *v != '0';  // RL-NX:
+    if (const char* v = getenv("R2_FM_RO_ALIAS")) s_fmRoAlias = s_fmRoAliasWant = *v != '0';
+    if (const char* v = getenv("R2_FM_DIRTY_FILL")) s_fmDirtyFill = s_fmDirtyFillWant = *v != '0';  // RL-NX (Stage 16g)
+#if defined(RL_NX_FASTMEM)
+    logf("fastmem", "FM VM ALIAS: %s (R2_FM_VM_ALIAS / - menu FM VM ALIAS)",  // RL-NX:
+         s_fmVmAlias ? "on" : "off (paged VM uses the software TLB)");
+    logf("fastmem", "read-only VM pages: %s (R2_FM_RO_ALIAS / - menu FM RO ALIAS)",
+         s_fmRoAlias ? "aliased into the window" : "kept out of the window (their reads fault)");
+    logf("fastmem", "writable VM pages: %s (R2_FM_DIRTY_FILL / - menu FM DIRTY FILL)",  // RL-NX (Stage 16g)
+         s_fmDirtyFill ? "marked changed when filled (Stage 14-16f)" : "marked changed at their first write, as a plain build");
+#endif
+}
+void setFmRoAlias(bool on) {
+    fmRoAliasLoad();
+    __atomic_store_n(&s_fmRoAliasWant, on, __ATOMIC_RELAXED);
+}
+bool fmRoAliasOn() {
+    fmRoAliasLoad();
+    return __atomic_load_n(&s_fmRoAliasWant, __ATOMIC_RELAXED);
+}
+// RL-NX (Stage 16g): FM DIRTY FILL, recorded the same way and applied by fmRoAliasFrame
+void setFmDirtyFill(bool on) {
+    fmRoAliasLoad();
+    __atomic_store_n(&s_fmDirtyFillWant, on, __ATOMIC_RELAXED);
+}
+bool fmDirtyFillOn() {
+    fmRoAliasLoad();
+    return __atomic_load_n(&s_fmDirtyFillWant, __ATOMIC_RELAXED);
+}
+// RL-NX: Reuse the vblank flush for live changes to the paged VM windows.
+void setFmVmAlias(bool on) {
+    fmRoAliasLoad();
+    __atomic_store_n(&s_fmVmAliasWant, on, __ATOMIC_RELAXED);
+}
+bool fmVmAliasOn() {
+    fmRoAliasLoad();
+    return __atomic_load_n(&s_fmVmAliasWant, __ATOMIC_RELAXED);
+}
+void fmRoAliasFrame() {
+    fmRoAliasLoad();
+    const bool want = __atomic_load_n(&s_fmRoAliasWant, __ATOMIC_RELAXED);
+    const bool dirty = __atomic_load_n(&s_fmDirtyFillWant, __ATOMIC_RELAXED);  // RL-NX (Stage 16g)
+    const bool alias = __atomic_load_n(&s_fmVmAliasWant, __ATOMIC_RELAXED);  // RL-NX:
+    if (want == s_fmRoAlias && dirty == s_fmDirtyFill && alias == s_fmVmAlias) return;
+    if (alias != s_fmVmAlias) logf("fastmem", "FM VM ALIAS: %s (flushing VM translations)", alias ? "on" : "off");  // RL-NX:
+    s_fmVmAlias = alias;  // RL-NX:
+    if (dirty != s_fmDirtyFill) logf("fastmem", "writable VM pages now %s", dirty ? "marked changed when filled" : "marked changed at their first write");
+    if (want != s_fmRoAlias) logf("fastmem", "read-only VM pages now %s", want ? "aliased into the window" : "kept out of the window");
+    s_fmRoAlias = want;
+    s_fmDirtyFill = dirty;
+    vmFlushAll();
 }
 
 void vmSetSdr1(u32 v) {
@@ -186,6 +300,81 @@ void tlbie(Ctx&, u32 ea) {
         const u32 i = (ea - kVmStart) >> 12;
         g_vmRead[i] = nullptr;
         g_vmWrite[i] = nullptr;
+#if defined(RL_NX_FASTMEM)
+        rlnx_fm_vm_unmap(i);  // RL-NX (Stage 14)
+#endif
+    }
+}
+
+// RL-NX (Stage 16h): VM CHECK (- menu row, R2_VM_CHECK, default on). Once a vblank (vmCensusFrame, game thread) every
+// live VM translation - the soft TLB (g_vmRead / g_vmWrite) and, on FASTMEM builds, the window's aliases and store
+// aliases - is compared with the game's page table. On the hardware a TLB entry outlives its PTE only until the pager's
+// tlbie, so an entry that no longer matches the page table means a tlbie we missed, or an alias the kernel did not
+// unmap, and the game reads or writes the wrong frame. Hardware logs 1023 and 1127 (fastmem builds) panicked in
+// dvdfs.c:735 while the game read a file into VM memory with a wrong offset or length, and 1048 hangs at loads: this
+// names the page if stale VM data is the cause. A mismatch is logged ([vmcheck]: the first 48, then every 256th) and
+// the entry dropped, which is always safe: the next access walks the page table again, as after a tlbie.
+static bool s_vmCheck = true, s_vmCheckInit = false;
+static u64 s_vmCheckBad = 0, s_vmCheckRuns = 0, s_vmCheckLogged = 0;
+static void vmCheckLoad() {
+    if (s_vmCheckInit) return;
+    s_vmCheckInit = true;
+    if (const char* v = getenv("R2_VM_CHECK")) s_vmCheck = *v != '0';
+    logf("vmcheck", "VM CHECK: %s (R2_VM_CHECK / - menu VM CHECK)", s_vmCheck ? "every live VM translation checked against the page table each vblank" : "off");
+}
+void setVmCheck(bool on) {
+    vmCheckLoad();
+    __atomic_store_n(&s_vmCheck, on, __ATOMIC_RELAXED);
+}
+bool vmCheckOn() {
+    vmCheckLoad();
+    return __atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED);
+}
+void vmCheckFrame() {
+    vmCheckLoad();
+    if (!__atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED) || !s_sdr1) return;
+    s_vmCheckRuns++;
+    u8* const base = physPtr(0, 1);
+    for (u32 idx = 0; idx < (kVmLen >> 12); idx++) {
+        u8* const r = g_vmRead[idx];
+        u8* const wp = g_vmWrite[idx];
+        void* al = nullptr;
+        int alW = 0;
+#if defined(RL_NX_FASTMEM)
+        al = rlnx_fm_vm_frame(idx, &alW);
+#endif
+        if (!r && !wp && !al) continue;
+        const u32 ea = kVmStart + (idx << 12);
+        const Walk w = walk(ea);
+        u8* const want = w.found ? physPtr(w.w1 & 0xFFFFF000u, 0x1000) : nullptr;
+        const bool canW = w.found && ppAllows(s_sr[ea >> 28], w.w1 & 3, true);
+        const bool dirty = w.found && (w.w1 & 0x80);
+        const char* what = nullptr;
+        if (r && r != want) what = "soft TLB read entry";
+        else if (wp && (wp != want || !canW)) what = "soft TLB write entry";
+        else if (wp && !dirty) what = "soft TLB write entry with C clear";
+        else if (al && al != want) what = "window alias";
+        else if (al && alW && !canW) what = "store-window alias of a read-only page";
+        else if (al && alW && !dirty) what = "store-window alias with C clear";
+        if (!what) continue;
+        s_vmCheckBad++;
+        if (s_vmCheckBad <= 48 || (s_vmCheckBad & 255) == 0) {
+            const void* shown = al && al != want ? al : (r && r != want ? r : (wp ? wp : al));
+            const long long shownPa = shown ? (long long)(static_cast<const u8*>(shown) - base) : -1;
+            logf("vmcheck", "#%llu (check %llu): %s of %08X stale - shows frame %llX%s; page table: %s w1 %08X (frame %08X, pp %u, C %u)",
+                 (unsigned long long)s_vmCheckBad, (unsigned long long)s_vmCheckRuns, what, ea, shownPa, alW ? " (store alias)" : "",
+                 w.found ? "valid PTE" : "no valid PTE", w.w1, w.w1 & 0xFFFFF000u, w.w1 & 3, (w.w1 >> 7) & 1);
+        }
+        g_vmRead[idx] = nullptr;
+        g_vmWrite[idx] = nullptr;
+#if defined(RL_NX_FASTMEM)
+        rlnx_fm_vm_unmap(idx);
+#endif
+    }
+    if (s_vmCheckRuns % 1800 == 0 && s_vmCheckBad != s_vmCheckLogged) {  // every 30 s while new ones turn up
+        logf("vmcheck", "%llu stale VM translations found and dropped in %llu checks", (unsigned long long)s_vmCheckBad,
+             (unsigned long long)s_vmCheckRuns);
+        s_vmCheckLogged = s_vmCheckBad;
     }
 }
 
@@ -256,10 +445,25 @@ u8* vmMiss(u32 a, bool write) {
             if (!write || ppAllows(s_sr[a >> 28], pp, true)) {
                 u32 w1 = w.w1 | 0x100;  // R
                 if (write) w1 |= 0x80;   // C
+#if defined(RL_NX_FASTMEM)
+                // RL-NX (Stage 14): a writable page is aliased into the window, where writes no longer come through here,
+                // so C is set now (the pager may write a clean page back to ARAM; it never drops a dirty one). Read-only
+                // pages and watched pages stay off the window (their F accesses fault into rdSlow/wrSlow).
+                // RL-NX (Stage 16c): with FM RO ALIAS on, read-only pages are aliased too (no C bit: the game cannot
+                // legally write them).
+                const bool fmWritable = ppAllows(s_sr[a >> 28], pp, true);
+                const bool fmAlias = s_fmVmAlias && (fmWritable || s_fmRoAlias) && !rwatchPage(a);  // RL-NX:
+                if (fmAlias && fmWritable && s_fmDirtyFill) w1 |= 0x80;  // RL-NX (Stage 16g): only with FM DIRTY FILL on
+#endif
                 if (w1 != w.w1) physWr32(w.pteAddr + 4, w1);
                 const u32 frame = w1 & 0xFFFFF000u;
                 u8* host = physPtr(frame, 0x1000);
                 if (!host) fatal("VM page %08X maps to frame %08X outside MEM1", a & ~0xFFFu, frame);
+#if defined(RL_NX_FASTMEM)
+                // RL-NX (Stage 16g): a writable page that is still clean goes in as read-only (read window only), so its
+                // first F store faults, comes back here as a write and sets C; rlnx_fm_vm_map then adds the store window
+                if (fmAlias) rlnx_fm_vm_map(idx, host, (fmWritable && (w1 & 0x80)) ? 0 : 1);  // RL-NX (Stage 14; 16c: read-only flag)
+#endif
                 g_vmRead[idx] = rwatchPage(a) ? nullptr : host;
                 // writes go straight through once C is set and the page is writable
                 g_vmWrite[idx] = ((w1 & 0x80) && ppAllows(s_sr[a >> 28], pp, true)) ? host : nullptr;

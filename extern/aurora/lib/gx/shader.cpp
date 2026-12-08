@@ -6,6 +6,7 @@
 #include "gx.hpp"
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
+#include "native_constants.hpp" // RL-NX: Shared CPU/WGSL constant layout.
 #include "wgsl_helpers.hpp"
 
 #include <dolphin/gx/GXEnum.h>
@@ -1748,7 +1749,7 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     Log.info("Generated shader (hash {:x}): {}", hash, shaderSource);
   }
 
-  return shaderSource;
+  return config.sceneConstants ? scene::split_constant_shader(std::move(shaderSource)) : shaderSource; // RL-NX:
 }
 
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,

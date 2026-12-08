@@ -1006,12 +1006,26 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = addr % 12;
     CHECK(mtxIdx < MaxPnMtx, "XF: PosMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 12, "XF: PosMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[mtxIdx].pos);
-    bool changed = false;
-    for (u32 i = 0; i < len; i++) {
-      changed |= store_xf_f32(flat[i], read_bits<u32>(data + i * 4, e));
+    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].pos);
+    u32 diff = 0;
+    if (e == std::endian::big) [[likely]] {
+      for (u32 i = 0; i < 12; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        w = __builtin_bswap32(w);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    } else {
+      for (u32 i = 0; i < 12; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
     }
-    if (changed) {
+    if (diff) {
       g_gxState.dirty |= DirtyUniform;
     }
     return true;
@@ -1025,12 +1039,26 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     CHECK(startOffset == 0 && (len == 8 || len == 12), "XF TexMtx sub-copy unsupported: offs={}, len={}", startOffset,
           len);
 
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.texMtxs[mtxIdx]);
-    bool changed = false;
-    for (u32 i = 0; i < len; i++) {
-      changed |= store_xf_f32(flat[i], read_bits<u32>(data + i * 4, e));
+    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    u32* flat = reinterpret_cast<u32*>(&g_gxState.texMtxs[mtxIdx]);
+    u32 diff = 0;
+    if (e == std::endian::big) [[likely]] {
+      for (u32 i = 0; i < len; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        w = __builtin_bswap32(w);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    } else {
+      for (u32 i = 0; i < len; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
     }
-    if (changed) {
+    if (diff) {
       g_gxState.dirty |= DirtyUniform;
     }
     return true;
@@ -1052,15 +1080,20 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = nrmBase % 9;
     CHECK(mtxIdx < MaxPnMtx, "XF: NrmMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 9, "XF: NrmMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[mtxIdx].nrm);
-    bool changed = false;
-    for (u32 i = 0; i < len; i++) {
-      // 3x3 source packed into 3x4 storage
-      u32 row = i / 3;
-      u32 col = i % 3;
-      changed |= store_xf_f32(flat[row * 4 + col], read_bits<u32>(data + i * 4, e));
+    // RL-NX (Stage103): unrolled 3x3 -> 3x4 bulk u32 copy + bitwise-OR change detect (no /3 or %3).
+    u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].nrm);
+    u32 diff = 0;
+    const bool be = (e == std::endian::big);
+    for (u32 r = 0; r < 3; r++) {
+      for (u32 c = 0; c < 3; c++) {
+        u32 w;
+        std::memcpy(&w, data + (r * 3 + c) * 4, 4);
+        if (be) w = __builtin_bswap32(w);
+        diff |= (flat[r * 4 + c] ^ w);
+        flat[r * 4 + c] = w;
+      }
     }
-    if (changed) {
+    if (diff) {
       g_gxState.dirty |= DirtyUniform;
     }
     return true;
@@ -1072,12 +1105,26 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = ptBase % 12;
     CHECK(mtxIdx < MaxPTTexMtx, "XF: PTTexMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 12, "XF: PTTexMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.ptTexMtxs[mtxIdx]);
-    bool changed = false;
-    for (u32 i = 0; i < len; i++) {
-      changed |= store_xf_f32(flat[i], read_bits<u32>(data + i * 4, e));
+    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    u32* flat = reinterpret_cast<u32*>(&g_gxState.ptTexMtxs[mtxIdx]);
+    u32 diff = 0;
+    if (e == std::endian::big) [[likely]] {
+      for (u32 i = 0; i < 12; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        w = __builtin_bswap32(w);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    } else {
+      for (u32 i = 0; i < 12; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
     }
-    if (changed) {
+    if (diff) {
       g_gxState.dirty |= DirtyUniform;
     }
     return true;

@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <mutex>
+#include <memory> // RL-NX: Resource accounting survives deferred native frees.
 #include <string>
 #include <vector>
 
@@ -94,7 +95,7 @@ void image_free_later(const ImageAlloc& a);  // render worker: freed when the GP
 void image_free_deferred(const ImageAlloc& a);
 // Any thread (logged; null when the heap is exhausted)
 Block block_create(uint32_t size, const char* what);
-void block_free_deferred(DkMemBlock b);  // any thread: destroyed as image_free_deferred frees
+void block_free_deferred(DkMemBlock b, std::shared_ptr<const void> lifetime = {}); // RL-NX:  // any thread: destroyed as image_free_deferred frees
 // Copies DKSH into the code block and initializes the shader; false (logged) if full or invalid.
 // Thread-safe.
 bool code_load(DkShader& shader, const void* dksh, uint32_t size, const char* name);

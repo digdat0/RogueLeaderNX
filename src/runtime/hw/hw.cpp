@@ -188,7 +188,9 @@ void onVi() {
     viUpdateIrq();
     siPollAll();
     cardFlushAll();
+#if !defined(__SWITCH__)  // RL-NX: codes are loaded only by the desktop entry.
     mods::codesFrame();  // Gecko / Action Replay codes and patches, like Dolphin once per field
+#endif  // RL-NX:
     ra::frame();         // RetroAchievements: server replies, then this frame's checks (Dolphin: once per field too)
     viFrameHook();
     // The timer fires a little late every time (and the guest may be busy for a moment): counting
@@ -902,6 +904,7 @@ u16 dsp[0x20] = {};  // 16-bit registers 0x00..0x3E
 std::vector<u8> s_aram(16 * 1024 * 1024);
 u32 s_mailToDsp = 0;
 bool s_mailToDspFull = false;
+u64 s_dspListTb = 0;  // RL-NX (Stage 13): DSP THREAD - when the list in flight was handed to the worker
 std::vector<u32> s_mailsFromDsp;  // queued DSP->CPU mails
 u32 s_mailOut = 0;
 bool s_mailOutValid = false;
@@ -938,6 +941,15 @@ void dspPostMail(u32 m, bool irq) {
     }
 }
 
+// RL-NX (Stage 13): DSP THREAD's reply. Game thread (an event at a safepoint): post the resume once the worker has mixed
+// the list; look again every 0.1 ms, and after 2 ms wait for it (a GameCube DSP is done well inside its 5 ms).
+void onDspList() {
+    u32 reply = 0;
+    const bool late = tbNow() - s_dspListTb > kTbClock / 500;
+    if (musyxDspCollect(reply, late)) dspPostMail(reply, true);
+    else if (musyxDspPending()) schedule(EV_DSP, tbNow() + kTbClock / 10000);
+}
+
 void dspMailFromCpu(u32 m) {
     if (static const bool dspLog = envFlag("R2_DSP_LOG"); dspLog) logf("dsp", "CPU->DSP mail %08X (state %d)", m, int(s_dspState));
     switch (s_dspState) {
@@ -968,6 +980,10 @@ void dspMailFromCpu(u32 m) {
     case DspState::Ucode: {  // the MusyX ucode (musyx_dsp.cpp)
         u32 reply = 0;
         if (musyxDspMail(m, reply)) dspPostMail(reply, true);
+        else if (musyxDspPending()) {  // RL-NX (Stage 13): DSP THREAD - the reply comes when the worker is done
+            s_dspListTb = tbNow();
+            schedule(EV_DSP, s_dspListTb + kTbClock / 5000);  // first look 0.2 ms later (a list takes ~0.2 ms)
+        }
         break;
     }
     default:
@@ -1295,6 +1311,13 @@ void piSetIrq(u32 bits, bool on) {
 }
 bool piPending() { return (pi_intsr & pi_intmr) != 0; }
 
+// RL-NX: Read the DVD and DSP state directly so the snapshot cannot acknowledge an interrupt.
+void logStallHardware() {
+    logf("stall-hw", "PI status=%08X mask=%08X DI status=%08X control=%08X active=%u cmd=%08X offset_words=%08X len=%08X dst=%08X DSP control=%04X worker_pending=%u",
+         pi_intsr, pi_intmr, di[DISR], di[DICR], unsigned(s_diOp.active), s_diOp.cmd0, s_diOp.off,
+         s_diOp.len, s_diOp.mar, unsigned(dsp[0x0A / 2]), unsigned(musyxDspPending()));
+}
+
 PadState& padState(int port) { return s_pad[port & 3]; }
 
 void hwInit() {
@@ -1316,6 +1339,7 @@ void hwInit() {
     g_eventHandlers[EV_VI] = onVi;
     g_eventHandlers[EV_DI] = onDi;
     g_eventHandlers[EV_AI] = onAi;
+    g_eventHandlers[EV_DSP] = onDspList;  // RL-NX (Stage 13): DSP THREAD's reply
     g_eventHandlers[EV_ARAM] = onAram;
     g_eventHandlers[EV_SI] = siPollAll;
     g_eventHandlers[EV_EXI2] = onAiCount;  // (slot reused for the AI sample counter interrupt)
@@ -1431,6 +1455,16 @@ void ioWrite(u32 a, u32 v, int size) {
 // file keeps the game's saves; only the transfer state of the EXI channel is restored).
 #include "../savestate.h"
 namespace rt {
+// RL-NX (Stage 13): savestate.cpp, before memory is saved or replaced: the DSP THREAD's list in flight is finished and
+// its reply posted, so a state never holds half a mix or a reply the next session's worker would never send.
+void dspFlushForState() {
+    u32 reply = 0;
+    if (musyxDspCollect(reply, true)) {
+        unschedule(EV_DSP);
+        dspPostMail(reply, true);
+    }
+}
+
 void hwSaveState(state::Writer& w) {
     w.section("HW  ");
     w.pod(pi_intsr);

@@ -24,11 +24,19 @@
 #include <switch.h>
 
 #include <atomic>
+#include <chrono>  // RL-NX (Stage 13): the reporter thread
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>     // RL-NX (Stage 13)
+#include <thread>  // RL-NX (Stage 13)
 
 #include "perfmon.h"
+#include "native_terrain.h" // RL-NX: Stage 30 native success/fallback counters.
+#include "terrain_timing.h" // RL-NX: plain C-compatible snapshot, no ctx header.
+#include "native_jobs.h" // RL-NX: array work and caller wait.
+#include "tex_jobs.h"  // RL-NX:
+#include "gfx/bridge_timing.h"  // RL-NX:
 
 extern "C" void pc_log_line(const char* fmt, ...);
 extern "C" int rlnx_perf_threads(Handle* handles, const char** names, int max);  // perf_switch.cpp
@@ -36,15 +44,37 @@ extern "C" void rlnx_dk_totals(RlPmDkTotals* out);                              
 
 // The headless build has no deko3d layer: its totals read 0.
 extern "C" __attribute__((weak)) void rlnx_dk_totals(RlPmDkTotals* out) { std::memset(out, 0, sizeof *out); }
+extern "C" void melee_nx_perf_background_thread(const char* name);  // RL-NX (Stage 13): perf_switch.cpp
 
+// RL-NX: Read counters without taking the FIFO/renderer locks.
+// RL-NX: Cumulative FIFO counters; no FIFO locks in the reporter.
+// RL-NX: Stage 38 cumulative execution evidence, never hold renderer/input locks in the reporter.
+extern "C" int rlnxInputOwnerOn(); extern "C" void rlnxInputOwnerTotals(uint64_t*,uint64_t*);
+extern "C" int rlnxNativeSceneActive(); extern "C" void rlnxNativeSceneTotals(uint64_t*); // RL-NX (Stage87): native scene telemetry.
+extern "C" int rlnxGxMeshesOn(); extern "C" void rlnxGxMeshesTotals(uint64_t*); // RL-NX: Stage75 actual mesh coverage.
+extern "C" int rlnxGxScheduledActive(); extern "C" void rlnxGxScheduleTotals(uint64_t*); // RL-NX: Stage73.
+extern "C" int rlnxGxDecodedOn(); extern "C" int rlnxGxTranslatorActive(); extern "C" void rlnxGxTranslatorTotals(uint64_t*); // RL-NX: Stage71 invariants and completed semantic operations.
+extern "C" int rlnxGxPreparedOn(); extern "C" void rlnxGxPreparedTotals(uint64_t*); // RL-NX: Stage69.
+extern "C" void rlnxGxDecodedTotals(uint64_t*); // RL-NX: Stage 67.
+extern "C" int rlnxFifoLightBlockOn(); extern "C" void rlnxFifoLightBlockTotals(uint64_t*,uint64_t*); // RL-NX: Stage 64.
+extern "C" int rlnxLightCacheOn(); extern "C" void rlnxLightCacheTotals(uint64_t*,uint64_t*);
+extern "C" int rlnxIndexPatternsOn();
+extern "C" void rlnxIndexPatternsTotals(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
+extern "C" int rlnxUniformDirectOn();
+extern "C" void rlnxUniformDirectTotals(uint64_t*, uint64_t*, uint64_t*);
 namespace {
+uint64_t g_nativeTerrainStart[2]{}; // RL-NX:
+uint64_t g_indexStart[4]{}; // RL-NX:
+RlTerrainTotals g_terrainStart{}; // RL-NX:
+uint64_t g_uniformCallsStart=0, g_uniformBytesStart=0, g_uniformFallbacksStart=0; // RL-NX:
 
 constexpr uint64_t kWindowNs = 1000000000ull;  // one [pm] set per second
 constexpr uint64_t kHitchNs = 50000000ull;     // a frame over 50 ms (3 vsyncs) gets a [hitch] line
 constexpr int kHitchLinesPerWindow = 6;        // more are counted, not printed
-constexpr int kThreads = 12;
+constexpr int kThreads = 20; // RL-NX: include the new array helpers and all existing reporters.
 
 std::atomic<bool> g_on{true};
+std::atomic<bool> g_resetWant{false};  // RL-NX (Stage 13): rlPmSetEnabled -> the reporter thread: start a fresh window
 bool g_envRead = false;
 
 // Window state (game thread only).
@@ -56,6 +86,11 @@ uint64_t g_hitches = 0, g_hitchesPrinted = 0, g_costTicks = 0, g_frameNo = 0;
 Handle g_thrHandle[kThreads];
 const char* g_thrName[kThreads];
 uint64_t g_thrStart[kThreads];
+rt::gfx::BridgeWorkTicks g_bridgeWorkStart{};  // RL-NX:
+RlNativeJobTotals g_nativeJobStart{}; // RL-NX: cumulative array work.
+RlTexJobTotals g_texJobStart{};  // RL-NX: cumulative decode batches.
+bool g_bridgeTimingWindow = false;  // RL-NX: omit windows that began with timing off.
+int g_thrCore[kThreads];  // RL-NX: pinned core at the start of the sample window.
 int g_thrCount = 0;
 double g_sessionStartS = -1;
 
@@ -72,9 +107,22 @@ uint64_t thread_ticks(Handle h) {
     return t;
 }
 
+// RL-NX: Count only explicit single-core affinity. Multi-core masks cannot attribute total ticks to a core.
+int pinned_core(Handle handle) {
+    s32 preferred;
+    u64 mask;
+    if (R_FAILED(svcGetThreadCoreMask(&preferred, &mask, handle))) return -1;
+    for (int core = 0; core < 3; ++core)
+        if (mask == (1ull << core)) return core;
+    return -1;
+}
+
 void threads_snapshot() {
     g_thrCount = rlnx_perf_threads(g_thrHandle, g_thrName, kThreads);
-    for (int i = 0; i < g_thrCount; ++i) g_thrStart[i] = thread_ticks(g_thrHandle[i]);
+    for (int i = 0; i < g_thrCount; ++i) {
+        g_thrStart[i] = thread_ticks(g_thrHandle[i]);
+        g_thrCore[i] = pinned_core(g_thrHandle[i]);  // RL-NX:
+    }
 }
 
 const char* mode_name() { return appletGetOperationMode() == AppletOperationMode_Console ? "dock" : "hh"; }
@@ -136,7 +184,7 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
     auto msF = [&](int timer) { return ticks_ms(c.timerTicks[timer] - s.timerTicks[timer]) / f; };
     pc_log_line("[pm] t=%.1f lvl=%llu mode=%s fps=%.1f frames=%llu game=%.2f/%.2f present=%.2f/%.2f h16=%llu "
                 "h33=%llu h50=%llu hx=%llu hitches=%llu idle=%.2f dsp=%.2f dsp_calls=%.1f disc=%.2f disc_kib=%.0f "
-                "audio=%.2f lcdma=%.2f lcdma_kib=%.1f gxsync=%.2f gxsync_calls=%.1f pm_us=%.1f",
+                "audio=%.2f lcdma=%.2f lcdma_kib=%.1f gxsync=%.2f gxsync_calls=%.1f pm_us=%.1f duration=%.6f", // RL-NX: actual reporting-window seconds.
                 t, (unsigned long long)c.level, mode_name(), double(g_frames) / secs, (unsigned long long)g_frames,
                 double(g_gameSum) / 1e6 / f, double(g_gameMax) / 1e6, double(g_presentSum) / 1e6 / f,
                 double(g_presentMax) / 1e6, (unsigned long long)g_hist[0], (unsigned long long)g_hist[1],
@@ -145,12 +193,12 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
                 double(c.discBytes - s.discBytes) / 1024.0, msF(RLPM_AUDIO), msF(RLPM_LC_DMA),
                 double(c.lcDmaBytes - s.lcDmaBytes) / 1024.0 / f,
                 msF(RLPM_GXSYNC), perF(c.timerCalls[RLPM_GXSYNC], s.timerCalls[RLPM_GXSYNC]),  // RL-NX (9.53)
-                double(armTicksToNs(g_costTicks)) / 1e3 / f);
+                double(armTicksToNs(g_costTicks)) / 1e3 / f, secs); // RL-NX: retain precise elapsed time.
     // RL-NX (audit 2026-11-27): the gxsync wait by cause: ms per game frame / calls per game frame. gpsync, gpall,
     // cpread, ring, bigcmd, menu and state add up to the gxsync= field of [pm]; fifo is the wait for Aurora's FIFO
     // thread and is extra.
     {
-        static const char* const kN[RLPM_DRAIN_N] = {"gpsync", "gpall", "cpread", "ring", "bigcmd", "menu", "state", "vblank", "fifo"};
+        static const char* const kN[RLPM_DRAIN_N] = {"gpsync", "gpall", "cpread", "ring", "bigcmd", "menu", "state", "vblank", "vb_menu", "vb_switch", "vb_hotkey", "fifo"}  /* RL-NX (Stage 15) */;
         char b[300];
         int n = snprintf(b, sizeof b, "[pm-drain] t=%.1f", t);
         for (int i = 0; i < RLPM_DRAIN_N; ++i)
@@ -199,18 +247,130 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
                 (unsigned long long)(d.shadersCompiled - k.shadersCompiled),
                 double(d.shaderCompileNs - k.shaderCompileNs) / 1e6, (unsigned long long)d.shadersWaiting);
     // Thread CPU: ticks run / ticks elapsed. Names are short and space-free for the parser.
-    char buf[400];
+    char buf[464];  // RL-NX: room for the pinned core totals.
     int len = snprintf(buf, sizeof buf, "[pm-thr] t=%.1f", t);
+    uint64_t coreTicks[3] = {}, unassignedTicks = 0;  // RL-NX:
     const double winTicks = double(armNsToTicks(nowNs - g_winStartNs));
-    for (int i = 0; i < g_thrCount && len < int(sizeof buf) - 40; ++i) {
+    for (int i = 0; i < g_thrCount; ++i) {  // RL-NX: account for every registered thread.
         const uint64_t now = thread_ticks(g_thrHandle[i]);
+        const uint64_t elapsed = now >= g_thrStart[i] ? now - g_thrStart[i] : 0;  // RL-NX: a vanished thread can return zero.
+        const int core = g_thrCore[i];
+        if (core >= 0 && core == pinned_core(g_thrHandle[i])) coreTicks[core] += elapsed;  // RL-NX:
+        else unassignedTicks += elapsed;
+        if (len >= int(sizeof buf) - 100) continue;  // RL-NX: reserve room for the core totals.
         char name[24];
         snprintf(name, sizeof name, "%s", g_thrName[i]);
         for (char* q = name; *q; ++q)
             if (*q == ' ') *q = '_';
-        len += snprintf(buf + len, sizeof buf - len, " %s=%.0f", name, 100.0 * double(now - g_thrStart[i]) / winTicks);
+        len += snprintf(buf + len, sizeof buf - len, " %s=%.0f", name, 100.0 * double(elapsed) / winTicks);  // RL-NX:
     }
+    // RL-NX: CPU percent of one core, summed before rounding. unassigned includes multi-core or changed masks.
+    snprintf(buf + len, sizeof buf - len, " c0=%.1f c1=%.1f c2=%.1f unassigned=%.1f",
+             100.0 * coreTicks[0] / winTicks, 100.0 * coreTicks[1] / winTicks, 100.0 * coreTicks[2] / winTicks,
+             100.0 * unassignedTicks / winTicks);
     pc_log_line("%s", buf);
+    // RL-NX: Inclusive elapsed kernel spans and caller wait, not hardware speed claims.
+    // RL-NX: Nested inclusive spans must not be added. Exclusive spans partition completed terrain work.
+    uint64_t nativeTerrain[2];rlnxNativeTerrainTotals(nativeTerrain,nativeTerrain+1); // RL-NX:
+    if(rlnxNativeTerrainOn()||nativeTerrain[0]!=g_nativeTerrainStart[0]||nativeTerrain[1]!=g_nativeTerrainStart[1])
+        pc_log_line("[pm-terrain-native] t=%.1f native=%llu fallbacks=%llu",t,
+          (unsigned long long)(nativeTerrain[0]-g_nativeTerrainStart[0]),
+          (unsigned long long)(nativeTerrain[1]-g_nativeTerrainStart[1]));
+    const auto terrain=rlnxTerrainTotals();
+    static constexpr const char* roots[]={"bad28","bc054","bb73c"};
+    for(unsigned i=0;i<3;++i)if(rlnxTerrainTimingOn()||terrain.started[i]!=g_terrainStart.started[i])
+        pc_log_line("[pm-terrain] t=%.1f root=%s started=%llu calls=%llu inclusive=%.3f exclusive=%.3f",
+          t,roots[i],(unsigned long long)(terrain.started[i]-g_terrainStart.started[i]),
+          (unsigned long long)(terrain.calls[i]-g_terrainStart.calls[i]),
+          ticks_ms(terrain.inclusive[i]-g_terrainStart.inclusive[i])/f,
+          ticks_ms(terrain.exclusive[i]-g_terrainStart.exclusive[i])/f);
+    uint64_t indices[4];rlnxIndexPatternsTotals(indices,indices+1,indices+2,indices+3);
+    if(rlnxIndexPatternsOn()||indices[0]!=g_indexStart[0]||indices[3]!=g_indexStart[3])
+        pc_log_line("[pm-index] t=%.1f patterns=%llu kib=%.1f rebased=%llu fallbacks=%llu",t,
+          (unsigned long long)(indices[0]-g_indexStart[0]),double(indices[1]-g_indexStart[1])/1024.0,
+          (unsigned long long)(indices[2]-g_indexStart[2]),(unsigned long long)(indices[3]-g_indexStart[3]));
+    uint64_t uniformCalls, uniformBytes, uniformFallbacks; // RL-NX: copies removed, not GPU upload bytes removed.
+    rlnxUniformDirectTotals(&uniformCalls,&uniformBytes,&uniformFallbacks);
+    if(rlnxUniformDirectOn() || uniformCalls!=g_uniformCallsStart || uniformFallbacks!=g_uniformFallbacksStart)
+        pc_log_line("[pm-uniform] t=%.1f direct=%llu avoided_kib=%.1f fallbacks=%llu",
+                    t,(unsigned long long)(uniformCalls-g_uniformCallsStart),
+                    double(uniformBytes-g_uniformBytesStart)/1024.0,
+                    (unsigned long long)(uniformFallbacks-g_uniformFallbacksStart));
+    // RL-NX: Cumulative counts distinguish an exercised candidate from an unused switch.
+    if(rlnxInputOwnerOn()) {
+        uint64_t polls,skips;rlnxInputOwnerTotals(&polls,&skips);
+        pc_log_line("[pm-input-owner] t=%.1f polls_total=%llu worker_skips_total=%llu",t,(unsigned long long)polls,(unsigned long long)skips);
+    }
+    if(rlnxLightCacheOn()) {
+        uint64_t hits,misses;rlnxLightCacheTotals(&hits,&misses);
+        pc_log_line("[pm-light] t=%.1f hits_total=%llu misses_total=%llu",t,(unsigned long long)hits,(unsigned long long)misses);
+    }
+    // RL-NX: Stage 64 cumulative FIFO-owner snapshots; at most255 calls behind.
+    // RL-NX: Stage 67 records consumed by FIFO, publication lags at most 255 records.
+    // RL-NX: Stage69 consumed/reused preparation counts, not a measured speedup.
+    if(rlnxGxTranslatorActive()) {
+      uint64_t d[8];rlnxGxTranslatorTotals(d);
+      pc_log_line("[pm-gx-translator] t=%.1f commands=%llu draws=%llu arrays=%llu textures=%llu tluts=%llu copies=%llu legacy_writes=%llu legacy_decodes=%llu",t,
+       (unsigned long long)d[0],(unsigned long long)d[1],(unsigned long long)d[2],(unsigned long long)d[3],(unsigned long long)d[4],(unsigned long long)d[5],(unsigned long long)d[6],(unsigned long long)d[7]);
+    }
+    if(rlnxNativeSceneActive()) { // RL-NX (Stage87/90): actual native scene coordinator/cache/geometry/immediate telemetry.
+      uint64_t s[12];rlnxNativeSceneTotals(s);
+      pc_log_line("[pm-scene] t=%.1f batches=%llu draws=%llu imm=%llu imm_merged=%llu geom_hits=%llu geom_compiles=%llu mat_hits=%llu mat_compiles=%llu slice_reused=%llu slice_writes=%llu fallbacks=%llu passes=%llu",t,
+       (unsigned long long)s[0],(unsigned long long)s[1],(unsigned long long)s[10],(unsigned long long)s[11],(unsigned long long)s[2],(unsigned long long)s[3],(unsigned long long)s[4],(unsigned long long)s[5],(unsigned long long)s[6],(unsigned long long)s[7],(unsigned long long)s[8],(unsigned long long)s[9]);
+    }
+    if(rlnxGxMeshesOn()) { // RL-NX: Stage75 cumulative coverage distinguishes actual eliminated work from mode selection.
+      uint64_t m[9];rlnxGxMeshesTotals(m);
+      pc_log_line("[pm-gx-mesh] t=%.1f hits=%llu admitted=%llu compiled=%llu draws_batched=%llu submissions=%llu fallback=%llu rejected=%llu live_bytes=%llu parallel_compiles=%llu",t,
+       (unsigned long long)m[0],(unsigned long long)m[1],(unsigned long long)m[2],(unsigned long long)m[3],(unsigned long long)m[4],(unsigned long long)m[5],(unsigned long long)m[6],(unsigned long long)m[7],(unsigned long long)m[8]);
+    }
+    if(rlnxGxScheduledActive()) { // RL-NX: Stage73 prove preparation and async boundary progress on hardware.
+      uint64_t q[6];rlnxGxScheduleTotals(q);
+      pc_log_line("[pm-gx-schedule] t=%.1f queued=%llu executed=%llu bytes=%llu boundaries=%llu completed=%llu backpressure=%llu",t,
+       (unsigned long long)q[0],(unsigned long long)q[1],(unsigned long long)q[2],(unsigned long long)q[3],(unsigned long long)q[4],(unsigned long long)q[5]);
+    }
+    if(rlnxGxPreparedOn()) {
+      uint64_t d[6];rlnxGxPreparedTotals(d);
+      pc_log_line("[pm-gx-prepared] t=%.1f plans=%llu draws=%llu bind_hits=%llu bind_misses=%llu sampler_hits=%llu sampler_misses=%llu",t,
+        (unsigned long long)d[0],(unsigned long long)d[1],(unsigned long long)d[2],(unsigned long long)d[3],(unsigned long long)d[4],(unsigned long long)d[5]);
+    }
+    if(rlnxGxDecodedOn()){
+        uint64_t d[6];rlnxGxDecodedTotals(d);
+        pc_log_line("[pm-gx-decoded] t=%.1f bp=%llu cp=%llu xf=%llu draws=%llu arrays=%llu nonvertex_bytes=%llu",t,
+            (unsigned long long)d[0],(unsigned long long)d[1],(unsigned long long)d[2],(unsigned long long)d[3],(unsigned long long)d[4],(unsigned long long)d[5]);
+    }
+    if(rlnxFifoLightBlockOn()){
+        uint64_t calls,reused;rlnxFifoLightBlockTotals(&calls,&reused);
+        pc_log_line("[pm-fifo-light] t=%.1f calls_total=%llu reused_total=%llu",t,(unsigned long long)calls,(unsigned long long)reused);
+    }
+    const auto arrays=rlnxNativeJobTotals();
+    if(arrays.batches!=g_nativeJobStart.batches || rlnxNativeJobsEnabled())
+        pc_log_line("[pm-native] t=%.1f batches=%llu elements=%llu caller=%.3f worker=%.3f caller_wait=%.3f busy_fallbacks=%llu",
+                    t,(unsigned long long)(arrays.batches-g_nativeJobStart.batches),
+                    (unsigned long long)(arrays.elements-g_nativeJobStart.elements),
+                    ticks_ms(arrays.callerTicks-g_nativeJobStart.callerTicks)/f,
+                    ticks_ms(arrays.workerTicks-g_nativeJobStart.workerTicks)/f,
+                    ticks_ms(arrays.waitTicks-g_nativeJobStart.waitTicks)/f,
+                    (unsigned long long)(arrays.busyFallbacks-g_nativeJobStart.busyFallbacks));
+    const auto jobs = rlnxTexJobTotals();  // RL-NX: duration and wait per game frame.
+    if (jobs.batches != g_texJobStart.batches || rlnxTexJobsEnabled()) {
+        pc_log_line("[pm-job] t=%.1f tex_batches=%llu tex_rows=%llu caller=%.3f worker=%.3f caller_wait=%.3f busy_fallbacks=%llu",
+                    t, (unsigned long long)(jobs.batches - g_texJobStart.batches),
+                    (unsigned long long)(jobs.rows - g_texJobStart.rows),
+                    ticks_ms(jobs.callerTicks - g_texJobStart.callerTicks) / f,
+                    ticks_ms(jobs.workerTicks - g_texJobStart.workerTicks) / f,
+                    ticks_ms(jobs.waitTicks - g_texJobStart.waitTicks) / f,
+                    (unsigned long long)(jobs.busyFallbacks - g_texJobStart.busyFallbacks));
+    }
+    if (g_bridgeTimingWindow && rt::gfx::bridgeTimingOn()) {  // RL-NX: elapsed spans, ms per game frame.
+        const auto bridge = rt::gfx::bridgeWorkTicks();
+        const auto bridge_ms = [&](rt::gfx::BridgeWork work) {
+            const auto i = static_cast<unsigned>(work);
+            return ticks_ms(bridge[i] - g_bridgeWorkStart[i]) / f;
+        };
+        pc_log_line("[pm-wk] t=%.1f bridge_parse=%.3f bridge_dl=%.3f bridge_tex=%.3f bridge_vtx=%.3f",
+                    t, bridge_ms(rt::gfx::BridgeWork::Parse), bridge_ms(rt::gfx::BridgeWork::DisplayList),
+                    bridge_ms(rt::gfx::BridgeWork::Texture), bridge_ms(rt::gfx::BridgeWork::Vertex));
+    }
 }
 
 void window_reset(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) {
@@ -221,6 +381,14 @@ void window_reset(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
     std::memset(g_hist, 0, sizeof g_hist);
     g_hitches = g_hitchesPrinted = g_costTicks = 0;
     threads_snapshot();
+    rlnxNativeTerrainTotals(g_nativeTerrainStart,g_nativeTerrainStart+1); // RL-NX:
+    g_terrainStart=rlnxTerrainTotals(); // RL-NX:
+    rlnxIndexPatternsTotals(g_indexStart,g_indexStart+1,g_indexStart+2,g_indexStart+3); // RL-NX:
+    rlnxUniformDirectTotals(&g_uniformCallsStart,&g_uniformBytesStart,&g_uniformFallbacksStart); // RL-NX:
+    g_nativeJobStart=rlnxNativeJobTotals(); // RL-NX:
+    g_texJobStart = rlnxTexJobTotals();  // RL-NX:
+    g_bridgeTimingWindow = rt::gfx::bridgeTimingOn();  // RL-NX:
+    if (g_bridgeTimingWindow) g_bridgeWorkStart = rt::gfx::bridgeWorkTicks();
 }
 
 }  // namespace
@@ -237,7 +405,7 @@ extern "C" void rlnxGpuTimingSet(int on) {
 
 extern "C" void rlPmSetEnabled(int on) {
     g_on.store(on != 0, std::memory_order_relaxed);
-    g_winStartNs = 0;  // the next frame starts a fresh window
+    g_resetWant.store(true, std::memory_order_release);  // RL-NX (Stage 13): the reporter thread starts a fresh window
     pc_log_line("[pm] PERF LOG %s", on ? "on" : "off");
 }
 
@@ -250,14 +418,84 @@ extern "C" int rlPmEnabled(void) {
     return g_on.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
+// RL-NX (Stage 13): the reporter runs on a thread of its own (it cost the game thread 1.2 ms a level-22 frame in the
+// 17:09 audit, up to 4 ms in the worst second: formatting, the deko totals' shader lock, the thread tick reads). The game
+// thread now only copies the counters at each frame end into a ring (one producer, one consumer); the thread, on the
+// lowest core at background priority, wakes every 20 ms and turns each frame into the same window and [hitch] lines as
+// before. pm_us is now that thread's time, not the game thread's. A full ring (the thread starved for ~1 s) drops frames
+// and logs a "[pm] reporter dropped N frames" line.
+namespace {
+struct FrameRec {
+    uint64_t gameNs, presentNs, nowNs;
+    RlPmCounters c;
+};
+constexpr unsigned kRing = 64;
+FrameRec* g_ring = nullptr;
+std::atomic<unsigned> g_head{0}, g_tail{0};  // head: game thread writes; tail: reporter
+std::atomic<uint64_t> g_dropped{0};
+std::atomic<bool> g_stop{false}, g_exited{false};
+std::thread* g_reporter = nullptr;  // never deleted (a joinable std::thread destroyed at exit would terminate)
+bool g_reporterTried = false;
+
+void report_frame(uint64_t gameNs, uint64_t presentNs, uint64_t nowNs, const RlPmCounters& c);
+
+void reporter_main() {
+    melee_nx_perf_background_thread("perf log");
+    while (!g_stop.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (g_resetWant.exchange(false, std::memory_order_acquire)) g_winStartNs = 0;  // rlPmSetEnabled: a fresh window
+        unsigned t = g_tail.load(std::memory_order_relaxed);
+        while (t != g_head.load(std::memory_order_acquire)) {
+            const FrameRec& r = g_ring[t % kRing];
+            report_frame(r.gameNs, r.presentNs, r.nowNs, r.c);
+            g_tail.store(++t, std::memory_order_release);
+        }
+        if (const uint64_t n = g_dropped.exchange(0, std::memory_order_relaxed))
+            pc_log_line("[pm] reporter dropped %llu frames (ring full)", (unsigned long long)n);
+    }
+    g_exited.store(true, std::memory_order_release);
+}
+}  // namespace
+
 // Game thread, once per game frame (prof_switch.cpp rlProfMark, at the next frame's start mark).
 extern "C" void rlPmFrame(uint64_t gameNs, uint64_t presentNs) {
     if (!rlPmEnabled()) return;
     rlPmVmFrame();  // RL-NX (audit 2026-11-27): close this frame's distinct-page count before the copy below
+    if (!g_reporter) {  // RL-NX (Stage 13): started with the first frame
+        if (g_reporterTried) return;
+        g_reporterTried = true;
+        g_ring = static_cast<FrameRec*>(calloc(kRing, sizeof(FrameRec)));
+        if (g_ring) g_reporter = new (std::nothrow) std::thread(reporter_main);
+        pc_log_line("[pm] PERF LOG reporter: %s", g_reporter ? "on its own thread" : "could not start, no [pm] lines");
+        if (!g_reporter) return;
+    }
+    const unsigned h = g_head.load(std::memory_order_relaxed);
+    if (h - g_tail.load(std::memory_order_acquire) >= kRing) {
+        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    FrameRec& r = g_ring[h % kRing];
+    r.gameNs = gameNs;
+    r.presentNs = presentNs;
+    r.nowNs = armTicksToNs(armGetSystemTick());
+    r.c = rl_pm;  // copied once: every value of the frame comes from the same moment
+    g_head.store(h + 1, std::memory_order_release);
+}
+
+// RL-NX (Stage 13): the Switch relaunch - ends the reporter thread (kartpad_end_threads waits for pthreads).
+extern "C" void rlPmShutdown(void) {
+    if (!g_reporter) return;
+    g_stop.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < 2000 && !g_exited.load(std::memory_order_acquire); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    pc_log_line("[pm] PERF LOG reporter %s", g_exited.load() ? "ended" : "did not end in 2 s");
+    g_reporter->detach();
+    g_reporter = nullptr;
+}
+
+namespace {
+// RL-NX (Stage 13): the reporter thread's work for one frame (was rlPmFrame's body on the game thread).
+void report_frame(uint64_t gameNs, uint64_t presentNs, uint64_t nowNs, const RlPmCounters& c) {
     const uint64_t t0 = armGetSystemTick();
-    const uint64_t nowNs = armTicksToNs(t0);
-    // Copied once: every value below comes from the same moment.
-    const RlPmCounters c = rl_pm;
     RlPmDkTotals d;
     rlnx_dk_totals(&d);
     ++g_frameNo;
@@ -294,5 +532,6 @@ extern "C" void rlPmFrame(uint64_t gameNs, uint64_t presentNs) {
         window_lines(nowNs, c, d);
         window_reset(nowNs, c, d);
     }
-    g_costTicks += armGetSystemTick() - t0;  // this reporter's own time (the [pm] line's pm_us)
+    g_costTicks += armGetSystemTick() - t0;  // this reporter's own time (the [pm] line's pm_us; Stage 13: its thread's)
 }
+}  // namespace

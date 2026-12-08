@@ -23,6 +23,10 @@ struct Resources {
   wgpu::BindGroup staticBindGroup;
   wgpu::BindGroupLayout uniformBindGroupLayout;
   wgpu::BindGroup uniformBindGroup;
+  wgpu::BindGroupLayout sceneGeometryLayout; // RL-NX (Stage81): Persistent geometry plus frame fog storage.
+  wgpu::BindGroup sceneTransientGroup;       // RL-NX (Stage94): Frame verts/arrays/fog (bindings 0:0, 0:1, 0:2).
+  wgpu::BindGroupLayout sceneConstantLayout; // RL-NX (Stage79): Five independently offset slices.
+  wgpu::BindGroup sceneConstantGroup;
   wgpu::Limits limits;
   AuroraStats stats{};
 };

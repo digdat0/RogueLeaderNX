@@ -362,12 +362,15 @@ void log_gpu_operation_context() {
   }
 }
 #endif
-// The entry with binding number `b` in a bound group, or null.
-Binding *binding(BoundGroup &g, uint32_t b) {
-  if (g.group)
-    for (auto &e : g.group->entries)
-      if (e.binding == b)
-        return &e;
+// RL-NX (Stage103): O(1) direct binding lookup (replaces linear scan on ~31k slots/frame).
+inline Binding *binding(BoundGroup &g, uint32_t b) {
+  if (!g.group)
+    return nullptr;
+  if (b < g.group->byBinding.size()) [[likely]]
+    return g.group->byBinding[b];
+  for (auto &e : g.group->entries)
+    if (e.binding == b)
+      return &e;
   return nullptr;
 }
 // A buffer binding's offset plus its dynamic offset, if it has one.
@@ -417,12 +420,22 @@ void bind_stage(Stage &s, DkStage stage) {
     auto &g = state.groups[slot.group];
     auto *b = binding(g, slot.binding);
     if (slot.kind == SlotBinding::Kind::Sampler) {
-      auto *sampler = slot.samplerGroup < state.groups.size()
-                          ? binding(state.groups[slot.samplerGroup], slot.samplerBinding)
-                          : nullptr;
-      const DkResHandle h =
-          texture_handle(b ? find_view(b->view.Get()) : nullptr,
-                         sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
+      // RL-NX (Stage103): cache resolved DkResHandle on immutable Group when texture & sampler share the group.
+      DkResHandle h;
+      if (g.group && slot.group == slot.samplerGroup && slot.binding < 16 &&
+          (g.group->cachedTexMask & (1u << slot.binding))) [[likely]] {
+        h = g.group->cachedTexHandles[slot.binding];
+      } else {
+        auto *sampler = slot.samplerGroup < state.groups.size()
+                            ? binding(state.groups[slot.samplerGroup], slot.samplerBinding)
+                            : nullptr;
+        h = texture_handle(b ? find_view(b->view.Get()) : nullptr,
+                           sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
+        if (g.group && slot.group == slot.samplerGroup && slot.binding < 16) {
+          g.group->cachedTexHandles[slot.binding] = h;
+          g.group->cachedTexMask |= (1u << slot.binding);
+        }
+      }
       if (state.bindings.texture(cacheStage, slot.slot, h))
         dkCmdBufBindTextures(R.cmd, stage, slot.slot, &h, 1);
     } else if (b && b->buffer) {

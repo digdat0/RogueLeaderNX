@@ -2,6 +2,7 @@
 
 #include "gx.hpp"
 #include "pipeline.hpp"
+#include "native_constants.hpp" // RL-NX: Native material constant-plan compilation.
 
 namespace aurora::gx {
 // Ubershaders (Dolphin's hybrid mode): one generic shader reads the TEV, texgen, lighting, vertex
@@ -29,5 +30,6 @@ wgpu::ShaderModule build_uber_shader(const PipelineConfig& config, const gfx::Re
                                      DstAlphaMode dstAlphaMode) noexcept;
 
 // shader_info.cpp: the ubershader's uniform block for the current state.
+scene::ConstantLayout scene_uber_constant_layout(); // RL-NX: Same layout for every uber shader variant.
 gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info) noexcept;
 } // namespace aurora::gx

@@ -105,7 +105,8 @@ TranslateResult wgsl_to_glsl(const std::string& wgsl, const std::string& entryPo
             const bool ubo = is_uniform(res.resource_type);
             uint32_t slot;
             if (scheme == BindingScheme::GX) {
-                slot = ubo ? (res.bind_group == 1 && res.binding == 0 ? 0u : 99u)
+                // RL-NX (Stage79): Compatibility uses slot 0; native scene binds its five slices at 0..4.
+                slot = ubo ? (res.bind_group == 1 && res.binding < 5 ? res.binding : 99u)
                            : (res.bind_group == 0 ? res.binding : 99u);
             } else {
                 slot = ubo ? nextUbo++ : nextSsbo++;

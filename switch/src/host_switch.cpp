@@ -7,6 +7,7 @@
 // are here as small, honest placeholders rather than silence at link time. Each placeholder names
 // what replaces it.
 #include <cstdarg>
+#include <cstdlib> // RL-NX: fatal errors use the diagnostic abort path.
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -32,6 +33,9 @@ extern "C" void rlProfSetEnabled(int on);
 #include "settings.h"      // rt::settings::Settings
 
 namespace rt {
+#if defined(RL_NX_ORACLE)
+void nativeVectorOracleFrame(u64 frame); // RL-NX: explicit native fixtures in an oracle build only.
+#endif
 
 // --- logging and termination ---------------------------------------------------------------
 // logf, describeAddr and peekGuest32 live in runtime_switch.cpp (they need Clang for ctx.h).
@@ -54,17 +58,9 @@ void fatal(const char* fmt, ...) {
     char line[2100];
     const int n = snprintf(line, sizeof line, "[fatal] %s\n", buf);
     if (n > 0) melee_nx_log_write_critical(line, size_t(n < int(sizeof line) ? n : sizeof line - 1));
-    consoleInit(NULL);  // the screen may already be the log's; a fatal message is worth a re-init
-    printf("fatal: %s\n\npress + to exit\n", buf);
-    PadState pad = {};
-    padInitializeDefault(&pad);
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
-    }
-    melee_nx_log_flush();
-    consoleExit(NULL);
-    quit(1);
+    // RL-NX: A background fatal must not keep polling + while gameplay continues underneath it.
+    // The abort wrapper preserves the error log and asks Horizon for normal abort diagnostics immediately.
+    std::abort();
 }
 
 void quit(int code) {
@@ -103,6 +99,32 @@ bool discRead(u64 off, void* dst, u32 len) { return s_image && s_image->read(off
 // Called by the VI when it finishes a frame. On the PC this polls input and hands the frame to
 // Aurora; here it counts frames and says so every two seconds, which is the cheapest way to tell a
 // guest that is running from one that is stuck (the perf line comes with the renderer, §E 5).
+// RL-NX: STALL TRACE is enabled from the Debug menu or its saved boot preference.
+static bool s_stallTrace = false;
+void logStallEvents();  // RL-NX: events.cpp
+void logStallHardware();  // RL-NX: hw.cpp
+void setStallTrace(bool on) {
+    s_stallTrace = on;
+    logf("stall", "STALL TRACE: %s (R2_STALL_TRACE / - menu STALL TRACE)", on ? "on" : "off");
+}
+bool stallTraceOn() { return s_stallTrace; }
+
+// RL-NX: Walk the SDK's active thread list with the same layout as the desktop dumpThreads.
+// Keep the walk within cached MEM1, including each node's last field, and bound it if the list is corrupt.
+static void logStallTrace() {
+    logStallEvents();
+    logStallHardware();
+    const std::string calls = guestBacktrace();
+    logf("stall-guest", "%s", calls.c_str());
+    u32 thread = peekGuest32(0x800000DC);
+    for (int n = 0; n < 32 && thread >= 0x80000000 && thread <= 0x81800000 - 0x300 && !(thread & 3); ++n) {
+        logf("stall-thread", "%08X state=%u priority=%u queue=%08X sp=%08X lr=%08X srr0=%08X",
+             thread, peekGuest32(thread + 0x2C8) >> 16, peekGuest32(thread + 0x2D0), peekGuest32(thread + 0x2DC),
+             peekGuest32(thread + 4), peekGuest32(thread + 0x84), peekGuest32(thread + 0x198));
+        thread = peekGuest32(thread + 0x2FC);
+    }
+}
+
 void viFrameHook() {
     static u32 s_frames = 0;
     static u64 s_last = 0;
@@ -118,6 +140,9 @@ void viFrameHook() {
     (void)s_profApplied;
     gfx::vblank();  // the per-frame tick: input poll, window events (gx_bridge.cpp)
     ++s_frames;
+#if defined(RL_NX_ORACLE)
+    nativeVectorOracleFrame(s_frames); // RL-NX: R2_ORACLE_NATIVE=1, no changes in ordinary builds.
+#endif
     meterFrame(s_frames);  // RL-NX: R2_STATE_HASH=<frame>[,...] - the differential harness's probe
     if (s_frames % 120 == 0) {
         const u64 now = svcGetSystemTick();
@@ -170,10 +195,12 @@ void viFrameHook() {
         } else if (++s_quietChecks == 2) {
             logf("stall", "guest quiet: no Aurora draws for %u s at frame %u (last frame's picture: %s)", s_quietChecks * 2,
                  s_frames, st.c_str());
+            if (s_stallTrace) logStallTrace();  // RL-NX: first quiet snapshot.
             rlProfDumpNow("stalled");
             ++s_stallDumps;
         } else if (s_quietChecks > 2 && s_stallDumps < 6 && (s_quietChecks - 2) % 15 == 0) {
             logf("stall", "guest still quiet: %u s, no Aurora draws (frame %u)", s_quietChecks * 2, s_frames);
+            if (s_stallTrace && s_stallDumps == 1) logStallTrace();  // RL-NX: compare one sustained snapshot.
             rlProfDumpNow("still stalled");
             ++s_stallDumps;
         }
@@ -229,7 +256,8 @@ void toast(const std::string& text) { logf("toast", "%s", text.c_str()); }
 // Aurora's ubershader mode, from menu.cpp: R2_UBER overrides, else the setting (on by default).
 int uberShaderMode() {
     if (const char* uberEnv = getenv("R2_UBER")) return atoi(uberEnv);
-    return settings::get().ubershaders ? 1 : 0;
+    if (const char* auroraEnv = getenv("AURORA_UBER")) return atoi(auroraEnv);
+    return 0;
 }
 }  // namespace gfx
 

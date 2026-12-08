@@ -206,15 +206,25 @@ void dump_failure(const ShaderEntry& e, const std::string& glsl, const std::stri
     }
 }
 
-// the next job: foreground first, then the one whose draws were skipped most, then background
+// the next job: foreground first, fast shaders (<= 4 KiB GLSL) ahead of giant shaders so
+// 10-50 ms intro/menu shaders are never head-of-line blocked by 45-86 s vertex/ubershaders;
+// within each tier pick highest skippedDraws, tie-broken by smallest GLSL size.
 bool take_job(Job* out) {
+    constexpr size_t kFastGlslBytes = 4096;
+    auto better = [](const Job& a, const Job& b) {
+        const bool aFast = a.glsl.size() <= kFastGlslBytes;
+        const bool bFast = b.glsl.size() <= kFastGlslBytes;
+        if (aFast != bFast) return aFast;
+        const uint64_t aSkip = a.entry->skippedDraws.load(std::memory_order_relaxed);
+        const uint64_t bSkip = b.entry->skippedDraws.load(std::memory_order_relaxed);
+        if (aSkip != bSkip) return aSkip > bSkip;
+        return a.glsl.size() < b.glsl.size();
+    };
     for (std::deque<Job>* q : {&g_foreground, &g_background}) {
         if (q->empty()) continue;
         auto best = q->begin();
         for (auto it = q->begin(); it != q->end(); ++it)
-            if (it->entry->skippedDraws.load(std::memory_order_relaxed) >
-                best->entry->skippedDraws.load(std::memory_order_relaxed))
-                best = it;
+            if (better(*it, *best)) best = it;
         *out = std::move(*best);
         q->erase(best);
         return true;
@@ -258,6 +268,30 @@ void* worker_main(void*) {
             g_inFlight.store(1, std::memory_order_relaxed);
         }
         ShaderEntry* e = job.entry;
+        static const bool exportGlslOnly = getenv("COS_DK_EXPORT_GLSL") != nullptr;
+        if (exportGlslOnly) {
+            mkdir(COS_SWITCH_DATA_DIR "/cache/deko/glsl_export", 0777);
+            char gpath[256];
+            snprintf(gpath, sizeof gpath, "%s/glsl_export/%s_%016llx.glsl", kFailDir,
+                     e->stage == ShaderStage::Vertex ? "vs" : "fs",
+                     (unsigned long long)e->glslHash);
+            if (FILE* gf = fopen(gpath, "wb")) {
+                fwrite(job.glsl.data(), 1, job.glsl.size(), gf);
+                fclose(gf);
+            }
+            std::vector<ShaderEntry::PendingRecord> records;
+            {
+                std::lock_guard<std::mutex> lock(g_jobMutex);
+                records.swap(e->pendingRecords);
+                e->state.store(ShaderState::Compiled, std::memory_order_release);
+                g_inFlight.store(0, std::memory_order_relaxed);
+            }
+            const unsigned compiled = g_compiledCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            g_doneCv.notify_all();
+            for (auto& r : records) shader_record_stage(r.key, e->stage, e->glslHash, r.slots, r.source);
+            if (compiled % 32u == 0u) flush_writes();
+            continue;
+        }
         const uint64_t c0 = now_ns();
         uam::Result res = uam::compile(e->stage == ShaderStage::Vertex ? uam::Stage::Vertex : uam::Stage::Fragment,
                                        job.glsl.c_str());
@@ -280,6 +314,7 @@ void* worker_main(void*) {
         }
         const unsigned compiled = g_compiledCount.fetch_add(1, std::memory_order_relaxed) + 1;
         g_doneCv.notify_all();
+        if (ok && (compiled % 8u == 0u)) flush_writes();
         if (ok)
             for (auto& r : records) shader_record_stage(r.key, e->stage, e->glslHash, r.slots, r.source);
         g_compileNs += ns;

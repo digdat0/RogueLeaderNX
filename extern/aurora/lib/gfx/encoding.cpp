@@ -5,6 +5,7 @@
 #include "clear.hpp"
 #include "pipeline_cache.hpp"
 #include "readback/gpu.hpp"
+#include "resource_cache.hpp" // RL-NX: match GX texture bind-group lookup.
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "../gx/gx.hpp"
@@ -19,6 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#ifdef AURORA_GFX_DEKO3D
+#include "direct.h" // RL-NX: record GX passes directly into the deko3d encoder.
+#include <cstdlib>
+#endif
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,11 +44,18 @@ void apply_viewport(const wgpu::RenderPassEncoder& pass, const Viewport& vp) {
   pass.SetViewport(vp.left, vp.top, vp.width, vp.height, 0.f, 1.f);
 }
 
-void apply_scissor(const wgpu::RenderPassEncoder& pass, const ClipRect& sc, const wgpu::Extent3D& size) {
+// RL-NX: Clip WebGPU and native scissors against the same scene attachment.
+std::array<uint32_t, 4> clipped_scissor(const ClipRect& sc, const wgpu::Extent3D& size) {
   const auto x = std::clamp(static_cast<uint32_t>(sc.x), 0u, size.width);
   const auto y = std::clamp(static_cast<uint32_t>(sc.y), 0u, size.height);
   const auto w = std::clamp(static_cast<uint32_t>(sc.width), 0u, size.width - x);
   const auto h = std::clamp(static_cast<uint32_t>(sc.height), 0u, size.height - y);
+  return {x, y, w, h};
+}
+
+// RL-NX: Keep the wrapped path on the shared scissor calculation.
+void apply_scissor(const wgpu::RenderPassEncoder& pass, const ClipRect& sc, const wgpu::Extent3D& size) {
+  const auto [x, y, w, h] = clipped_scissor(sc, size);
   pass.SetScissorRect(x, y, w, h);
 }
 
@@ -184,6 +196,138 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
 #endif
 }
 
+// RL-NX: The direct recorder supports one stored color target, optional stored depth, GX draws and their EFB clears.
+#ifdef AURORA_GFX_DEKO3D
+bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPassDescriptor& desc,
+                      RenderPass& info, const char* label) {
+  if (!aurora_direct_renderer() || desc.timestampWrites || !info.hasDraws || info.msaaSamples != 1 ||
+      info.colorAttachmentCount != 1 || info.hasStencil) {
+    return false;
+  }
+  // RL-NX: Retain state diagnostics emitted by the wrapped viewport/scissor setters.
+  static const bool traceRasterState = std::getenv("R2_DRAW_LOG") || std::getenv("R2_CLEAR_LOG");
+  if (traceRasterState) {
+    return false;
+  }
+  const auto supported_load = [](wgpu::LoadOp load) {
+    return load == wgpu::LoadOp::Clear || load == wgpu::LoadOp::Load;
+  };
+  const auto& color = desc.colorAttachments[0];
+  const auto* depth = desc.depthStencilAttachment;
+  if (!color.view || color.resolveTarget || color.storeOp != wgpu::StoreOp::Store ||
+      !supported_load(color.loadOp) ||
+      (depth && (!info.hasDepth || depth->depthStoreOp != wgpu::StoreOp::Store ||
+                 !supported_load(depth->depthLoadOp)))) {
+    return false;
+  }
+  // RL-NX: Check the entire pass before emitting any commands, so fallback keeps its original ordering.
+  bool hasGxDraw = false; // RL-NX: Clear-only passes retain the wrapped path.
+  for (const auto& command : info.commands) {
+#ifdef AURORA_GFX_DEBUG_GROUPS
+    if (!command.debugGroupStack.empty() || command.type == CommandType::DebugMarker) {
+      return false;
+    }
+#endif
+    if (command.type == CommandType::CustomDraw) {
+      return false;
+    }
+    if (command.type == CommandType::Draw) {
+      const auto& draw = command.data.draw;
+      if (is_gx_draw(draw)) {
+        hasGxDraw = true;
+      } else if (!is_clear_draw(draw)) { // RL-NX: Reject unrecognized draw types before recording.
+        return false;
+      }
+    }
+  }
+  if (!hasGxDraw) {
+    return false;
+  }
+  const auto& res = resources();
+  kd::direct::begin_pass(encoder.Get(), {
+      .color = color.view.Get(),
+      .depth = depth ? depth->view.Get() : nullptr,
+      .clearColor = color.loadOp == wgpu::LoadOp::Clear,
+      .clearValue = {float(color.clearValue.r), float(color.clearValue.g),
+                     float(color.clearValue.b), float(color.clearValue.a)},
+      .clearDepth = depth && depth->depthLoadOp == wgpu::LoadOp::Clear,
+      .depthClearValue = depth ? depth->depthClearValue : 1.f,
+      .label = label,
+  }, {
+      .staticGroup = res.staticBindGroup.Get(),
+      .sceneTransientGroup = res.sceneTransientGroup.Get(), // RL-NX (Stage94): binding 0:2 for transient scene draws.
+      .uniformGroup = res.uniformBindGroup.Get(),
+      .sceneConstantGroup = res.sceneConstantGroup.Get(), // RL-NX:
+      .emptyTextures = gx::g_emptyTextureBindGroup.Get(),
+      .indexBuffer = res.indexBuffer.Get(),
+  });
+  const auto& size = info.colorAttachments[SceneColorAttachmentIndex].size;
+  for (auto& command : info.commands) {
+    switch (command.type) {
+    case CommandType::SetViewport: {
+      const auto& vp = command.data.setViewport;
+      kd::direct::set_viewport(vp.left, vp.top, vp.width, vp.height, 0.f, 1.f);
+    } break;
+    case CommandType::SetScissor: {
+      const auto [x, y, w, h] = clipped_scissor(command.data.setScissor, size);
+      kd::direct::set_scissor(x, y, w, h);
+    } break;
+    case CommandType::Draw: {
+      if (is_clear_draw(command.data.draw)) {
+        // RL-NX: Mirror clear::render, including its unclipped scissor and fixed viewport depth.
+        const auto& data = clear_draw_payload(command.data.draw);
+        CompiledPipeline pipeline;
+        if (get_pipeline(data.pipeline, pipeline)) {
+          AURORA_ASSERT(!pipeline.prepass, "Clear pipeline cannot have a prepass");
+          kd::direct::clear_draw({
+              .pipeline = pipeline.main.Get(),
+              .color = {float(data.color.r), float(data.color.g), float(data.color.b), float(data.color.a)},
+              .viewport = {0.f, 0.f, float(size.width), float(size.height), data.depth, data.depth},
+              .scissor = {uint32_t(data.rect.x), uint32_t(data.rect.y),
+                          uint32_t(data.rect.width), uint32_t(data.rect.height)},
+          });
+        }
+        break;
+      }
+      // RL-NX: Native packets already contain prepared offsets, geometry and material handles.
+      const bool scene = is_scene_draw(command.data.draw);
+      const auto data = scene ? gx::scene_draw_compatibility(scene_draw_payload(command.data.draw)) : gx_draw_payload(command.data.draw);
+      CompiledPipeline compatibility;
+      if (!scene && !gx::resolve_draw_pipeline(data, compatibility)) break;
+      const auto& pipeline = scene ? scene_draw_payload(command.data.draw).preparedPipeline : compatibility; // RL-NX:
+      const auto textures = scene ? scene_draw_payload(command.data.draw).textureGroup :
+          data.bindGroups.textureBindGroup ? find_bind_group(data.bindGroups.textureBindGroup) : wgpu::BindGroup{};
+      kd::direct::gx_draw({
+          .main = pipeline.main.Get(),
+          .prepass = pipeline.prepass.Get(),
+          .textures = textures.Get(),
+          .bindTextures = scene || bool(data.bindGroups.textureBindGroup), // RL-NX: Null may still replace group 2.
+          .uniformOffset = data.uniformRange.offset,
+          // RL-NX (Stage90): Null geometry on a scene draw binds the pass's default frame ring.
+          .storageOverride = (scene && scene_draw_payload(command.data.draw).geometry) ? scene_draw_payload(command.data.draw).geometry->storage_group().Get() : nullptr,
+          .indexOverride = (scene && scene_draw_payload(command.data.draw).geometry) ? scene_draw_payload(command.data.draw).geometry->index_buffer().Get() : nullptr,
+          .sceneConstants = scene,
+          .constantOffsets = scene ? scene_draw_payload(command.data.draw).constantOffsets : std::array<uint32_t,5>{},
+          .indexOffset = data.idxRange.offset,
+          .immediates = &data.immediateData,
+          .immediateBytes = sizeof(data.immediateData),
+          .vtxCount = data.vtxCount,
+          .indexCount = data.indexCount,
+          .instanceCount = data.instanceCount,
+          .blendConstant = data.dstAlpha != UINT32_MAX,
+          .blendAlpha = data.dstAlpha == UINT32_MAX ? 0.f : data.dstAlpha / 255.f,
+      });
+    } break;
+    case CommandType::DebugMarker:
+    case CommandType::CustomDraw:
+      break; // RL-NX: Custom draws and enabled markers were rejected before begin_pass.
+    }
+  }
+  kd::direct::end_pass();
+  return true;
+}
+#endif
+
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
   ZoneScoped;
   if (!passInfo.sealed) {
@@ -244,9 +388,15 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       .timestampWrites = webgpu::gpu_prof::pass_writes(label),
   };
 
-  auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
-  render_pass(pass, frame, passInfo);
-  pass.End();
+  // RL-NX: Preserve shared post-pass EFB copies, snapshots and XFB operations.
+#ifdef AURORA_GFX_DEKO3D
+  if (!render_native_gx(cmd, renderPassDescriptor, passInfo, label.c_str()))
+#endif
+  {
+    auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
+    render_pass(pass, frame, passInfo);
+    pass.End();
+  }
 
   if (passInfo.resolveTarget) {
     const auto& dstRect = passInfo.resolveDstRect;

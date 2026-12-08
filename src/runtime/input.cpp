@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "input_tape.h" // RL-NX: exact guest-facing controller capture/replay.
 #include "gyro.h"
 #include "hw/gx_fifo.h"
 #include "hotkeys.h"
@@ -830,6 +831,10 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
+    // RL-NX: all four final SI pad states; menu edges never enter the tape.
+    bool blocked = menu;
+    for (bool held : heldFromMenu) blocked |= held;
+    tapePoll(blocked, viRate());
 }
 
 }  // namespace rt::input

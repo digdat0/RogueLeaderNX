@@ -1,0 +1,94 @@
+// RL-NX: Stage71 direct GX translator. Original spans in, prepared native render packets out.
+#pragma once
+#include <cstdint>
+#include <span>
+#include <vector>
+#include "prepared_state.hpp"
+extern "C" void rlnxGxTranslatorSet(int);
+extern "C" int rlnxGxTranslatorOn();
+extern "C" int rlnxGxTranslatorActive();
+extern "C" void rlnxGxTranslatorBoot();
+// RL-NX: Stage73 independently saved, boot-latched preparation scheduler.
+extern "C" void rlnxGxScheduledSet(int);
+extern "C" int rlnxGxScheduledOn();
+extern "C" int rlnxGxScheduledActive();
+extern "C" void rlnxGxScheduleTotals(uint64_t*); // RL-NX: Stage73 jobs, bytes, boundaries, backpressure.
+extern "C" void rlnxGxTranslatorTotals(uint64_t*);
+// RL-NX (Stage87): Boot-latched native scene replacement control and telemetry.
+extern "C" void rlnxNativeSceneSet(int);
+extern "C" int rlnxNativeSceneOn();
+extern "C" int rlnxNativeSceneActive();
+extern "C" void rlnxNativeSceneBoot();
+extern "C" void rlnxNativeSceneTotals(uint64_t*);
+namespace rlnx::gxmesh {struct Mesh;} // RL-NX: Stage75 compiled mesh lease.
+namespace aurora::gx::scene {struct NativePassPayload;} // RL-NX (Stage87): Coarse native pass.
+namespace aurora::gx::native {
+inline bool active(){return rlnxGxTranslatorActive()!=0;}
+// RL-NX: Same single-producer ownership handoff as the input ring: no new submissions during a caller borrow.
+void install_sync(void(*)());
+void synchronize();
+void flush_pending(); // RL-NX: Stage73 close a compact BP state run before publishing/fencing.
+void source_command();
+void source_commands(uint32_t); // RL-NX: Stage75 account original commands replaced by a mesh.
+void mesh(rlnx::gxmesh::Mesh*);
+void scene_pass(const aurora::gx::scene::NativePassPayload* payload); // RL-NX (Stage87): takes ownership.
+// RL-NX (Stage89): Plain-POD Core 1 -> Core 0 Hoth pass bucket (no Dawn/Abseil headers in runtime).
+struct NativeHothTevStage {
+  uint8_t texCoord = 0xFF, texMap = 0xFF, channel = 0xFF;
+  uint8_t colorIn[4]{15, 15, 15, 15};
+  uint8_t alphaIn[4]{7, 7, 7, 7};
+  uint8_t colorOp = 0, colorBias = 0, colorScale = 0, colorClamp = 1, colorOutReg = 0;
+  uint8_t alphaOp = 0, alphaBias = 0, alphaScale = 0, alphaClamp = 1, alphaOutReg = 0;
+  uint8_t rasSwap = 0, texSwap = 0, kColorSel = 0, kAlphaSel = 0;
+};
+struct NativeHothTexGen {
+  uint8_t type = 1, src = 0, normalize = 0, postMtx = 0x7D;
+  uint32_t mappedMtx = 60;
+};
+struct NativeHothBucketSubmit {
+  std::vector<uint8_t> vertices;
+  std::vector<uint16_t> indices;
+  uint32_t vertexCount = 0;
+  uint32_t indexCount = 0;
+  uint8_t cullMode = 1;
+  bool zCompLocBeforeTex = true;
+  bool depthCompare = true;
+  bool depthUpdate = true;
+  uint8_t blendMode = 0, blendSrc = 4, blendDst = 5, blendOp = 0;
+  uint8_t numChans = 0, numTevStages = 0, numTexGens = 0, texMtxCount = 0;
+  float kcolors[4][4]{};
+  float texMtx2x4[10][8]{};
+  NativeHothTexGen texGens[8]{};
+  NativeHothTevStage tevStages[16]{};
+};
+void submit_hoth_pass(std::vector<NativeHothBucketSubmit>&& buckets);
+void violation(bool decode);
+void command(const uint8_t*,uint32_t);
+void bp(uint32_t);
+void cp(uint8_t,uint32_t);
+void xf(uint16_t,std::span<const uint8_t>);
+void draw(uint8_t,uint16_t,std::span<const uint8_t>);
+void indexed_xf(uint32_t,uint32_t,uint16_t,uint16_t);
+void invalidate_vertices();
+void array(uint32_t,const void*,uint32_t,bool);
+void texture(uint8_t,const void*,uint32_t,uint32_t,uint32_t,uint32_t,bool,uint32_t,uint32_t);
+void tlut(uint8_t,const void*,uint32_t,uint16_t,uint32_t,uint32_t);
+void texture_pointer(uint8_t,const void*);
+void copy_source(int32_t,int32_t,int32_t,int32_t,bool display);
+void copy_destination(uint32_t,uint32_t,uint32_t,bool);
+void copy_pointer(const void*);
+void display_destination(int32_t,uint32_t);
+void screen_space(bool);
+void fill_screen(bool,float,float);
+void viewport(float,float,float,float,float,float);
+void scissor(int32_t,int32_t,int32_t,int32_t);
+void projection(const float*);
+void polygon_offset(float,float,float,float,float);
+void draws_blocking(bool);
+void clear(uint8_t,int32_t,int32_t,int32_t,int32_t,uint8_t,uint8_t,uint8_t,uint8_t,uint32_t);
+void offscreen(uint32_t,uint32_t,bool begin);
+void destroy(uint32_t kind,uint64_t value);
+void debug(uint32_t kind,const char*,uint32_t);
+void draw_sized(uint8_t,std::span<const uint8_t>);
+void draw_indexed(uint8_t,uint16_t,std::span<const uint8_t>,std::span<const uint8_t>);
+} // namespace aurora::gx::native

@@ -298,6 +298,12 @@ public:
     append(&obj, sizeof(T));
   }
 
+  // RL-NX: Commit bytes already filled in reserved storage, without copying or clearing them.
+  void commit_written(size_t size) {
+    if (m_length > m_capacity || size > m_capacity - m_length) abort(); // RL-NX: no logger dependency here.
+    m_length += size;
+  }
+
   void append_zeroes(size_t size) {
     resize(m_length + size, true);
     m_length += size;

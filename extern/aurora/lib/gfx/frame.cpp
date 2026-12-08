@@ -9,6 +9,7 @@
 #include "tex_palette_conv.hpp"
 #include "texture_replacement.hpp"
 #include "../gx/gx.hpp"
+#include "../gx/native_coordinator.hpp" // RL-NX: Quiesce native writers before renderer teardown.
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -519,6 +520,36 @@ void initialize() {
     g_resources.uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
   }
 
+  // RL-NX (Stage81): Geometry buffers remain immutable; view fog factors use binding 2.
+  {
+    std::array<wgpu::BindGroupLayoutEntry,3> entries{};
+    for(u32 i=0;i<3;++i)entries[i]={.binding=i,.visibility=wgpu::ShaderStage::Vertex|wgpu::ShaderStage::Fragment,
+                                   .buffer={.type=wgpu::BufferBindingType::ReadOnlyStorage}};
+    const wgpu::BindGroupLayoutDescriptor desc{.label="Native scene geometry",.entryCount=entries.size(),.entries=entries.data()};
+    g_resources.sceneGeometryLayout=g_device.CreateBindGroupLayout(&desc);
+    // RL-NX (Stage94): Bind group for transient immediate scene draws with all 3 storage bindings (0:0, 0:1, 0:2).
+    const std::array<wgpu::BindGroupEntry,3> tEntries{{{.binding=0,.buffer=g_resources.vertexBuffer},
+                                                      {.binding=1,.buffer=g_resources.storageBuffer},
+                                                      {.binding=2,.buffer=g_resources.storageBuffer}}};
+    const wgpu::BindGroupDescriptor tDesc{.label="Native scene transient geometry",.layout=g_resources.sceneGeometryLayout,
+                                          .entryCount=tEntries.size(),.entries=tEntries.data()};
+    g_resources.sceneTransientGroup=g_device.CreateBindGroup(&tDesc);
+  }
+  // RL-NX (Stage79): Native material layout; compatibility/clear shaders keep their old group.
+  {
+    std::array<wgpu::BindGroupLayoutEntry, 5> layouts{};
+    std::array<wgpu::BindGroupEntry, 5> entries{};
+    for (uint32_t i=0;i<5;++i) {
+      layouts[i] = {.binding=i, .visibility=wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
+                    .buffer={.type=wgpu::BufferBindingType::Uniform, .hasDynamicOffset=true}};
+      entries[i] = {.binding=i, .buffer=g_resources.uniformBuffer, .size=gx::MaxUniformSize};
+    }
+    const wgpu::BindGroupLayoutDescriptor ld{.label="Native scene constants", .entryCount=layouts.size(), .entries=layouts.data()};
+    g_resources.sceneConstantLayout=g_device.CreateBindGroupLayout(&ld);
+    const wgpu::BindGroupDescriptor gd{.label="Native scene constants", .layout=g_resources.sceneConstantLayout,
+                                      .entryCount=entries.size(), .entries=entries.data()};
+    g_resources.sceneConstantGroup=g_device.CreateBindGroup(&gd);
+  }
   gx::initialize();
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::initialize_pipeline();
@@ -527,6 +558,7 @@ void initialize() {
 }
 
 void shutdown() {
+  gx::scene::native_scene_shutdown(); // RL-NX: Cancel/detach before render-worker stop and mapped release.
   render_worker::synchronize();
   render_worker::shutdown();
   g_processEventsQueued.store(false, std::memory_order_release);
@@ -569,6 +601,10 @@ void shutdown() {
   efb::shutdown();
   g_resources.staticBindGroup = {};
   g_resources.staticBindGroupLayout = {};
+  g_resources.sceneTransientGroup = {}; // RL-NX (Stage94): Release transient scene storage bind group.
+  g_resources.sceneGeometryLayout = {}; // RL-NX: Device-epoch-scoped persistent geometry layout.
+  g_resources.sceneConstantGroup = {}; // RL-NX: Release before the backing frame buffer.
+  g_resources.sceneConstantLayout = {};
   g_resources.uniformBindGroup = {};
   g_resources.uniformBindGroupLayout = {};
   g_frameIndex = UINT32_MAX;

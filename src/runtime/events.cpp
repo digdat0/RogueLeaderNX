@@ -286,6 +286,21 @@ void runDueEvents() {
     }
 }
 
+// RL-NX: Snapshot the state from the game thread, while VI dispatch is in progress.
+void logStallEvents() {
+    u64 due[EV_COUNT];
+    {
+        std::lock_guard lk(s_mu);
+        for (int i = 0; i < EV_COUNT; ++i) due[i] = s_due[i];
+    }
+    const Ctx& c = curCtx();
+    logf("stall-evt", "tb=%llu irq=%08X pending=%u msr=%08X fn=%08X lr=%08X idle_waits=%llu due DI=%llu ARAM=%llu DSP=%llu AI=%llu SI=%llu DEC=%llu",
+         (unsigned long long)tbNow(), unsigned(g_irqLine), unsigned(g_irqPending), c.msr, c.curFn, c.lr,
+         (unsigned long long)g_idleWaits, (unsigned long long)due[EV_DI], (unsigned long long)due[EV_ARAM],
+         (unsigned long long)due[EV_DSP], (unsigned long long)due[EV_AI], (unsigned long long)due[EV_SI],
+         (unsigned long long)due[EV_DEC]);
+}
+
 // --- decrementer ----------------------------------------------------------------------
 static void onDec() {
     s_decPending = true;

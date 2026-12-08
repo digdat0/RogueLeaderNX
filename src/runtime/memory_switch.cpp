@@ -22,7 +22,9 @@
 #include "runtime.h"
 #include "savestate.h"
 
+extern "C" void rl_nx_prof_anchor(void);  // prof_switch.cpp: the address anchor the reports subtract (RL-NX Stage 16f: moved up)
 namespace rt {
+bool stallTraceOn(); // RL-NX: existing watchdog getter.
 
 // RL-NX (9.38): hidden so the guest accessors reach it with adrp + ldr instead of a GOT load (see ctx.h).
 u8* g_ram __attribute__((visibility("hidden"))) = nullptr;
@@ -75,7 +77,40 @@ inline void wrBytes(u8* p, u32 v, int n) {
 // call - a VM access whose page is in the TLB and stays in it, the locked cache, a gather-pipe append - and
 // everything else goes to the old chain below, unchanged (IO first). The VM test comes before IO here safely:
 // 0x7E000000-0x7FFFFFFF and the IO window do not overlap. Each access is still counted exactly once.
+// RL-NX (Stage 16f): a guest access that is not IO, VM, the locked cache, the uncached view or the 256 MiB arena (hardware
+// log 0919: a read of 95866BD3 right after picking a ship). memPtr folds it to g_ram + 0x15866BD3, past the arena: a plain build
+// read host memory beyond it, and a FASTMEM build faulted there again, re-entered rdSlow for the same address and looped until
+// the stack ran out (2168-0002 in __libnx_exception_entry, rdSlow/rl_fm_slow repeating in the trace). Such an access now reads 0
+// and drops the write, as unmapped physical memory does on the console, and is logged with the last faulting F site.
 namespace {
+uintptr_t s_fmLastPc = 0;  // RL-NX (Stage 16f): fmCount sets it (FASTMEM builds): the host pc of the F access being run
+u64 s_wildCount = 0;
+[[gnu::noinline]] void wildAccess(u32 a, int n, bool write, u32 v) {
+    const u64 k = ++s_wildCount;
+    // RL-NX: Bound runaway logging to powers of two, keeping the first invalid store.
+    static bool firstWrite=false;
+    const bool newWrite=write && !firstWrite;
+    if (write) firstWrite=true;
+    if (!newWrite && k > 16 && (k & (k-1))) return;
+    // RL-NX: A probe access has no hardware fault PC; the guest chain still names its owner.
+    if ((k <= 2 || newWrite) && stallTraceOn()) {
+        const auto chain=guestBacktrace();
+        if (!chain.empty()) {
+            const Ctx& c=curCtx();
+            logf("mem", "wild owner: fn=%08X lr=%08X sp=%08X r3=%08X r4=%08X r5=%08X; %s",
+                 c.curFn,c.lr,c.r[1],c.r[3],c.r[4],c.r[5],chain.c_str());
+        }
+    }
+    const uintptr_t anchor = reinterpret_cast<uintptr_t>(&rl_nx_prof_anchor);
+    if (write)
+        logf("mem", "wild guest write of %08X (%d bytes, value %08X) dropped; last F fault site anchor%+lld (%llu so far)", a, n, v,
+             (long long)(s_fmLastPc - anchor), (unsigned long long)k);
+    else
+        logf("mem", "wild guest read of %08X (%d bytes) answered 0; last F fault site anchor%+lld (%llu so far)", a, n,
+             (long long)(s_fmLastPc - anchor), (unsigned long long)k);
+}
+inline bool inArenaFold(u32 a, int n) { return ((a - kGuestRamBase) & kGuestRamMask) <= kGuestRamSize - u32(n); }
+
 [[gnu::noinline]] u32 rdChain(u32 a, int n) {
     if (isIo(a)) {
         rl_pm.ioRd[rlPmIoBlock(a)]++;
@@ -90,6 +125,10 @@ namespace {
         return rdBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), n);
     }
     rl_pm.otherRd++;
+    if (!inArenaFold(a, n)) [[unlikely]] {  // RL-NX (Stage 16f)
+        wildAccess(a, n, false, 0);
+        return 0;
+    }
     return rdBytes(memPtr(a), n);
 }
 
@@ -110,6 +149,7 @@ namespace {
         return wrBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), v, n);
     }
     rl_pm.otherWr++;
+    if (!inArenaFold(a, n)) [[unlikely]] return wildAccess(a, n, true, v);  // RL-NX (Stage 16f)
     wrBytes(memPtr(a), v, n);
 }
 }  // namespace
@@ -122,6 +162,10 @@ namespace {
 // inline VM TLB form. Off, the cost is one load and a not-taken branch on the VM path; on, writing the file stalls
 // the game thread for a moment every 30 s (a diagnostic mode, not for play).
 bool g_vmCensus RT_HIDDEN = false;
+// RL-NX (Stage 40): SLOW LEAF (- menu, R2_SLOW_LEAF, default off). g_slowLeaf is what rdSlow/wrSlow test: the row,
+// and VM CENSUS off (the census records callers in the full routines).
+bool g_slowLeaf RT_HIDDEN = false;
+static bool s_slowLeafWant = false;
 namespace {
 // RL-NX (Stage 11): + ord/owr, the site's other slow accesses (uncached view, IO, the gather pipe through a plain store,
 // anything not VM or the locked cache): the sites a fastmem build must keep tested. vm_census.py reads the first three columns only.
@@ -166,13 +210,11 @@ u32 s_censusUsed = 0, s_censusLost = 0;
 void vmCensusSet(bool on) {
     if (on && !s_census) s_census = static_cast<CensusSlot*>(calloc(kCensusSlots, sizeof(CensusSlot)));
     g_vmCensus = on && s_census;
+    g_slowLeaf = s_slowLeafWant && !g_vmCensus;  // RL-NX (Stage 40)
     logf("census", "VM CENSUS %s (logs/vmcensus.txt every 30 s; switch/tools/vm_census.py reads it)", g_vmCensus ? "on" : "off");
 }
 bool vmCensusOn() { return g_vmCensus; }
 
-}  // namespace rt
-extern "C" void rl_nx_prof_anchor(void);  // prof_switch.cpp: the address anchor the reports subtract
-namespace rt {
 
 // --- RL-NX (Stage 11): FASTMEM (-DRL_NX_FASTMEM; switch/src/fastmem_switch.cpp maps the window, fastmem_entry.S
 // catches the faults). rl_fm_slow runs one faulting F access, in ordinary context on the faulting thread: decode
@@ -185,6 +227,8 @@ namespace rt {
 }  // namespace rt
 extern "C" unsigned long long g_rlFmBase;  // fastmem_switch.cpp
 extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned char** lc, size_t lcSize, const char** why);
+extern "C" void rlnx_fm_vm_stats(unsigned* mapped, unsigned* maps, unsigned* unmaps, unsigned* err);  // RL-NX (Stage 14)
+extern "C" void rlnx_fm_vm_ro_stats(unsigned* mapped, unsigned* changed, unsigned* first);  // RL-NX (Stage 16c)
 namespace rt {
 namespace {
 struct FmRec {
@@ -204,8 +248,10 @@ constexpr u32 kFmSites = 4096;
 FmSite s_fmSite[kFmSites];
 u32 s_fmUsed = 0, s_fmLost = 0;
 u64 s_fmFaults = 0, s_fmBad = 0;
+bool s_fmSelfTesting = false;  // RL-NX (Stage 16b): fmSelfTest is running - an undecoded form is skipped, not reported
 void fmCount(uintptr_t pc, bool write) {
     s_fmFaults++;
+    s_fmLastPc = pc;  // RL-NX (Stage 16f): named by a wild access (rdChain/wrChain)
     u32 h = u32((pc >> 2) * 0x9E3779B1u) & (kFmSites - 1);
     for (u32 probe = 0; probe < 32; probe++, h = (h + 1) & (kFmSites - 1)) {
         FmSite& e = s_fmSite[h];
@@ -283,7 +329,7 @@ extern "C" int rl_fm_slow(rt::FmRec* r) {
     const u64 base = g_rlFmBase;
     const u32 esr = u32(r->esr);
     auto guest = [&](u64 a, u32& ga) {
-        if (a - base >= (1ull << 32)) return false;
+        if (a - base >= (1ull << 33)) return false;  // RL-NX (Stage 16d): read window + store window; u32 drops the 4 GiB
         ga = u32(a - base);
         return true;
     };
@@ -345,7 +391,164 @@ extern "C" int rl_fm_slow(rt::FmRec* r) {
         r->pc += 4;
         return 1;
     }
+    // RL-NX (Stage 16b): the forms the FMDOL gen added. GCC merges F loads into SIMD lanes (ld1 {v.s}[i], 4671
+    // sites in build 2105, which crashed at boot in f_8002759C), and writeback forms may address the window too.
+    const u32 rn = (insn >> 5) & 31;
+    const u64 baseReg = rn == 31 ? r->sp : r->x[rn];
+    auto writeBack = [&](u64 v) {
+        if (rn == 31) r->sp = v;
+        else r->x[rn] = v;
+    };
+    // LDR/STR (immediate) post-index (bits 11:10 = 01) and pre-index (11): GPR and FP/SIMD
+    if ((insn & 0x3B200400u) == 0x38000400u) {
+        const u32 size = insn >> 30, opc = (insn >> 22) & 3, rt = insn & 31;
+        const bool fp = (insn >> 26) & 1, pre = (insn >> 11) & 1;
+        s32 imm = s32((insn >> 12) & 0x1FF);
+        if (imm & 0x100) imm -= 0x200;
+        u32 n;
+        bool load, sext = false, sf = true;
+        if (fp) {
+            n = 1u << (size | ((opc & 2) << 1));
+            if (n > 16) return 0;
+            load = opc & 1;
+        } else {
+            n = 1u << size;
+            load = opc != 0;
+            if (opc >= 2) {
+                if (size == 3) return 0;
+                sext = true;
+                sf = opc == 2;
+            } else sf = size == 3;
+        }
+        const u64 a = pre ? baseReg + u64(s64(imm)) : baseReg;
+        if (!guest(a, ga)) return 0;
+        fmCount(uintptr_t(r->pc), !load);
+        fmElement(r, ga, n, rt, fp, load, sext, sf);
+        writeBack(baseReg + u64(s64(imm)));
+        r->pc += 4;
+        return 1;
+    }
+    // LDP/STP post-index (0x28800000) and pre-index (0x29800000)
+    if ((insn & 0x3A800000u) == 0x28800000u) {
+        const u32 opc = insn >> 30, rt = insn & 31, rt2 = (insn >> 10) & 31;
+        const bool fp = (insn >> 26) & 1, load = (insn >> 22) & 1, pre = (insn >> 24) & 1;
+        u32 n;
+        bool sext = false, sf = true;
+        if (fp) {
+            if (opc == 3) return 0;
+            n = 4u << opc;
+        } else {
+            if (opc == 3 || (opc == 1 && !load)) return 0;
+            n = opc == 2 ? 8 : 4;
+            sext = opc == 1;
+            sf = opc != 0;
+        }
+        s32 imm = s32((insn >> 15) & 0x7F);
+        if (imm & 0x40) imm -= 0x80;
+        const u64 off = u64(s64(imm) * s64(n));
+        const u64 a = pre ? baseReg + off : baseReg;
+        if (!guest(a, ga)) return 0;
+        fmCount(uintptr_t(r->pc), !load);
+        fmElement(r, ga, n, rt, fp, load, sext, sf);
+        fmElement(r, ga + n, n, rt2, fp, load, sext, sf);
+        writeBack(baseReg + off);
+        r->pc += 4;
+        return 1;
+    }
+    // AdvSIMD load/store single structure (LD1-4/ST1-4 lane, LD1R-LD4R), no offset or post-index
+    if ((insn & 0xBF000000u) == 0x0D000000u) {
+        const bool q = (insn >> 30) & 1, load = (insn >> 22) & 1, post = (insn >> 23) & 1;
+        const u32 opcode = (insn >> 13) & 7, s = (insn >> 12) & 1, size = (insn >> 10) & 3, rt = insn & 31;
+        const u32 rm = (insn >> 16) & 31;
+        if (!post && rm != 0) return 0;
+        const u32 selem = ((opcode & 1) << 1 | ((insn >> 21) & 1)) + 1;
+        u32 n, idx = 0;
+        bool repl = false;
+        switch (opcode >> 1) {
+        case 0: n = 1; idx = (u32(q) << 3) | (s << 2) | size; break;
+        case 1:
+            if (size & 1) return 0;
+            n = 2; idx = (u32(q) << 2) | (s << 1) | (size >> 1);
+            break;
+        case 2:
+            if (size == 0) { n = 4; idx = (u32(q) << 1) | s; }
+            else if (size == 1 && !s) { n = 8; idx = q; }
+            else return 0;
+            break;
+        default:
+            if (!load || s) return 0;
+            n = 1u << size;
+            repl = true;
+            break;
+        }
+        if (!guest(baseReg, ga)) return 0;
+        fmCount(uintptr_t(r->pc), !load);
+        for (u32 e = 0; e < selem; e++) {
+            u8* reg = r->q[(rt + e) & 31];
+            const u32 ea = ga + e * n;
+            if (repl) {
+                const u64 raw = fmLoadRaw(ea, n);
+                const u32 bytes = q ? 16 : 8;
+                u8 b[16] = {};
+                for (u32 o = 0; o < bytes; o += n) memcpy(b + o, &raw, n);
+                memcpy(reg, b, 16);  // the 64-bit form clears the upper half
+            } else if (load) {
+                const u64 raw = fmLoadRaw(ea, n);
+                memcpy(reg + idx * n, &raw, n);  // a lane load keeps the other lanes
+            } else {
+                u64 raw = 0;
+                memcpy(&raw, reg + idx * n, n);
+                fmStoreRaw(ea, raw, n);
+            }
+        }
+        if (post) writeBack(baseReg + (rm == 31 ? u64(selem * n) : r->x[rm]));
+        r->pc += 4;
+        return 1;
+    }
+    // AdvSIMD load/store multiple structures (LD1-4/ST1-4 whole registers), no offset or post-index
+    if ((insn & 0xBF200000u) == 0x0C000000u && (((insn >> 23) & 1) || ((insn >> 16) & 31) == 0)) {
+        const bool q = (insn >> 30) & 1, load = (insn >> 22) & 1, post = (insn >> 23) & 1;
+        const u32 opcode = (insn >> 12) & 15, size = (insn >> 10) & 3, rt = insn & 31, rm = (insn >> 16) & 31;
+        u32 rpt, selem;
+        switch (opcode) {
+        case 0: rpt = 1; selem = 4; break;
+        case 2: rpt = 4; selem = 1; break;
+        case 4: rpt = 1; selem = 3; break;
+        case 6: rpt = 3; selem = 1; break;
+        case 7: rpt = 1; selem = 1; break;
+        case 8: rpt = 1; selem = 2; break;
+        case 10: rpt = 2; selem = 1; break;
+        default: return 0;
+        }
+        if (size == 3 && !q && selem > 1) return 0;
+        const u32 esz = 1u << size, elems = (q ? 16 : 8) / esz;
+        if (!guest(baseReg, ga)) return 0;
+        fmCount(uintptr_t(r->pc), !load);
+        u32 ea = ga;
+        for (u32 rp = 0; rp < rpt; rp++)
+            for (u32 e = 0; e < elems; e++)
+                for (u32 k = 0; k < selem; k++) {
+                    u8* reg = r->q[(rt + rp + k) & 31];
+                    if (load) {
+                        if (e == 0) memset(reg + (q ? 16 : 8), 0, q ? 0 : 8);  // the 64-bit form clears the upper half
+                        const u64 raw = fmLoadRaw(ea, esz);
+                        memcpy(reg + e * esz, &raw, esz);
+                    } else {
+                        u64 raw = 0;
+                        memcpy(&raw, reg + e * esz, esz);
+                        fmStoreRaw(ea, raw, esz);
+                    }
+                    ea += esz;
+                }
+        if (post) writeBack(baseReg + (rm == 31 ? u64(ea - ga) : r->x[rm]));
+        r->pc += 4;
+        return 1;
+    }
     s_fmBad++;
+    if (s_fmSelfTesting) {  // RL-NX (Stage 16b): the self-test logs it as failed instead of crashing the boot
+        r->pc += 4;
+        return 1;
+    }
     return 0;
 }
 namespace rt {
@@ -356,6 +559,20 @@ void fmFrame() {
     static u64 lastFaults = 0;
     if (++frames < 1800) return;
     frames = 0;
+    {  // RL-NX (Stage 14): the VM aliases (fastmem_switch.cpp)
+        unsigned mapped, maps, unmaps, err;
+        rlnx_fm_vm_stats(&mapped, &maps, &unmaps, &err);
+        logf("fastmem", "VM aliases: %u pages mapped, %u maps, %u unmaps so far%s", mapped, maps, unmaps,
+             err ? " - svcMapProcessMemory failed, VM accesses fault instead" : "");
+        if (err) logf("fastmem", "VM alias error rc 0x%x", err);
+        unsigned roMapped, roChanged, roFirst;  // RL-NX (Stage 16c): FM RO ALIAS pages and the checksum check
+        rlnx_fm_vm_ro_stats(&roMapped, &roChanged, &roFirst);
+        if (roChanged)
+            logf("fastmem", "read-only VM pages: %u aliased now; %u changed while aliased (first %08X) - an F store or the pager wrote a read-only page",
+                 roMapped, roChanged, unsigned(kVmBase + roFirst * 0x1000u));
+        else
+            logf("fastmem", "read-only VM pages: %u aliased now, none changed while aliased", roMapped);
+    }
     if (s_fmFaults == lastFaults) return;
     u32 top[8] = {};
     u32 nTop = 0;
@@ -390,8 +607,10 @@ void fmFrame() {
 
 // Game thread, once per vblank (gx_bridge.cpp vblank): writes the table every 1800 vblanks (30 s).
 void vmCensusFrame() {
+    vmCheckFrame();  // RL-NX (Stage 16h): VM CHECK, before the fastmem rows switch (both builds)
 #if defined(RL_NX_FASTMEM)
     fmFrame();  // RL-NX (Stage 11)
+    fmRoAliasFrame();  // RL-NX (Stage 16c): FM RO ALIAS row switches take effect here
 #endif
     static u32 frames = 0;
     if (!g_vmCensus || ++frames < 1800) return;
@@ -408,7 +627,9 @@ void vmCensusFrame() {
     logf("census", "VM census: %u sites written to logs/vmcensus.txt (%u hits lost)", s_censusUsed, s_censusLost);
 }
 
-RT_SLOWCC u32 rdSlow(u32 a, int n) {
+// RL-NX (Stage 40): the routines as they were before SLOW LEAF; rdSlow/wrSlow below tail-call them.
+namespace {
+[[gnu::noinline]] RT_SLOWCC u32 rdSlowFull(u32 a, int n) {
     const u32 o = a - kVmStart;
     if (o < kVmLen) {
         const u8* p = g_vmRead[o >> 12];
@@ -430,7 +651,7 @@ RT_SLOWCC u32 rdSlow(u32 a, int n) {
     return rdChain(a, n);
 }
 
-RT_SLOWCC void wrSlow(u32 a, u32 v, int n) {
+[[gnu::noinline]] RT_SLOWCC void wrSlowFull(u32 a, u32 v, int n) {
     const u32 o = a - kVmStart;
     if (o < kVmLen) {
         u8* p = g_vmWrite[o >> 12];
@@ -462,12 +683,278 @@ RT_SLOWCC void wrSlow(u32 a, u32 v, int n) {
     RT_CENSUS_ANY(true, a);  // RL-NX (Stage 11): IO, a VM page miss, the rest
     wrChain(a, v, n);
 }
+}  // namespace
+
+// RL-NX (Stage 40): SLOW LEAF. The full routines above call out (rdChain, the census, gxGatherBurst) with the normal
+// convention, so Clang saves x9-x15 and more on entry - also for a VM TLB hit that calls nothing (Hoth profile, build
+// 4658: 59 % of rdSlow's samples and 69 % of wrSlow's were on those saves and restores). With the row on, the common
+// cases are answered here with no call at all, so there is nothing to save; every other access leaves by a tail call
+// with its arguments and return address untouched. Same ranges, same bytes, same rl_pm counts as the full routines.
+// A gather-pipe write that fills the 32-byte buffer goes to the full routine, which bursts it. With the row off the
+// cost is one byte load and a branch in front of the full routine.
+[[gnu::noinline]] RT_SLOWCC u32 rdSlow(u32 a, int n) {
+    if (g_slowLeaf) {
+        const u32 o = a - kVmStart;
+        if (o < kVmLen) {
+            const u8* p = g_vmRead[o >> 12];
+            if (p && (a & 0xFFFu) <= 0x1000u - u32(n)) [[likely]] {
+                rl_pm.vmRd++;
+                return rdBytes(p + (a & 0xFFFu), n);
+            }
+        } else if (a - kLockedCacheBase < kLockedCacheLen) {
+            rl_pm.lcRd++;
+            return rdBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), n);
+        } else if (a - kUncachedBase < kUncachedLen) {
+            rl_pm.otherRd++;
+            return rdBytes(g_ram + (a - kUncachedBase), n);
+        }
+    }
+    [[clang::musttail]] return rdSlowFull(a, n);
+}
+
+[[gnu::noinline]] RT_SLOWCC void wrSlow(u32 a, u32 v, int n) {
+    if (g_slowLeaf) {
+        const u32 o = a - kVmStart;
+        if (o < kVmLen) {
+            u8* p = g_vmWrite[o >> 12];
+            if (p && (a & 0xFFFu) <= 0x1000u - u32(n)) [[likely]] {
+                rl_pm.vmWr++;
+                return wrBytes(p + (a & 0xFFFu), v, n);
+            }
+        } else if (a - kLockedCacheBase < kLockedCacheLen) {
+            rl_pm.lcWr++;
+            return wrBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), v, n);
+        } else if ((a & 0xFFFFFFF8u) == 0xCC008000u) {
+            u8* d = g_gpCur;
+            if (d + n < g_gpLimit) [[likely]] {  // room left afterwards: no burst (a null limit never passes)
+                rl_pm.ioWr[8]++;
+                wrBytes(d, v, n);
+                g_gpCur = d + n;
+                return;
+            }
+        } else if (a - kUncachedBase < kUncachedLen) {
+            rl_pm.otherWr++;
+            return wrBytes(g_ram + (a - kUncachedBase), v, n);
+        }
+    }
+    [[clang::musttail]] return wrSlowFull(a, v, n);
+}
+
+// RL-NX (Stage 40): R2_SLOW_LEAF_TEST=1 - at the end of memInit, before game code, run the same accesses with SLOW LEAF off and on
+// and compare the value read, every byte of the touched buffers, the pipe position and rl_pm. Two VM TLB entries point
+// at scratch pages, so page-crossing accesses take the full routine's split path; the pipe points at a scratch buffer
+// and stays short of a burst. Everything is put back afterwards.
+namespace {
+void slowLeafSelfTest() {
+    constexpr u32 kBytes = 0x2000 + 0x4000 + 0x200 + 64;  // two VM pages, the locked cache, a RAM window, the pipe
+    constexpr u32 kRamOff = 0x00200000u;
+    static u8 vm[0x2000], pipe[64], before[kBytes], offState[kBytes];
+    struct Part { u8* p; u32 n; };
+    const Part parts[] = {{vm, 0x2000}, {s_lockedCache, 0x4000}, {g_ram + kRamOff, 0x200}, {pipe, 64}};
+    auto save = [&](u8* to) { for (const Part& q : parts) { memcpy(to, q.p, q.n); to += q.n; } };
+    auto load = [&](const u8* from) { for (const Part& q : parts) { memcpy(q.p, from, q.n); from += q.n; } };
+    static u8 original[kBytes];
+    save(original);
+    const u32 page = (0x7FFFE000u - kVmStart) >> 12;
+    u8* const oldR[2] = {g_vmRead[page], g_vmRead[page + 1]};
+    u8* const oldW[2] = {g_vmWrite[page], g_vmWrite[page + 1]};
+    g_vmRead[page] = g_vmWrite[page] = vm;
+    g_vmRead[page + 1] = g_vmWrite[page + 1] = vm + 0x1000;
+    u8* const oldCur = g_gpCur;
+    u8* const oldLimit = g_gpLimit;
+    const bool oldLeaf = g_slowLeaf;
+    static RlPmCounters pm0, pmOff;
+    pm0 = rl_pm;
+    for (u32 i = 0, at = 0; i < 4; at += parts[i].n, i++)
+        for (u32 j = 0; j < parts[i].n; j++) parts[i].p[j] = u8((at + j) * 13 + 0x5B);
+    save(before);
+    u32 cases = 0, failed = 0, firstBad = 0;
+    auto one = [&](u32 a, int n, bool write, u32 pipeAt) {
+        const u32 v = 0x91A2B3C4u ^ (a * 2654435761u);
+        u32 got[2] = {};
+        u8* cur[2] = {};
+        bool same = true;
+        for (int on = 0; on < 2; on++) {
+            load(before);
+            memset(&rl_pm, 0, sizeof rl_pm);
+            g_gpCur = pipe + pipeAt;
+            g_gpLimit = pipe + 32;
+            g_slowLeaf = on != 0;
+            if (write) wrSlow(a, v, n);
+            else got[on] = rdSlow(a, n);
+            cur[on] = g_gpCur;
+            if (!on) {
+                save(offState);
+                pmOff = rl_pm;
+            } else {
+                u8* at = offState;
+                for (const Part& q : parts) { same = same && !memcmp(at, q.p, q.n); at += q.n; }
+                same = same && got[0] == got[1] && cur[0] == cur[1] && !memcmp(&pmOff, &rl_pm, sizeof rl_pm);
+            }
+        }
+        cases++;
+        if (!same) {
+            if (!failed) firstBad = a;
+            failed++;
+        }
+    };
+    const u32 vmOffs[] = {0, 1, 2, 3, 0x7FF, 0xFF8, 0xFFC, 0xFFD, 0xFFE, 0xFFF, 0x1000, 0x1001, 0x1FF0, 0x1FFC};
+    const u32 lcOffs[] = {0, 1, 2, 3, 0x1FFF, 0x2000, 0x3FF0, 0x3FFC};
+    const u32 ramOffs[] = {0, 1, 2, 3, 0x7F, 0x100, 0x1F0};
+    for (int n : {1, 2, 4})
+        for (int write = 0; write < 2; write++) {
+            for (u32 o : vmOffs) one(0x7FFFE000u + o, n, write, 0);
+            for (u32 o : lcOffs) one(kLockedCacheBase + o, n, write, 0);
+            for (u32 o : ramOffs) one(kUncachedBase + kRamOff + o, n, write, 0);
+            if (write)
+                for (u32 at = 0; at + u32(n) < 32; at++) one(0xCC008000u + (at & 7u), n, true, at);
+        }
+    g_slowLeaf = oldLeaf;
+    g_gpCur = oldCur;
+    g_gpLimit = oldLimit;
+    g_vmRead[page] = oldR[0];
+    g_vmRead[page + 1] = oldR[1];
+    g_vmWrite[page] = oldW[0];
+    g_vmWrite[page + 1] = oldW[1];
+    load(original);
+    rl_pm = pm0;
+    logf("slow-leaf", "self-test: %u cases, %u failed (first %08X)", cases, failed, firstBad);
+}
+}  // namespace
+
+void setSlowLeaf(bool on) {
+    s_slowLeafWant = on;
+    g_slowLeaf = on && !g_vmCensus;
+    logf("slow-leaf", "SLOW LEAF %s (R2_SLOW_LEAF; at once; stands down while VM CENSUS is on)", on ? "on" : "off");
+}
+bool slowLeafOn() { return s_slowLeafWant; }
 
 // aligned_alloc with an aligned size: newlib's is a thin wrapper over memalign.
 static u8* allocAligned(size_t n, size_t align) {
     void* p = aligned_alloc(align, (n + align - 1) & ~(align - 1));
     return static_cast<u8*>(p);
 }
+
+#if defined(RL_NX_FASTMEM)
+// RL-NX (Stage 16b): FAULT SELF-TEST. Build 2105 crashed at boot because rl_fm_slow could not decode a SIMD lane
+// load (ld1 {v.s}[i]); Ryujinx never faulted at that site. At boot the last VM page is pointed at a host buffer
+// (g_vmRead/g_vmWrite only - no window alias, so a window access there faults) and each instruction form the gen
+// uses runs once against the window; the log line names any form whose result differs from the expected bytes.
+// Not in the PROBE build: Ryujinx does not deliver guest data aborts (the raw accesses below would end it).
+static void fmSelfTest() {
+#if defined(RL_NX_FASTMEM_PROBE)
+    logf("fastmem", "fault self-test: skipped (PROBE build)");
+    return;
+#endif
+    alignas(16) static u8 buf[4096];
+    for (u32 i = 0; i < 4096; i++) buf[i] = u8(i * 7 + 0x5A);
+    const u32 page = (0x7FFFF000u - kVmStart) >> 12;
+    u8* const oldR = g_vmRead[page];
+    u8* const oldW = g_vmWrite[page];
+    g_vmRead[page] = g_vmWrite[page] = buf;
+    u8* const w = reinterpret_cast<u8*>(uintptr_t(g_rlFmBase + 0x7FFFF100ull));  // window address of buf + 0x100
+    u8* const h = buf + 0x100;
+    const u64 faults0 = s_fmFaults, bad0 = s_fmBad;
+    s_fmSelfTesting = true;
+    char failed[256] = "";
+    u32 nFail = 0, nRun = 0;
+    auto check = [&](const char* name, bool ok) {
+        nRun++;
+        if (ok) return;
+        nFail++;
+        const size_t l = strlen(failed);
+        snprintf(failed + l, sizeof failed - l, " %s", name);
+    };
+    alignas(16) u8 v[32], e[32];
+    {  // ld1 {v.s}[1]: lane 1 from memory, the other lanes kept
+        memset(v, 0x11, 16);
+        asm volatile("ldr q16, [%1]\n ld1 {v16.s}[1], [%2]\n str q16, [%0]" ::"r"(v), "r"(v), "r"(w) : "v16", "memory");
+        memset(e, 0x11, 16);
+        memcpy(e + 4, h, 4);
+        check("ld1.s", !memcmp(v, e, 16));
+    }
+    {  // ld1 {v.d}[1]
+        memset(v, 0x22, 16);
+        asm volatile("ldr q16, [%1]\n ld1 {v16.d}[1], [%2]\n str q16, [%0]" ::"r"(v), "r"(v), "r"(w) : "v16", "memory");
+        memset(e, 0x22, 16);
+        memcpy(e + 8, h, 8);
+        check("ld1.d", !memcmp(v, e, 16));
+    }
+    {  // ld1 {v.h}[3] and {v.b}[5]
+        memset(v, 0x33, 16);
+        asm volatile("ldr q16, [%1]\n ld1 {v16.h}[3], [%2]\n ld1 {v16.b}[5], [%3]\n str q16, [%0]" ::"r"(v), "r"(v), "r"(w),
+                     "r"(w + 9) : "v16", "memory");
+        memset(e, 0x33, 16);
+        memcpy(e + 6, h, 2);
+        e[5] = h[9];
+        check("ld1.hb", !memcmp(v, e, 16));
+    }
+    {  // ld1r {v.2s}: both lanes, upper half cleared
+        memset(v, 0x44, 16);
+        asm volatile("ldr q16, [%1]\n ld1r {v16.2s}, [%2]\n str q16, [%0]" ::"r"(v), "r"(v), "r"(w) : "v16", "memory");
+        memset(e, 0, 16);
+        memcpy(e, h, 4);
+        memcpy(e + 4, h, 4);
+        check("ld1r", !memcmp(v, e, 16));
+    }
+    {  // ld1 {v.s}[0], [x], #4: post-index
+        u8* p = w;
+        memset(v, 0x55, 16);
+        asm volatile("ldr q16, [%1]\n ld1 {v16.s}[0], [%0], #4\n str q16, [%1]" : "+r"(p) : "r"(v) : "v16", "memory");
+        memset(e, 0x55, 16);
+        memcpy(e, h, 4);
+        check("ld1.post", !memcmp(v, e, 16) && p == w + 4);
+    }
+    {  // st1 {v.s}[1], st1 {v.d}[0], st1 {v.b}[2]
+        for (u32 i = 0; i < 16; i++) v[i] = u8(0xA0 + i);
+        asm volatile("ldr q16, [%0]\n st1 {v16.s}[1], [%1]\n st1 {v16.d}[0], [%2]\n st1 {v16.b}[2], [%3]" ::"r"(v), "r"(w + 0x20),
+                     "r"(w + 0x30), "r"(w + 0x40) : "v16", "memory");
+        check("st1", !memcmp(h + 0x20, v + 4, 4) && !memcmp(h + 0x30, v, 8) && h[0x40] == v[2]);
+    }
+    {  // st2 {v.2s, v.2s}: interleaved words
+        for (u32 i = 0; i < 32; i++) v[i] = u8(0xC0 + i);
+        asm volatile("ldr q16, [%0]\n ldr q17, [%0, #16]\n st2 {v16.2s, v17.2s}, [%1]" ::"r"(v), "r"(w + 0x50) : "v16", "v17", "memory");
+        memcpy(e, v, 4);
+        memcpy(e + 4, v + 16, 4);
+        memcpy(e + 8, v + 4, 4);
+        memcpy(e + 12, v + 20, 4);
+        check("st2", !memcmp(h + 0x50, e, 16));
+    }
+    {  // ld1 {v.16b} and st1 {v.4s}: whole registers
+        asm volatile("ld1 {v16.16b}, [%1]\n str q16, [%0]\n st1 {v16.4s}, [%2]" ::"r"(v), "r"(w + 0x60), "r"(w + 0x80) : "v16", "memory");
+        check("ld1/st1.multi", !memcmp(v, h + 0x60, 16) && !memcmp(h + 0x80, h + 0x60, 16));
+    }
+    {  // ldr w post, str x pre, ldp x post, stp w pre, ldr q unsigned offset
+        u8* p = w + 0x90;
+        u32 a32 = 0;
+        u64 b64 = 0x0123456789ABCDEFull, c0 = 0, c1 = 0;
+        asm volatile("ldr %w0, [%1], #8" : "=r"(a32), "+r"(p)::"memory");
+        bool ok = p == w + 0x98 && !memcmp(&a32, h + 0x90, 4);
+        asm volatile("str %1, [%0, #8]!" : "+r"(p) : "r"(b64) : "memory");
+        ok = ok && p == w + 0xA0 && !memcmp(h + 0xA0, &b64, 8);
+        asm volatile("ldp %0, %1, [%2], #16" : "=r"(c0), "=r"(c1), "+r"(p)::"memory");
+        ok = ok && p == w + 0xB0 && c0 == b64 && !memcmp(&c1, h + 0xA8, 8);
+        const u32 s0 = 0xDEADBEEFu, s1 = 0xFEEDF00Du;
+        asm volatile("stp %w1, %w2, [%0, #-8]!" : "+r"(p) : "r"(s0), "r"(s1) : "memory");
+        ok = ok && p == w + 0xA8 && !memcmp(h + 0xA8, &s0, 4) && !memcmp(h + 0xAC, &s1, 4);
+        asm volatile("ldr q16, [%1, #0x10]\n str q16, [%0]" ::"r"(v), "r"(w + 0xC0) : "v16", "memory");
+        check("gpr.wb", ok && !memcmp(v, h + 0xD0, 16));
+    }
+    {  // RL-NX (Stage 16d): str w and st1 {v.s}[0] through the store window (window + 4 GiB)
+        u8* const sw = w + (1ull << 32);
+        const u32 s0 = 0x13579BDFu;
+        for (u32 i = 0; i < 16; i++) v[i] = u8(0x70 + i);
+        asm volatile("str %w1, [%0]\n ldr q16, [%2]\n st1 {v16.s}[2], [%3]" ::"r"(sw + 0xE0), "r"(s0), "r"(v), "r"(sw + 0xE8)
+                     : "v16", "memory");
+        check("st.storewin", !memcmp(h + 0xE0, &s0, 4) && !memcmp(h + 0xE8, v + 8, 4));
+    }
+    s_fmSelfTesting = false;
+    g_vmRead[page] = oldR;
+    g_vmWrite[page] = oldW;
+    logf("fastmem", "fault self-test: %u forms, %u failed%s%s (%llu faults, %llu undecoded)", nRun, nFail, nFail ? ":" : "",
+         failed, (unsigned long long)(s_fmFaults - faults0), (unsigned long long)(s_fmBad - bad0));
+}
+#endif
 
 bool memInit() {
 #if defined(RL_NX_FASTMEM)
@@ -478,8 +965,17 @@ bool memInit() {
             logf("mem", "FASTMEM: cannot map the guest window (%s); this NRO needs it - use the ordinary RL-NX.nro", why);
             return false;
         }
-        logf("mem", "FASTMEM: window %llx, guest RAM at +0x80000000, locked cache at +0xE0000000; other guest addresses fault into rdSlow/wrSlow",
-             g_rlFmBase);
+        logf("mem", "FASTMEM: window %llx, guest RAM at +0x80000000, locked cache at +0xE0000000, VM pages aliased as the game maps them%s; other guest addresses %s",
+             g_rlFmBase, why[0] ? "" : ", uncached view at +0xC0000000",
+             fmProbeOn() ? "go to rdSlow/wrSlow after a window map check (FM PROBE)"
+                         : "fault into rdSlow/wrSlow"  // RL-NX: log the effective boot mode.
+        );
+        if (why[0]) logf("mem", "FASTMEM: %s", why);
+        if (fmProbeOn()) {  // RL-NX: the probe must also boot without deliberate hardware faults.
+            logf("fastmem", "fault self-test: skipped (FM PROBE checks the window map)");
+        } else {
+            fmSelfTest();  // RL-NX (Stage 16b): the fault decoder, once, before any game code
+        }
     }
 #else
     g_ram = allocAligned(kGuestRamSize + kArenaSlack, 0x10000);  // RL-NX (Stage 3): + slack (ctx.h inArena)
@@ -497,6 +993,8 @@ bool memInit() {
     logf("mem", "guest RAM %p (%u MiB, 0x%08X-0x%08X), stacks %p (%u x %u KiB), locked cache %p", g_ram,
          kGuestRamSize >> 20, kGuestRamBase, kGuestRamBase + kGuestRamSize - 1, s_stacks, kMaxFibers,
          unsigned(kFiberStackSize >> 10), s_lockedCache);
+    // RL-NX (Stage 40): here, not in setSlowLeaf - the boot prefs run before guest RAM exists (build 4661 crashed).
+    if (const char* e = getenv("R2_SLOW_LEAF_TEST"); e && *e == '1') slowLeafSelfTest();
     return true;
 }
 

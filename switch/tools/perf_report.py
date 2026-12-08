@@ -28,7 +28,7 @@ def parse(path):
     secs, hitches = [], []
     cur = None
     for l in lines[start:]:
-        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|hitch)\] (.*)", l)
+        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|pm-wk|pm-uniform|pm-index|pm-terrain|pm-terrain-native|hitch)\] (.*)", l)
         if not m:
             continue
         kind, rest = m.groups()
@@ -46,7 +46,10 @@ def parse(path):
             cur = {"pm": kv}
             secs.append(cur)
         elif cur is not None and kv.get("t") == cur["pm"].get("t"):
-            cur[kind] = kv
+            if kind == 'pm-terrain':  # RL-NX: retain all three rows in each window.
+                cur.setdefault('terrain', {})[kv['root']] = kv
+            else:
+                cur[kind] = kv
     return build, secs, hitches
 
 
@@ -66,15 +69,36 @@ def frame_weighted(rows, key, sub):
     return tot / n if n else 0.0
 
 
+# RL-NX: Older logs provide rounded fps; never substitute one second per row.
+def elapsed_totals(rows):
+    seconds = frames = 0.0
+    excluded = 0
+    for row in rows:
+        pm = row['pm']
+        count, duration = pm.get('frames', 0), pm.get('duration', 0)
+        if duration <= 0 and pm.get('fps', 0) > 0 and count > 0:
+            duration = count / pm['fps']
+        if duration > 0 and count >= 0:
+            seconds += duration
+            frames += count
+        else:
+            excluded += 1  # Missing/zero-rate legacy windows have unknowable duration.
+    return seconds, frames, excluded
+
+
 def report(rows, title):
     if not rows:
         return
     fr = sum(r["pm"].get("frames", 0) for r in rows)
-    secs = len(rows)
+    secs, timed_frames, excluded = elapsed_totals(rows)  # RL-NX: actual elapsed windows.
     w = lambda k, s="pm": frame_weighted(rows, k, s)
     game, present = w("game"), w("present")
     timed = {k: w(k) for k in ("idle", "dsp", "disc", "audio", "lcdma", "gxsync")}  # RL-NX (9.53): + gxsync
-    print("\n== %s: %d s, %d game frames, %.1f fps (game frames/s)" % (title, secs, fr, fr / max(secs, 1)))
+    # RL-NX: Do not include frames whose duration cannot be recovered in throughput.
+    rate = '%.1f' % (timed_frames / secs) if secs else 'unknown'
+    print("\n== %s: %.3f s, %d game frames, %s fps (game frames/s)" % (title, secs, fr, rate))
+    if excluded:
+        print("   throughput excludes %d windows with missing/zero legacy rates (%d timed frames)" % (excluded, timed_frames))
     h = [sum(r["pm"].get(k, 0) for r in rows) for k in ("h16", "h33", "h50", "hx")]
     print("   frame times: <=16.7 ms %d, <=33.3 %d, <=50 %d, >50 %d" % tuple(h))
     print("   per game frame (ms):  game %.2f + present %.2f = %.2f" % (game, present, game + present))
@@ -101,11 +125,61 @@ def report(rows, title):
     bw = sum(r.get("pm-dk", {}).get("burst_waits", 0) for r in rows)
     print("   shaders compiled on the console: %d (%.0f ms of uam); GPU burst waits %d" % (sh, shm, bw))
     thr = defaultdict(list)
+    core_keys = ('c0', 'c1', 'c2', 'unassigned')  # RL-NX: aggregate CPU time of registered threads.
     for r in rows:
         for k, v in r.get("pm-thr", {}).items():
-            if k != "t" and isinstance(v, float):
+            if k != "t" and k not in core_keys and isinstance(v, float):  # RL-NX:
                 thr[k].append(v)
     print("   thread CPU %: " + ", ".join("%s %.0f" % (k, sum(v) / len(v)) for k, v in thr.items()))
+    # RL-NX: Convert each window using its observed FPS, then weight by frames.
+    core_ms = []
+    for key in core_keys:
+        samples = [(r["pm-thr"][key], r["pm"]["fps"], r["pm"]["frames"]) for r in rows
+                   if key in r.get("pm-thr", {}) and r["pm"].get("fps", 0) > 0 and r["pm"].get("frames", 0) > 0]
+        if samples:
+            busy_ms = sum(10 * percent * frames / fps for percent, fps, frames in samples)
+            core_ms.append("%s %.2f" % (key, busy_ms / sum(frames for _, _, frames in samples)))
+    if core_ms:
+        print("   registered threads, CPU ms/game frame: " + ", ".join(core_ms))
+    # RL-NX: The FIFO reports per-window totals of eliminated staging copies.
+    uniform_rows = [row for row in rows if 'pm-uniform' in row]
+    if uniform_rows:
+        uniform_frames = sum(row['pm'].get('frames', 0) for row in uniform_rows)
+        if uniform_frames:
+            counts = {key: sum(row['pm-uniform'].get(key, 0) for row in uniform_rows)
+                      for key in ('direct', 'avoided_kib', 'fallbacks')}
+            print("   direct uniforms/frame: %.1f, staging copy KiB avoided/frame: %.1f, fallbacks/frame: %.3f" %
+                  tuple(counts[key] / uniform_frames for key in ('direct', 'avoided_kib', 'fallbacks')))
+    # RL-NX: Counts are window totals; elapsed terrain spans are already per game frame.
+    index_rows = [row for row in rows if 'pm-index' in row]
+    index_frames = sum(row['pm'].get('frames', 0) for row in index_rows)
+    if index_frames:
+        print("   index patterns/frame: " + ", ".join("%s %.3f" %
+              (key, sum(row['pm-index'].get(key, 0) for row in index_rows) / index_frames)
+              for key in ('patterns', 'kib', 'rebased', 'fallbacks')))
+    # RL-NX: Native successes and retained original fallbacks are window counts.
+    native_rows = [row for row in rows if 'pm-terrain-native' in row]
+    native_frames = sum(row['pm'].get('frames', 0) for row in native_rows)
+    if native_frames:
+        print("   native terrain/frame: " + ", ".join("%s %.3f" %
+              (key, sum(row['pm-terrain-native'].get(key, 0) for row in native_rows) / native_frames)
+              for key in ('native', 'fallbacks')))
+    for root in ('bad28', 'bc054', 'bb73c'):
+        terrain_rows = [row for row in rows if root in row.get('terrain', {})]
+        terrain_frames = sum(row['pm'].get('frames', 0) for row in terrain_rows)
+        if terrain_frames:
+            spans = {key: sum(row['terrain'][root].get(key, 0) * row['pm'].get('frames', 0)
+                     for row in terrain_rows) / terrain_frames for key in ('inclusive', 'exclusive')}
+            counts = {key: sum(row['terrain'][root].get(key, 0) for row in terrain_rows)
+                      for key in ('started', 'calls')}
+            print("   terrain %s: inclusive %.3f, exclusive %.3f active-fiber elapsed ms/frame; started %d, completed %d" %
+                  (root, spans['inclusive'], spans['exclusive'], counts['started'], counts['calls']))
+    if any('terrain' in row for row in rows):
+        print("   terrain inclusive spans overlap; exclusive spans exclude nested measured terrain. Completed calls only; not CPU time.")
+    if any("pm-wk" in row for row in rows):  # RL-NX: bridge timing is opt-in.
+        keys = ("parse", "dl", "tex", "vtx")
+        print("   bridge spans, elapsed ms/game frame: " + ", ".join(
+            "%s %.3f" % (key, w("bridge_" + key, "pm-wk")) for key in keys))
 
 
 def main():

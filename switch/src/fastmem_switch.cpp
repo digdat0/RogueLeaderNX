@@ -1,12 +1,27 @@
-// RL-NX (Stage 11): FASTMEM's address window (-DRL_NX_FASTMEM builds only; src/runtime/memory_switch.cpp memInit).
+// RL-NX (Stage 11, reworked Stage 14 2026-11-28): FASTMEM's address window (-DRL_NX_FASTMEM builds only;
+// src/runtime/memory_switch.cpp memInit, src/runtime/vm.cpp).
 //
-// A 4 GiB range of address space is reserved (libnx virtmem: nothing else is placed there) and two pieces of memory
-// are mapped into it, each through a code memory object (svcCreateCodeMemory + MapOwner with read/write, the mapping
-// libnx's JIT uses; the heap pages behind it become inaccessible at their old address):
-//   window + 0x80000000  the guest RAM arena (with its slack)
-//   window + 0xE0000000  the locked cache
-// Every other page of the window is unmapped, so a recompiled F access (ctx.h rd32F...: window + guest address)
-// that is not plain RAM or the locked cache faults; fastmem_entry.S hands it to rl_fm_slow (memory_switch.cpp).
+// A 4 GiB range of address space is reserved (libnx virtmem: nothing else is placed there) and guest memory is
+// mapped into it at its guest address, so a recompiled F access (ctx.h rd32F...) is window + guest address:
+//   window + 0x80000000  the guest RAM arena (with its slack): svcMapProcessCodeMemory of a heap block, then
+//                        svcSetProcessMemoryPermission RW (the kernel makes it AliasCodeData, which may be aliased)
+//   window + 0xC0000000  the uncached view: a second mapping of the arena's first 128 MiB (svcMapProcessMemory)
+//   window + 0xE0000000  the locked cache, mapped like the arena
+//   window + 0x7E000000  the VM region: each 4 KiB page the game's page table maps is aliased onto its frame in the
+//                        arena (rlnx_fm_vm_map, from vm.cpp's soft-TLB fill) and unmapped again at tlbie / a TLB
+//                        flush, so a VM access reads and writes the frame itself, as the hardware MMU does.
+// Every other page of the window is unmapped: an F access to IO, the gather pipe or a VM page not mapped yet faults,
+// and fastmem_entry.S hands it to rl_fm_slow (memory_switch.cpp), which runs it through rdSlow/wrSlow (a VM miss
+// then maps the page, so each page faults once per mapping).
+// Stage 11 mapped through a code memory object with MapOwner + RW; Horizon only allows R or RX for MapOwner, so that
+// build could not have mapped on a console (Ryujinx accepted it).
+// RL-NX (Stage 16d): the reservation is 8 GiB. The first 4 GiB is the read window above; the second (window + 4 GiB,
+// ctx.h's F stores) is the store window: the same arena, locked cache and uncached view (svcMapProcessMemory aliases
+// of the arena), and only the VM pages the game maps writable. A read-only VM page is aliased in the read window only
+// (FM RO ALIAS), so an F store to it still faults into wrSlow and reaches the game's protection fault, which its pager
+// needs (Ryujinx probe 21:55: with read-only pages writable in one window the game hit exception 4 with no context).
+// g_rlFmMap has one byte per 4 KiB page of the window (bit 0 = read window, bit 1 = store window; Stage 16d); the RL_NX_FASTMEM_PROBE build's F forms test it
+// instead of faulting, which is how Ryujinx (no guest fault delivery) runs a fastmem gen.
 // The mappings lock heap pages, so a relaunch through hbloader must undo them first (rlnx_fastmem_teardown, from
 // clang_tls_switch.c's kartpad_exit_to_loader); a plain exit ends the process and the kernel frees everything.
 #include <switch.h>
@@ -17,19 +32,65 @@
 
 extern "C" {
 unsigned long long g_rlFmBase = 0;  // the window (fastmem_entry.S reads it), 0 until mapped
+__attribute__((visibility("hidden"))) unsigned char g_rlFmMap[1u << 20];  // RL-NX (Stage 14): 1 per mapped window page
 }
 
 namespace {
 constexpr unsigned long long kWindow = 1ull << 32;
+constexpr unsigned long long kStoreWin = 1ull << 32;  // RL-NX (Stage 16d): the store window, after the read window
+constexpr unsigned long long kVmBase = 0x7E000000ull, kVmPages = 0x02000000ull >> 12;
+constexpr unsigned long long kUncached = 0xC0000000ull, kUncachedLen = 0x08000000ull;  // up to the IO window
 struct Piece {
     void* src = nullptr;
     void* dst = nullptr;
     size_t size = 0;
-    Handle h = INVALID_HANDLE;
 };
 Piece s_ram, s_lc;
+void* s_uncached = nullptr;
+size_t s_uncachedLen = 0;
+void* s_wRam = nullptr;  // RL-NX (Stage 16d): the store window's aliases of the arena, the locked cache and the uncached view
+void* s_wLc = nullptr;
+void* s_wUncached = nullptr;
+unsigned char s_vmW[kVmPages];  // RL-NX (Stage 16d): 1 = the VM page is aliased in the store window too
+void* s_vm[kVmPages];  // RL-NX (Stage 14): the arena page each aliased VM page shows (null = not mapped)
+unsigned s_vmMapped = 0, s_vmMaps = 0, s_vmUnmaps = 0;
+Result s_vmErr = 0;
+// RL-NX (Stage 16c): read-only VM pages aliased under FM RO ALIAS. The alias is writable (see vm.cpp), so each one's
+// checksum is taken when it is mapped and checked when it is unmapped: a change means an F store (or the game's pager
+// rewriting the frame before its tlbie) wrote a page the game had mapped read-only.
+unsigned char s_vmRo[kVmPages];
+unsigned long long s_vmRoSum[kVmPages];
+unsigned s_vmRoMapped = 0, s_vmRoChanged = 0, s_vmRoFirst = ~0u;
+unsigned long long pageSum(const void* p) {
+    const unsigned long long* w = static_cast<const unsigned long long*>(p);
+    unsigned long long a = 0x9E3779B97F4A7C15ull, b = 0;
+    for (unsigned i = 0; i < 0x1000 / 8; i += 2) {
+        a = (a ^ w[i]) * 0x100000001B3ull;
+        b = (b + w[i + 1]) ^ (b >> 29);
+    }
+    return a ^ (b * 0xBF58476D1CE4E5B9ull);
+}
+// an aliased read-only page is leaving (unmap or a switch to writable): compare it with its checksum
+void roCheck(unsigned idx) {
+    if (!s_vmRo[idx]) return;
+    s_vmRo[idx] = 0;
+    s_vmRoMapped--;
+    if (pageSum(s_vm[idx]) != s_vmRoSum[idx]) {
+        if (!s_vmRoChanged) s_vmRoFirst = idx;
+        s_vmRoChanged++;
+    }
+}
 VirtmemReservation* s_resv = nullptr;
-char s_err[160] = "";
+char s_err[200] = "";
+
+Handle self() {
+    const Handle h = envGetOwnProcessHandle();
+    return h != INVALID_HANDLE ? h : CUR_PROCESS_HANDLE;
+}
+char* win() { return reinterpret_cast<char*>(g_rlFmBase); }
+void markPages(unsigned long long guest, size_t size, unsigned char v) {
+    std::memset(g_rlFmMap + (guest >> 12), v, (size + 0xFFF) >> 12);
+}
 
 bool mapPiece(Piece& p, void* dst, size_t size) {
     p.size = (size + 0xFFF) & ~size_t(0xFFF);
@@ -38,18 +99,17 @@ bool mapPiece(Piece& p, void* dst, size_t size) {
         snprintf(s_err, sizeof s_err, "no memory for %zu bytes", p.size);
         return false;
     }
-    Result rc = svcCreateCodeMemory(&p.h, p.src, p.size);
+    Result rc = svcMapProcessCodeMemory(self(), reinterpret_cast<u64>(dst), reinterpret_cast<u64>(p.src), p.size);
     if (R_FAILED(rc)) {
-        snprintf(s_err, sizeof s_err, "svcCreateCodeMemory(%zu bytes) rc 0x%x", p.size, rc);
+        snprintf(s_err, sizeof s_err, "svcMapProcessCodeMemory(%p, %zu bytes) rc 0x%x", dst, p.size, rc);
         free(p.src);
         p.src = nullptr;
         return false;
     }
-    rc = svcControlCodeMemory(p.h, CodeMapOperation_MapOwner, dst, p.size, Perm_Rw);
+    rc = svcSetProcessMemoryPermission(self(), reinterpret_cast<u64>(dst), p.size, Perm_Rw);
     if (R_FAILED(rc)) {
-        snprintf(s_err, sizeof s_err, "svcControlCodeMemory(MapOwner %p, %zu bytes) rc 0x%x", dst, p.size, rc);
-        svcCloseHandle(p.h);
-        p.h = INVALID_HANDLE;
+        snprintf(s_err, sizeof s_err, "svcSetProcessMemoryPermission(%p RW, %zu bytes) rc 0x%x", dst, p.size, rc);
+        svcUnmapProcessCodeMemory(self(), reinterpret_cast<u64>(dst), reinterpret_cast<u64>(p.src), p.size);
         free(p.src);
         p.src = nullptr;
         return false;
@@ -58,8 +118,7 @@ bool mapPiece(Piece& p, void* dst, size_t size) {
     return true;
 }
 void unmapPiece(Piece& p) {
-    if (p.dst) svcControlCodeMemory(p.h, CodeMapOperation_UnmapOwner, p.dst, p.size, Perm_None);
-    if (p.h != INVALID_HANDLE) svcCloseHandle(p.h);
+    if (p.dst) svcUnmapProcessCodeMemory(self(), reinterpret_cast<u64>(p.dst), reinterpret_cast<u64>(p.src), p.size);
     if (p.src) free(p.src);
     p = Piece{};
 }
@@ -69,13 +128,13 @@ void unmapPiece(Piece& p) {
 // (the caller stops: a fastmem gen cannot run without the window).
 extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned char** lc, size_t lcSize, const char** why) {
     virtmemLock();
-    void* w = virtmemFindAslr(kWindow, 0x10000);
+    void* w = virtmemFindAslr(kWindow + kStoreWin, 0x10000);  // RL-NX (Stage 16d): read window + store window
     if (!w) {
         virtmemUnlock();
-        *why = "no free 4 GiB of address space";
+        *why = "no free 8 GiB of address space";
         return false;
     }
-    s_resv = virtmemAddReservation(w, kWindow);
+    s_resv = virtmemAddReservation(w, kWindow + kStoreWin);
     const bool ok = s_resv && mapPiece(s_ram, static_cast<char*>(w) + 0x80000000ull, ramSize) &&
                     mapPiece(s_lc, static_cast<char*>(w) + 0xE0000000ull, lcSize);
     if (!ok) {
@@ -86,18 +145,143 @@ extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned c
         *why = s_err[0] ? s_err : "virtmemAddReservation failed";
         return false;
     }
+    // RL-NX (Stage 14): the uncached view (0xC0000000) is the same bytes as the cached one. Optional: without it those
+    // accesses fault into wrSlow/rdSlow as in Stage 11.
+    const size_t ucLen = s_ram.size < kUncachedLen ? s_ram.size : kUncachedLen;
+    const Result urc = svcMapProcessMemory(static_cast<char*>(w) + kUncached, self(), reinterpret_cast<u64>(s_ram.dst), ucLen);
+    if (R_SUCCEEDED(urc)) s_uncached = static_cast<char*>(w) + kUncached, s_uncachedLen = ucLen;
+    // RL-NX (Stage 16d): the store window. Each piece is optional: one that cannot be mapped leaves its F stores faulting
+    // into wrSlow (correct, slow), and the log line says so.
+    char* const sw = static_cast<char*>(w) + kWindow;
+    unsigned wrc = 0;
+    Result rc = svcMapProcessMemory(sw + 0x80000000ull, self(), reinterpret_cast<u64>(s_ram.dst), s_ram.size);
+    if (R_SUCCEEDED(rc)) s_wRam = sw + 0x80000000ull; else wrc = rc;
+    rc = svcMapProcessMemory(sw + 0xE0000000ull, self(), reinterpret_cast<u64>(s_lc.dst), s_lc.size);
+    if (R_SUCCEEDED(rc)) s_wLc = sw + 0xE0000000ull; else wrc = rc;
+    if (s_uncached) {
+        rc = svcMapProcessMemory(sw + kUncached, self(), reinterpret_cast<u64>(s_ram.dst), s_uncachedLen);
+        if (R_SUCCEEDED(rc)) s_wUncached = sw + kUncached; else wrc = rc;
+    }
     virtmemUnlock();
     std::memset(s_ram.dst, 0, s_ram.size);
     std::memset(s_lc.dst, 0, s_lc.size);
     *ram = static_cast<unsigned char*>(s_ram.dst);
     *lc = static_cast<unsigned char*>(s_lc.dst);
     g_rlFmBase = reinterpret_cast<unsigned long long>(w);
+    std::memset(g_rlFmMap, 0, sizeof g_rlFmMap);
+    markPages(0x80000000ull, s_ram.size, s_wRam ? 3 : 1);  // RL-NX (Stage 16d): bit 1 = also in the store window
+    markPages(0xE0000000ull, s_lc.size, s_wLc ? 3 : 1);
+    if (s_uncached) markPages(kUncached, s_uncachedLen, s_wUncached ? 3 : 1);
+    if (!s_uncached) snprintf(s_err, sizeof s_err, "uncached view not mapped (svcMapProcessMemory rc 0x%x)", urc);
+    else if (wrc) snprintf(s_err, sizeof s_err, "store window incomplete (svcMapProcessMemory rc 0x%x): those stores fault", wrc);
+    *why = s_err;
     return true;
+}
+
+// RL-NX (Stage 14): alias VM page idx (guest 0x7E000000 + idx * 4 KiB) onto frame, an arena page in the window.
+// Called by vm.cpp when its soft TLB fills a page the game maps writable; a page already showing that frame is left.
+// RL-NX (Stage 16c): readOnly = the game maps the page read-only (FM RO ALIAS); it is checksummed (s_vmRoSum).
+// RL-NX (Stage 16h): an unmap the kernel refuses leaves the alias showing the old frame, with no fault to say so: log it
+extern "C" void pc_log_line(const char* fmt, ...);
+unsigned s_unmapFails = 0;
+void unmapChecked(char* dst, void* src) {
+    const Result rc = svcUnmapProcessMemory(dst, self(), reinterpret_cast<u64>(src), 0x1000);
+    if (R_FAILED(rc) && ++s_unmapFails <= 16)
+        pc_log_line("[fastmem] svcUnmapProcessMemory(window +%llX) failed rc 0x%x (failure %u): the alias still shows the old frame",
+                    static_cast<unsigned long long>(dst - win()), rc, s_unmapFails);
+}
+// RL-NX (Stage 16h): VM CHECK (vm.cpp) - the frame VM page idx is aliased onto (null = none) and whether it has a store alias
+extern "C" void* rlnx_fm_vm_frame(unsigned idx, int* storeAlias) {
+    if (!g_rlFmBase || idx >= kVmPages) {
+        *storeAlias = 0;
+        return nullptr;
+    }
+    *storeAlias = s_vmW[idx];
+    return s_vm[idx];
+}
+extern "C" void rlnx_fm_vm_map(unsigned idx, void* frame, int readOnly) {
+    if (!g_rlFmBase || idx >= kVmPages || s_vmErr) return;
+    char* dst = win() + kVmBase + (static_cast<unsigned long long>(idx) << 12);
+    if (s_vm[idx] == frame) {
+        if (!readOnly && s_vmRo[idx]) {  // RL-NX (Stage 16c/d): same frame, now writable: into the store window too
+            roCheck(idx);
+            if (R_SUCCEEDED(svcMapProcessMemory(dst + kStoreWin, self(), reinterpret_cast<u64>(frame), 0x1000))) {
+                s_vmW[idx] = 1;
+                g_rlFmMap[(kVmBase >> 12) + idx] = 3;
+            }
+        }
+        return;
+    }
+    if (s_vm[idx]) {
+        roCheck(idx);  // RL-NX (Stage 16c)
+        if (s_vmW[idx]) unmapChecked(dst + kStoreWin, s_vm[idx]);  // RL-NX (Stage 16d; 16h: checked)
+        s_vmW[idx] = 0;
+        unmapChecked(dst, s_vm[idx]);  // RL-NX (Stage 16h): checked
+        s_vm[idx] = nullptr;
+        g_rlFmMap[(kVmBase >> 12) + idx] = 0;
+        s_vmMapped--;
+    }
+    const Result rc = svcMapProcessMemory(dst, self(), reinterpret_cast<u64>(frame), 0x1000);
+    if (R_FAILED(rc)) {
+        s_vmErr = rc;  // stop trying: the VM then runs through the fault path, as Stage 11 did
+        return;
+    }
+    s_vm[idx] = frame;
+    g_rlFmMap[(kVmBase >> 12) + idx] = 1;
+    s_vmMapped++;
+    s_vmMaps++;
+    // RL-NX (Stage 16d): a writable page goes into the store window as well (a failure only leaves its stores faulting)
+    if (!readOnly && R_SUCCEEDED(svcMapProcessMemory(dst + kStoreWin, self(), reinterpret_cast<u64>(frame), 0x1000))) {
+        s_vmW[idx] = 1;
+        g_rlFmMap[(kVmBase >> 12) + idx] = 3;
+    }
+    if (readOnly) {  // RL-NX (Stage 16c)
+        s_vmRo[idx] = 1;
+        s_vmRoSum[idx] = pageSum(frame);
+        s_vmRoMapped++;
+    }
+}
+extern "C" void rlnx_fm_vm_unmap(unsigned idx) {
+    if (!g_rlFmBase || idx >= kVmPages || !s_vm[idx]) return;
+    roCheck(idx);  // RL-NX (Stage 16c)
+    if (s_vmW[idx])  // RL-NX (Stage 16d): the store window's alias first (16h: checked)
+        unmapChecked(win() + kStoreWin + kVmBase + (static_cast<unsigned long long>(idx) << 12), s_vm[idx]);
+    s_vmW[idx] = 0;
+    unmapChecked(win() + kVmBase + (static_cast<unsigned long long>(idx) << 12), s_vm[idx]);  // RL-NX (Stage 16h): checked
+    s_vm[idx] = nullptr;
+    g_rlFmMap[(kVmBase >> 12) + idx] = 0;
+    s_vmMapped--;
+    s_vmUnmaps++;
+}
+extern "C" void rlnx_fm_vm_unmap_all(void) {
+    if (!s_vmMapped) return;
+    for (unsigned i = 0; i < kVmPages && s_vmMapped; i++) rlnx_fm_vm_unmap(i);
+}
+// "[fastmem]" status: aliased VM pages now, maps and unmaps so far, the first map error (0 = none)
+extern "C" void rlnx_fm_vm_stats(unsigned* mapped, unsigned* maps, unsigned* unmaps, unsigned* err) {
+    *mapped = s_vmMapped;
+    *maps = s_vmMaps;
+    *unmaps = s_vmUnmaps;
+    *err = s_vmErr;
+}
+// RL-NX (Stage 16c): read-only pages aliased now, how many changed while aliased, and the first one (VM page index)
+extern "C" void rlnx_fm_vm_ro_stats(unsigned* mapped, unsigned* changed, unsigned* first) {
+    *mapped = s_vmRoMapped;
+    *changed = s_vmRoChanged;
+    *first = s_vmRoFirst;
 }
 
 // Relaunch (kartpad_exit_to_loader): give the heap pages back before hbloader loads the next NRO.
 extern "C" void rlnx_fastmem_teardown(void) {
     if (!g_rlFmBase) return;
+    rlnx_fm_vm_unmap_all();
+    // RL-NX (Stage 16d): the store window's aliases
+    if (s_wUncached) svcUnmapProcessMemory(s_wUncached, self(), reinterpret_cast<u64>(s_ram.dst), s_uncachedLen);
+    if (s_wLc) svcUnmapProcessMemory(s_wLc, self(), reinterpret_cast<u64>(s_lc.dst), s_lc.size);
+    if (s_wRam) svcUnmapProcessMemory(s_wRam, self(), reinterpret_cast<u64>(s_ram.dst), s_ram.size);
+    s_wUncached = s_wLc = s_wRam = nullptr;
+    if (s_uncached) svcUnmapProcessMemory(s_uncached, self(), reinterpret_cast<u64>(s_ram.dst), s_uncachedLen);
+    s_uncached = nullptr;
     g_rlFmBase = 0;
     unmapPiece(s_lc);
     unmapPiece(s_ram);

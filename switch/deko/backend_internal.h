@@ -146,13 +146,14 @@ inline void idle() {
 
 // GPU memory with a fence for its last recorded use (backend_objects.cpp).
 struct Allocation {
+  std::shared_ptr<const void> resourceLifetime; // RL-NX (Stage79): Includes retired GPU bytes in asset budgets.
   Block mem;
   DkFence fence{};
   bool pending = false;
   uint64_t pendingAfterSubmit = 0;
   ~Allocation() {
     if (mem)
-      block_free_deferred(mem.block);
+      block_free_deferred(mem.block, std::move(resourceLifetime)); // RL-NX:
   }
   bool ready() {
     // Recording SignalFence leaves an empty fence, or the completed fence from
@@ -238,6 +239,10 @@ struct Binding {
 };
 struct Group {
   std::vector<Binding> entries;
+  // RL-NX (Stage103): O(1) direct binding lookup + immutable per-group DkResHandle cache (eliminates 31k linear scans & 10k texture_handle lookups/frame).
+  std::array<Binding *, 32> byBinding{};
+  std::array<DkResHandle, 16> cachedTexHandles{};
+  uint32_t cachedTexMask = 0;
   int refs = 1;
 };
 extern std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;

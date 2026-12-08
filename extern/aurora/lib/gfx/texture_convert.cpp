@@ -10,6 +10,12 @@
 
 #include <tracy/Tracy.hpp>
 
+#ifdef __SWITCH__
+// RL-NX: Switch texture worker ABI. Aurora still owns conversion and upload order.
+extern "C" bool rlnxTexJobsEnabled();
+extern "C" bool rlnxTexJobPair(void (*run)(void*, uint32_t, uint32_t), void* context, uint32_t rows);
+#endif
+
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
 
@@ -185,6 +191,30 @@ concept TextureDecoder = requires(T) {
   { T::decode_texel(std::declval<typename T::Target*>(), std::declval<const typename T::Source*>(), 0u) };
 };
 
+// RL-NX: Each row has disjoint output. Copy the source for the parallel case, then join before upload.
+template <typename Decode>
+static void decodeTextureRows(ArrayRef<uint8_t> data, size_t offset, uint32_t rows, size_t rowBytes,
+                              size_t texels, Decode decode) {
+#ifdef __SWITCH__
+  constexpr size_t kMinTexels = 32768;
+  const size_t bytes = rows * rowBytes;
+  if (rows >= 2 && texels >= kMinTexels && rlnxTexJobsEnabled() &&
+      offset <= data.size() && bytes <= data.size() - offset) {
+    ByteBuffer snapshot{bytes};
+    std::memcpy(snapshot.data(), data.data() + offset, bytes);
+    auto batch = [&](uint32_t begin, uint32_t end) { decode(snapshot.data(), begin, end); };
+    if (rlnxTexJobPair([](void* context, uint32_t begin, uint32_t end) {
+          (*static_cast<decltype(batch)*>(context))(begin, end);
+        }, &batch, rows)) {
+      return;
+    }
+    decode(snapshot.data(), 0, rows);
+    return;
+  }
+#endif
+  decode(data.data() + offset, 0, rows);
+}
+
 template <TextureDecoder T>
 static ByteBuffer DecodeTiled(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
   const size_t texelCount = ComputeMippedTexelCount(width, height, mips);
@@ -193,27 +223,34 @@ static ByteBuffer DecodeTiled(uint32_t width, uint32_t height, uint32_t mips, Ar
   uint32_t w = width;
   uint32_t h = height;
   auto* targetMip = reinterpret_cast<typename T::Target*>(buf.data());
-  const auto* in = reinterpret_cast<const typename T::Source*>(data.data());
+  size_t sourceOffset = 0;  // RL-NX: mip-relative tile rows.
   for (uint32_t mip = 0; mip < mips; ++mip) {
     const uint32_t bwidth = (w + (T::BlockWidth - 1)) / T::BlockWidth;
     const uint32_t bheight = (h + (T::BlockHeight - 1)) / T::BlockHeight;
-    for (uint32_t by = 0; by < bheight; ++by) {
-      const uint32_t baseY = by * T::BlockHeight;
-      const uint32_t numRows = std::min(h - baseY, T::BlockHeight);
-      for (uint32_t bx = 0; bx < bwidth; ++bx) {
-        const uint32_t baseX = bx * T::BlockWidth;
-        for (uint32_t y = 0; y < numRows; ++y) {
-          auto* target = targetMip + (baseY + y) * w + baseX;
-          const auto n = std::min(w - baseX, T::BlockWidth);
-          for (uint32_t x = 0; x < n; ++x) {
-            T::decode_texel(target, in, x);
+    const size_t rowBytes = size_t(bwidth) * T::BlockWidth * T::BlockHeight / T::Frac * sizeof(typename T::Source);
+    // RL-NX: Keep the existing texel kernel and give each batch its own input cursor.
+    decodeTextureRows(data, sourceOffset, bheight, rowBytes, size_t(w) * h,
+                      [&](const uint8_t* source, uint32_t begin, uint32_t end) {
+      auto* in = reinterpret_cast<const typename T::Source*>(source + begin * rowBytes);
+      for (uint32_t by = begin; by < end; ++by) {
+        const uint32_t baseY = by * T::BlockHeight;
+        const uint32_t numRows = std::min(h - baseY, T::BlockHeight);
+        for (uint32_t bx = 0; bx < bwidth; ++bx) {
+          const uint32_t baseX = bx * T::BlockWidth;
+          for (uint32_t y = 0; y < numRows; ++y) {
+            auto* target = targetMip + (baseY + y) * w + baseX;
+            const auto n = std::min(w - baseX, T::BlockWidth);
+            for (uint32_t x = 0; x < n; ++x) {
+              T::decode_texel(target, in, x);
+            }
+            in += T::BlockWidth / T::Frac;
           }
-          in += T::BlockWidth / T::Frac;
+          const uint32_t extraY = T::BlockHeight - numRows;
+          in += T::BlockWidth * extraY / T::Frac;
         }
-        const uint32_t extraY = T::BlockHeight - numRows;
-        in += T::BlockWidth * extraY / T::Frac;
       }
-    }
+    });  // RL-NX:
+    sourceOffset += bheight * rowBytes;
     targetMip += w * h;
     if (w > 1) {
       w /= 2;
@@ -407,35 +444,42 @@ static ByteBuffer BuildRGBA8FromGCN(uint32_t width, uint32_t height, uint32_t mi
   uint32_t w = width;
   uint32_t h = height;
   auto* targetMip = reinterpret_cast<RGBA8*>(buf.data());
-  const uint8_t* in = data.data();
+  size_t sourceOffset = 0;  // RL-NX: mip-relative tile rows.
   for (uint32_t mip = 0; mip < mips; ++mip) {
     const uint32_t bwidth = (w + 3) / 4;
     const uint32_t bheight = (h + 3) / 4;
-    for (uint32_t by = 0; by < bheight; ++by) {
-      const uint32_t baseY = by * 4;
-      const uint32_t numRows = std::min(h - baseY, 4u);
-      for (uint32_t bx = 0; bx < bwidth; ++bx) {
-        const uint32_t baseX = bx * 4;
-        const uint32_t numCols = std::min(w - baseX, 4u);
-        for (uint32_t c = 0; c < 2; ++c) {
-          for (uint32_t y = 0; y < 4; ++y) {
-            if (y < numRows) {
-              RGBA8* target = targetMip + (baseY + y) * w + baseX;
-              for (uint32_t x = 0; x < numCols; ++x) {
-                if (c != 0) {
-                  target[x].g = in[x * 2];
-                  target[x].b = in[x * 2 + 1];
-                } else {
-                  target[x].a = in[x * 2];
-                  target[x].r = in[x * 2 + 1];
+    const size_t rowBytes = size_t(bwidth) * 64;
+    // RL-NX: One GX RGBA8 tile carries both channel planes.
+    decodeTextureRows(data, sourceOffset, bheight, rowBytes, size_t(w) * h,
+                      [&](const uint8_t* source, uint32_t begin, uint32_t end) {
+      const uint8_t* in = source + begin * rowBytes;
+      for (uint32_t by = begin; by < end; ++by) {
+        const uint32_t baseY = by * 4;
+        const uint32_t numRows = std::min(h - baseY, 4u);
+        for (uint32_t bx = 0; bx < bwidth; ++bx) {
+          const uint32_t baseX = bx * 4;
+          const uint32_t numCols = std::min(w - baseX, 4u);
+          for (uint32_t c = 0; c < 2; ++c) {
+            for (uint32_t y = 0; y < 4; ++y) {
+              if (y < numRows) {
+                RGBA8* target = targetMip + (baseY + y) * w + baseX;
+                for (uint32_t x = 0; x < numCols; ++x) {
+                  if (c != 0) {
+                    target[x].g = in[x * 2];
+                    target[x].b = in[x * 2 + 1];
+                  } else {
+                    target[x].a = in[x * 2];
+                    target[x].r = in[x * 2 + 1];
+                  }
                 }
               }
+              in += 8;
             }
-            in += 8;
           }
         }
       }
-    }
+    });  // RL-NX:
+    sourceOffset += bheight * rowBytes;
     targetMip += w * h;
     if (w > 1) {
       w /= 2;
@@ -455,70 +499,77 @@ static ByteBuffer BuildRGBA8FromCMPR(uint32_t width, uint32_t height, uint32_t m
   uint32_t h = height;
   uint32_t w = width;
   uint8_t* dst = buf.data();
-  const uint8_t* src = data.data();
+  size_t sourceOffset = 0;  // RL-NX: mip-relative CMPR macroblock rows.
   for (uint32_t mip = 0; mip < mips; ++mip) {
-    for (uint32_t yy = 0; yy < h; yy += 8) {
-      for (uint32_t xx = 0; xx < w; xx += 8) {
-        for (uint32_t yb = 0; yb < 8; yb += 4) {
-          for (uint32_t xb = 0; xb < 8; xb += 4) {
-            // CMPR difference: Big-endian color1/2
-            const uint16_t color1 = bswap(*reinterpret_cast<const uint16_t*>(src));
-            const uint16_t color2 = bswap(*reinterpret_cast<const uint16_t*>(src + 2));
-            src += 4;
+    const uint32_t rows = (h + 7) / 8;
+    const size_t rowBytes = size_t((w + 7) / 8) * 32;
+    decodeTextureRows(data, sourceOffset, rows, rowBytes, size_t(w) * h,
+                      [&](const uint8_t* source, uint32_t begin, uint32_t end) {
+      const uint8_t* src = source + begin * rowBytes;
+      for (uint32_t yy = begin * 8; yy < end * 8; yy += 8) {
+        for (uint32_t xx = 0; xx < w; xx += 8) {
+          for (uint32_t yb = 0; yb < 8; yb += 4) {
+            for (uint32_t xb = 0; xb < 8; xb += 4) {
+              // CMPR difference: Big-endian color1/2
+              const uint16_t color1 = bswap(*reinterpret_cast<const uint16_t*>(src));
+              const uint16_t color2 = bswap(*reinterpret_cast<const uint16_t*>(src + 2));
+              src += 4;
 
-            // Fill in first two colors in color table.
-            std::array<uint8_t, 16> color_table{};
+              // Fill in first two colors in color table.
+              std::array<uint8_t, 16> color_table{};
 
-            color_table[0] = ExpandTo8<5>(static_cast<uint8_t>((color1 >> 11) & 0x1F));
-            color_table[1] = ExpandTo8<6>(static_cast<uint8_t>((color1 >> 5) & 0x3F));
-            color_table[2] = ExpandTo8<5>(static_cast<uint8_t>(color1 & 0x1F));
-            color_table[3] = 0xFF;
+              color_table[0] = ExpandTo8<5>(static_cast<uint8_t>((color1 >> 11) & 0x1F));
+              color_table[1] = ExpandTo8<6>(static_cast<uint8_t>((color1 >> 5) & 0x3F));
+              color_table[2] = ExpandTo8<5>(static_cast<uint8_t>(color1 & 0x1F));
+              color_table[3] = 0xFF;
 
-            color_table[4] = ExpandTo8<5>(static_cast<uint8_t>((color2 >> 11) & 0x1F));
-            color_table[5] = ExpandTo8<6>(static_cast<uint8_t>((color2 >> 5) & 0x3F));
-            color_table[6] = ExpandTo8<5>(static_cast<uint8_t>(color2 & 0x1F));
-            color_table[7] = 0xFF;
-            if (color1 > color2) {
-              // Predict gradients.
-              color_table[8] = S3TCBlend(color_table[4], color_table[0]);
-              color_table[9] = S3TCBlend(color_table[5], color_table[1]);
-              color_table[10] = S3TCBlend(color_table[6], color_table[2]);
-              color_table[11] = 0xFF;
+              color_table[4] = ExpandTo8<5>(static_cast<uint8_t>((color2 >> 11) & 0x1F));
+              color_table[5] = ExpandTo8<6>(static_cast<uint8_t>((color2 >> 5) & 0x3F));
+              color_table[6] = ExpandTo8<5>(static_cast<uint8_t>(color2 & 0x1F));
+              color_table[7] = 0xFF;
+              if (color1 > color2) {
+                // Predict gradients.
+                color_table[8] = S3TCBlend(color_table[4], color_table[0]);
+                color_table[9] = S3TCBlend(color_table[5], color_table[1]);
+                color_table[10] = S3TCBlend(color_table[6], color_table[2]);
+                color_table[11] = 0xFF;
 
-              color_table[12] = S3TCBlend(color_table[0], color_table[4]);
-              color_table[13] = S3TCBlend(color_table[1], color_table[5]);
-              color_table[14] = S3TCBlend(color_table[2], color_table[6]);
-              color_table[15] = 0xFF;
-            } else {
-              color_table[8] = HalfBlend(color_table[0], color_table[4]);
-              color_table[9] = HalfBlend(color_table[1], color_table[5]);
-              color_table[10] = HalfBlend(color_table[2], color_table[6]);
-              color_table[11] = 0xFF;
+                color_table[12] = S3TCBlend(color_table[0], color_table[4]);
+                color_table[13] = S3TCBlend(color_table[1], color_table[5]);
+                color_table[14] = S3TCBlend(color_table[2], color_table[6]);
+                color_table[15] = 0xFF;
+              } else {
+                color_table[8] = HalfBlend(color_table[0], color_table[4]);
+                color_table[9] = HalfBlend(color_table[1], color_table[5]);
+                color_table[10] = HalfBlend(color_table[2], color_table[6]);
+                color_table[11] = 0xFF;
 
-              // CMPR difference: GX fills with an alpha 0 midway point here.
-              color_table[12] = color_table[8];
-              color_table[13] = color_table[9];
-              color_table[14] = color_table[10];
-              color_table[15] = 0;
-            }
-
-            for (uint32_t y = 0; y < 4; ++y) {
-              uint8_t bits = src[y];
-              for (uint32_t x = 0; x < 4; ++x) {
-                if (xx + xb + x >= w || yy + yb + y >= h) {
-                  continue;
-                }
-                uint8_t* dstOffs = dst + ((yy + yb + y) * w + (xx + xb + x)) * 4;
-                const uint8_t* colorTableOffs = &color_table[static_cast<size_t>((bits >> 6) & 3) * 4];
-                memcpy(dstOffs, colorTableOffs, 4);
-                bits <<= 2;
+                // CMPR difference: GX fills with an alpha 0 midway point here.
+                color_table[12] = color_table[8];
+                color_table[13] = color_table[9];
+                color_table[14] = color_table[10];
+                color_table[15] = 0;
               }
+
+              for (uint32_t y = 0; y < 4; ++y) {
+                uint8_t bits = src[y];
+                for (uint32_t x = 0; x < 4; ++x) {
+                  if (xx + xb + x >= w || yy + yb + y >= h) {
+                    continue;
+                  }
+                  uint8_t* dstOffs = dst + ((yy + yb + y) * w + (xx + xb + x)) * 4;
+                  const uint8_t* colorTableOffs = &color_table[static_cast<size_t>((bits >> 6) & 3) * 4];
+                  memcpy(dstOffs, colorTableOffs, 4);
+                  bits <<= 2;
+                }
+              }
+              src += 4;
             }
-            src += 4;
           }
         }
       }
-    }
+    });  // RL-NX:
+    sourceOffset += rows * rowBytes;
     dst += w * h * 4;
     if (w > 1) {
       w /= 2;

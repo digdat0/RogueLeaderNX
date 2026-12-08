@@ -22,6 +22,9 @@ void menuEvent(const void* sdlEvent);  // every SDL event (opens/closes the menu
 // as R2_STATS=1 without the restart.
 void setStatsEnabled(bool on);
 // RL-NX (9.53): the - menu's GX THREAD row - GX commands decoded on the bridge worker (gx_bridge.cpp)
+// RL-NX: Stage 63 independently switchable common BP dispatch.
+void setBridgeBpFast(bool on);
+bool bridgeBpFastOn();
 void setBridgeThread(bool on);
 bool bridgeThreadOn();
 // RL-NX (9.57): the - menu's GP THREAD row - the CP stream split on the bridge worker, PE events asynchronous

@@ -1,3 +1,6 @@
+#include "../../../extern/aurora/lib/gx/decoded_stream.hpp" // RL-NX: Stage 67.
+extern "C" int rlnxGxTranslatorActive(); // RL-NX: Stage71 retains producer snapshot lengths.
+extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67 independent control.
 // GX FIFOs: write-gather pipe -> PI FIFO in memory -> command processor.
 //
 // As on the console, everything the CPU writes to the gather pipe (0xCC008000) lands in the
@@ -7,6 +10,10 @@
 // recorded by pointing the PI FIFO at a buffer with the link off, and executed later through
 // CALL_DL. The GPU is infinitely fast here: commands run as soon as they are complete.
 #include "gx_fifo.h"
+#include "../../../extern/aurora/lib/gx/compiled_mesh.hpp" // RL-NX: Stage75 high-level mesh cache.
+#ifdef __SWITCH__
+#include "../gfx/bridge_timing.h"  // RL-NX: count display-list work on the bridge worker.
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +151,30 @@ size_t cmdLength(const u8* p, size_t avail, const VtxState& v = s_vtx) {
     }
 }
 
+// RL-NX (Stage100): inline fast command-length helper for Core 1 walkBufDecoded/walkDlDecoded.
+inline size_t cmdLengthFast(const u8* p, size_t avail, const VtxState& v) {
+    const u8 op = p[0];
+    if (op == 0x61) return 5;
+    if (op == 0x08) return 6;
+    if (op >= 0x80 && op < 0xC0) {
+        if (avail < 3) return 0;
+        const u32 f = op & 7;
+        if (v.vsOk & (1u << f)) [[likely]] {
+            const u32 vs = v.vs[f];
+            if (vs) [[likely]] return 3 + size_t(be16(p + 1)) * vs;
+        }
+        return cmdLength(p, avail, v);
+    }
+    if (op == 0x10) {
+        if (avail < 5) return 0;
+        return 5 + 4 * size_t((be32(p + 1) >> 16) + 1);
+    }
+    if (op == 0x00 || op == 0x48) return 1;
+    if (op == 0x40) return 9;
+    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) return 5;
+    return 1;
+}
+
 void runDisplayList(u32 addr, u32 size, int depth);
 
 // RL-NX (9.57): a CP register write (opcode 0x08) as it affects command lengths
@@ -161,7 +192,7 @@ struct Recent {  // last commands, for desync reports
     bool dl = false;
     u8 bytes[12] = {};
 };
-Recent s_recent[48];
+Recent s_recent[64]; // RL-NX (Stage99B): power-of-2 ring eliminates % 48 division per command.
 u32 s_recentPos = 0;
 
 int s_cmdLog = 0;     // R2_FIFO_LOG=2: every command (first 16 bytes) once the GP FIFO has moved
@@ -232,9 +263,42 @@ u32 cpLagRp() {
     return s_cpRpVis;
 }
 GxChunkSink s_chunkSink = nullptr;
+GxDecodedSink s_decodedSink = nullptr; // RL-NX: Stage 67 producer-sized snapshots.
 GxChunkSink s_dlSink = nullptr;  // a called display list's bytes, copied when the game thread walks the call
+rlnx::gxmesh::Cache s_meshCache; // RL-NX: Stage75 producer-owned admission and mutation checks.
+void(*s_meshQueue)(rlnx::gxmesh::Mesh*)=nullptr;
+bool(*s_meshExecute)(rlnx::gxmesh::Mesh*)=nullptr;
+bool(*s_meshCanAccept)(u8)=nullptr; // RL-NX (Stage104): cheap precondition check before cache admission.
 VtxState s_vtxWalk;              // game thread: the walker's vertex state
 std::vector<u8> s_walkCmd;       // game thread: a command cut by the end of a chunk (the walker's s_cmd)
+size_t s_walkHead = 0;           // RL-NX (Stage100): read cursor in s_walkCmd to avoid per-burst erase memmove.
+// RL-NX (Stage101): Fixed raw byte buffer avoids std::vector::resize() zero-initialization (0.51 ms/frame on Core 1).
+constexpr size_t kDecPayCap = 32768;
+u8 s_decPayBuf[kDecPayCap];
+size_t s_decPayLen = 0;
+std::vector<u32> s_decLens(1, 0u);
+inline void walkCmdCompact() {
+    if (s_walkHead) {
+        if (s_walkHead >= s_walkCmd.size()) s_walkCmd.clear();
+        else s_walkCmd.erase(s_walkCmd.begin(), s_walkCmd.begin() + ptrdiff_t(s_walkHead));
+        s_walkHead = 0;
+    }
+}
+inline void flushDecodedLocal() {
+    if (s_decLens.size() <= 1) return;
+    s_decLens[0] = u32(s_decLens.size() - 1);
+    if (s_decodedSink) s_decodedSink(s_decPayBuf, u32(s_decPayLen), s_decLens.data(), u32(s_decLens.size() * 4));
+    s_decPayLen = 0;
+    s_decLens.resize(1);
+}
+// RL-NX (Stage102B): Immediate raw FIFO push (no local buffering that could trap BP 0x45 GXSetDrawDone).
+inline void flushRawLocal() {}
+inline void pushRawLocal(const u8* p, size_t n, u32 rpAfter) {
+    if (s_chunkSink) {
+        s_chunkSink(p, u32(n));
+        if (cpLagActive()) cpLagPush(rpAfter);
+    }
+}
 void (*s_gpKickHook)() = nullptr;
 void (*s_gpDrainAll)() = nullptr;
 void (*s_gpFence)() = nullptr;
@@ -260,7 +324,7 @@ void gpFinish() {
 void execute(const u8* p, size_t len, int depth) {
     const u8 op = p[0];
     bool known = true;
-    if (s_cmdLog >= 2 && s_gpFifoSets >= 2 && op != 0x00) {
+    if (s_cmdLog >= 2 && s_gpFifoSets >= 2 && op != 0x00) [[unlikely]] {
         char hexb[64] = {};
         for (size_t k = 0; k < len && k < 16; k++) snprintf(hexb + 3 * k, 4, "%02X ", p[k]);
         logf("cmd", "%s%s(len %zu)", depth ? "DL " : "", hexb, len);
@@ -303,8 +367,8 @@ void execute(const u8* p, size_t len, int depth) {
             known = false;
             if (s_stats.unknown++ < 16) {
                 logf("gx", "unknown FIFO opcode %02X (%s); last commands, oldest first:", op, depth ? "display list" : "FIFO");
-                for (u32 i = 0; i < 48; i++) {
-                    const Recent& r = s_recent[(s_recentPos + i) % 48];
+                for (u32 i = 0; i < 64; i++) {
+                    const Recent& r = s_recent[(s_recentPos + i) & 63];
                     if (!r.len) continue;
                     char hexb[64] = {};
                     for (u32 k = 0; k < r.len && k < 12; k++) snprintf(hexb + 3 * k, 4, "%02X ", r.bytes[k]);
@@ -315,10 +379,14 @@ void execute(const u8* p, size_t len, int depth) {
         }
     }
     {
-        Recent& r = s_recent[s_recentPos++ % 48];
+        // RL-NX (Stage99B): power-of-2 mask + inline copy avoids % 48 and out-of-line memcpy on ~35k cmds/frame.
+        Recent& r = s_recent[s_recentPos++ & 63];
         r.len = u32(len);
         r.dl = depth != 0;
-        memcpy(r.bytes, p, len < 12 ? len : 12);
+        // RL-NX (Stage101): fast word copy for s_recent (4B/8B/12B) instead of byte loop.
+        if (len >= 12) { memcpy(r.bytes, p, 12); }
+        else if (len >= 5) { memcpy(r.bytes, p, 5); for (size_t k = 5; k < len; ++k) r.bytes[k] = p[k]; }
+        else { for (size_t k = 0; k < len; ++k) r.bytes[k] = p[k]; }
     }
     // The renderer gets every command, display list contents inline (not the CALL_DL).
     if (s_sink && op != 0x40 && known) s_sink(p, u32(len));
@@ -326,15 +394,80 @@ void execute(const u8* p, size_t len, int depth) {
 
 // Commands in a display list run with the current CP state.
 void runDisplayList(u32 addr, u32 size, int depth) {
+#ifdef __SWITCH__
+    gfx::BridgeWorkScope timing(gfx::BridgeWork::DisplayList);  // RL-NX: raw CP list on the bridge worker.
+#endif
     const u8* base = physPtr(addr, size);
     if (!base) {
         logf("gx", "display list outside memory: %08X size %X", addr, size);
         return;
     }
     size_t pos = 0;
+    size_t meshSkipUntil = 0; // RL-NX (Stage104): skip failed mesh run without O(K^2) suffix re-admission.
     while (pos < size) {
-        const size_t len = cmdLength(base + pos, size - pos);
+        // RL-NX (Stage102/104): GX MESHES acceleration on Core 2 in R2_GP_RAW=1 mode.
+        if (pos >= meshSkipUntil && s_gpRaw && s_meshExecute && rlnxGxMeshesOn() && rlnxGxTranslatorActive() && !g_oracleIo && !RT_WATCHING() &&
+            !g_trace && !s_log && !s_cmdLog && base[pos] >= 0x80 && base[pos] < 0xA8 &&
+            (!s_meshCanAccept || s_meshCanAccept(base[pos]))) {
+            rlnx::gxmesh::Key key{};
+            key.address = addr + u32(pos);
+            key.cp[0] = s_vtx.vcdLo;
+            key.cp[1] = s_vtx.vcdHi;
+            std::array<u32, 8> strides{};
+            const u32 f = base[pos] & 7;
+            key.cp[2 + f * 3] = s_vtx.vatA[f];
+            key.cp[3 + f * 3] = s_vtx.vatB[f];
+            key.cp[4 + f * 3] = s_vtx.vatC[f];
+            if (!(s_vtx.vsOk & (1u << f))) {
+                s_vtx.vs[f] = vertexSize(f, s_vtx);
+                s_vtx.vsOk |= u8(1u << f);
+            }
+            strides[f] = s_vtx.vs[f];
+            if (auto* mesh = s_meshCache.find_or_admit(key, {base + pos, size - pos}, strides)) {
+                if (s_meshExecute(mesh)) {
+                    s_stats.draws += mesh->draws.size();
+                    for (const auto& d : mesh->draws) s_stats.vertices += d.vertices;
+                    pos += mesh->original.size();
+                    continue;
+                }
+                rlnx::gxmesh::counters[5].fetch_add(1, std::memory_order_relaxed);
+                meshSkipUntil = pos + mesh->original.size();
+            }
+        }
+        // RL-NX (Stage103): fast-path Core 2 display-list commands without s_recent copy or NOP dispatch.
+        const u8 op = base[pos];
+        if (op == 0x00) { pos++; continue; }
+        const size_t len = cmdLengthFast(base + pos, size - pos, s_vtx);
         if (!len || pos + len > size) break;
+        if (!s_cmdLog && !s_log && s_sink) [[likely]] {
+            if (op >= 0x80 && op < 0xC0) {
+                s_stats.draws++;
+                s_stats.vertices += be16(base + pos + 1);
+                s_sink(base + pos, u32(len));
+                pos += len;
+                continue;
+            }
+            if (op == 0x61) {
+                const u8 reg = base[pos + 1];
+                if (reg != 0x45 && reg != 0x47 && reg != 0x48) [[likely]] {
+                    s_stats.bp++;
+                    s_sink(base + pos, 5u);
+                    pos += 5;
+                    continue;
+                }
+            } else if (op == 0x10) {
+                s_stats.xf++;
+                s_sink(base + pos, u32(len));
+                pos += len;
+                continue;
+            } else if (op == 0x08) {
+                s_stats.cp++;
+                cpVtxWrite(s_vtx, base[pos + 1], be32(base + pos + 2));
+                s_sink(base + pos, 6u);
+                pos += 6;
+                continue;
+            }
+        }
         execute(base + pos, len, depth);
         pos += len;
     }
@@ -368,22 +501,53 @@ void cpUpdateIrq() {
 // in s_cmd, and the chunks after it join it there until it completes. The read pointer moves before
 // the commands run, as it did when they ran after cpRun's loop.
 // RL-NX (9.57): moved out of cpRun so the GP thread (gxGpParse) runs the same splitter.
+// RL-NX (Stage103): inline fast dispatch for Core 2 parseChunk (skips 0x00 burst-pad NOPs and s_recent copies).
+inline void execFast(const u8* p, size_t len) {
+    const u8 op = p[0];
+    if (!s_cmdLog && !s_log && s_sink) [[likely]] {
+        if (op == 0x61) {
+            const u8 reg = p[1];
+            if (reg != 0x45 && reg != 0x47 && reg != 0x48) [[likely]] {
+                s_stats.bp++;
+                s_sink(p, 5u);
+                return;
+            }
+        } else if (op == 0x10) {
+            s_stats.xf++;
+            s_sink(p, u32(len));
+            return;
+        } else if (op == 0x08) {
+            s_stats.cp++;
+            cpVtxWrite(s_vtx, p[1], be32(p + 2));
+            s_sink(p, 6u);
+            return;
+        } else if (op >= 0x80 && op < 0xC0) {
+            s_stats.draws++;
+            s_stats.vertices += be16(p + 1);
+            s_sink(p, u32(len));
+            return;
+        }
+    }
+    execute(p, len, 0);
+}
 void parseChunk(const u8* src, size_t n) {
     size_t pos = 0;
     if (s_cmd.empty()) {
         while (pos < n) {
-            const size_t len = cmdLength(src + pos, n - pos);
+            if (src[pos] == 0x00) { pos++; continue; }
+            const size_t len = cmdLengthFast(src + pos, n - pos, s_vtx);
             if (!len || pos + len > n) break;
-            execute(src + pos, len, 0);
+            execFast(src + pos, len);
             pos += len;
         }
         if (pos < n) s_cmd.assign(src + pos, src + n);
     } else {
         s_cmd.insert(s_cmd.end(), src, src + n);
         while (pos < s_cmd.size()) {
-            const size_t len = cmdLength(&s_cmd[pos], s_cmd.size() - pos);
+            if (s_cmd[pos] == 0x00) { pos++; continue; }
+            const size_t len = cmdLengthFast(&s_cmd[pos], s_cmd.size() - pos, s_vtx);
             if (!len || pos + len > s_cmd.size()) break;
-            execute(&s_cmd[pos], len, 0);
+            execFast(&s_cmd[pos], len);
             pos += len;
         }
         if (pos) s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(pos));
@@ -396,6 +560,79 @@ void parseChunk(const u8* src, size_t n) {
 // as soon as the GP's read pointer has passed the call, which it does here at once, long before the worker runs it
 // (the first GP-thread build read the lists late and lost the stream: a rewritten list's vertex formats sized the
 // draws after it wrongly, "unknown FIFO opcode E3" at 92 s in the Ryujinx attract).
+// RL-NX: Stage 67 reuse the producer's sizes; the bridge never sizes these commands again.
+// DL payloads are copied while walking, before the producer can rewrite their CP formats/data.
+// RL-NX: Stage 67 metadata-only scratch. One payload copy, directly into the worker ring.
+void decodedSpan(const u8* p,u32 bytes,std::vector<u32>& lengths,u32 flags) {
+    if(lengths.size()>1 || (flags&rlnx::gxdecode::DlEntry)) {
+        lengths[0]=u32(lengths.size()-1)|flags;
+        s_decodedSink(p,bytes,lengths.data(),u32(lengths.size()*4));
+    }
+    lengths.resize(1);
+}
+void walkDlDecoded(u32 addr,u32 size) {
+    const u8* base=physPtr(addr,size);
+    if(!base){logf("gx","display list outside memory: %08X size %X",addr,size);return;}
+    static std::vector<u32> lengths(1);
+    size_t pos=0,start=0;u32 flags=rlnx::gxdecode::DlDepth|rlnx::gxdecode::DlEntry;
+    while(pos<size) {
+        // RL-NX: Stage75 replace a whole geometry run with one leased mesh job. CP state is unchanged
+        // by admitted runs; material/register/copy/token commands still run in their original order.
+        if(s_meshQueue&&rlnxGxMeshesOn()&&rlnxGxTranslatorActive()&&!g_oracleIo&&!RT_WATCHING()&&!g_trace&&!s_log&&!s_cmdLog&&base[pos]>=0x80&&base[pos]<0xa8){
+            rlnx::gxmesh::Key key{};key.address=addr+u32(pos);key.cp[0]=s_vtxWalk.vcdLo;key.cp[1]=s_vtxWalk.vcdHi;
+            // RL-NX: Runs stop at format changes. Reuse the existing size cache for this format only;
+            // do not recompute eight vertex layouts on every mesh-cache lookup.
+            std::array<u32,8> strides{};const u32 f=base[pos]&7;
+            key.cp[2+f*3]=s_vtxWalk.vatA[f];key.cp[3+f*3]=s_vtxWalk.vatB[f];key.cp[4+f*3]=s_vtxWalk.vatC[f];
+            if(!(s_vtxWalk.vsOk&(1u<<f))){s_vtxWalk.vs[f]=vertexSize(f,s_vtxWalk);s_vtxWalk.vsOk|=u8(1u<<f);}
+            strides[f]=s_vtxWalk.vs[f];
+            if(auto* mesh=s_meshCache.find_or_admit(key,{base+pos,size-pos},strides)){
+                decodedSpan(base+start,u32(pos-start),lengths,flags);flags=rlnx::gxdecode::DlDepth;
+                s_meshQueue(mesh);pos+=mesh->original.size();start=pos;continue;
+            }
+        }
+        const size_t len=cmdLengthFast(base+pos,size-pos,s_vtxWalk);
+        if(!len||len>size-pos)break;
+        if(base[pos]==0x08)cpVtxWrite(s_vtxWalk,base[pos+1],be32(base+pos+2));
+        lengths.push_back(u32(len));pos+=len;
+        if(pos-start>=65536 || lengths.size()>=4097) {
+            decodedSpan(base+start,u32(pos-start),lengths,flags);start=pos;flags=rlnx::gxdecode::DlDepth;
+        }
+    }
+    decodedSpan(base+start,u32(pos-start),lengths,flags);
+}
+size_t walkBufDecoded(const u8* p,size_t n) {
+    // RL-NX (Stage101): coalesce immediate commands into raw s_decPayBuf without vector::resize zero-fill.
+    if (s_decLens.capacity() < 4098) s_decLens.reserve(4098);
+    size_t pos=0;
+    while(pos<n) {
+        const size_t len=cmdLengthFast(p+pos,n-pos,s_vtxWalk);
+        if(!len||len>n-pos)break;
+        const u8 op=p[pos];
+        if(op==0x08)cpVtxWrite(s_vtxWalk,p[pos+1],be32(p+pos+2));
+        if(op==0x40) {
+            flushDecodedLocal();
+            walkDlDecoded(be32(p+pos+1),be32(p+pos+5));
+            pos+=len;
+        } else if (len > kDecPayCap) {
+            flushDecodedLocal();
+            u32 meta[2] = {1u, u32(len)};
+            if (s_decodedSink) s_decodedSink(p+pos, u32(len), meta, 8u);
+            pos+=len;
+        } else {
+            if(s_decPayLen+len>16384 || s_decLens.size()>=4097) flushDecodedLocal();
+            memcpy(s_decPayBuf+s_decPayLen,p+pos,len);
+            s_decPayLen+=len;
+            s_decLens.push_back(u32(len));
+            if(op==0x61) {
+                const u8 reg=p[pos+1];
+                if(reg==0x45 || reg==0x47 || reg==0x48) flushDecodedLocal();
+            }
+            pos+=len;
+        }
+    }
+    return pos;
+}
 void walkDl(u32 addr, u32 size) {
     const u8* base = physPtr(addr, size);
     if (!base) {
@@ -412,6 +649,7 @@ void walkDl(u32 addr, u32 size) {
     s_dlSink(base, size);
 }
 size_t walkBuf(const u8* p, size_t n) {
+    if (s_decodedSink && (rlnxGxTranslatorActive() || rlnxGxDecodedOn())) return walkBufDecoded(p,n); // RL-NX: Stage 67.
     size_t pos = 0, start = 0;
     while (pos < n) {
         const size_t len = cmdLength(p + pos, n - pos, s_vtxWalk);
@@ -430,13 +668,24 @@ size_t walkBuf(const u8* p, size_t n) {
     return pos;
 }
 void gpWalk(const u8* src, size_t n) {
-    if (s_walkCmd.empty()) {
+    if (s_walkHead == s_walkCmd.size()) {
         const size_t pos = walkBuf(src, n);
-        if (pos < n) s_walkCmd.assign(src + pos, src + n);
+        if (pos < n) {
+            s_walkCmd.assign(src + pos, src + n);
+            s_walkHead = 0;
+        }
     } else {
         s_walkCmd.insert(s_walkCmd.end(), src, src + n);
-        const size_t pos = walkBuf(s_walkCmd.data(), s_walkCmd.size());
-        if (pos) s_walkCmd.erase(s_walkCmd.begin(), s_walkCmd.begin() + ptrdiff_t(pos));
+        const size_t avail = s_walkCmd.size() - s_walkHead;
+        const size_t pos = walkBuf(s_walkCmd.data() + s_walkHead, avail);
+        s_walkHead += pos;
+        if (s_walkHead == s_walkCmd.size()) {
+            s_walkCmd.clear();
+            s_walkHead = 0;
+        } else if (s_walkHead >= 4096) {
+            s_walkCmd.erase(s_walkCmd.begin(), s_walkCmd.begin() + ptrdiff_t(s_walkHead));
+            s_walkHead = 0;
+        }
     }
 }
 
@@ -449,6 +698,8 @@ void cpRun() {
     int guard = 0;
     while (s_cpRp != s_cpWp && guard++ < 1000000) {
         if ((s_cpCr & CR_BP) && s_cpRp == s_cpBp) {
+            flushDecodedLocal(); // RL-NX (Stage100)
+            flushRawLocal();     // RL-NX (Stage102)
             if (!s_bpHit) {
                 s_bpHit = true;
                 cpUpdateIrq();
@@ -471,8 +722,7 @@ void cpRun() {
         // read pointer has moved already, as it has for parseChunk.
         if (s_gpAsync) {
             if (s_gpRaw) {
-                s_chunkSink(src, n);  // RL-NX (Stage 6): the worker splits (gxGpParse -> parseChunk)
-                if (cpLagActive()) cpLagPush(s_cpRp);  // RL-NX (Stage 11): CP LAG
+                pushRawLocal(src, n, s_cpRp);  // RL-NX (Stage102): 4 KiB coalesced raw FIFO push
             } else gpWalk(src, n);
             continue;
         }
@@ -527,6 +777,9 @@ void gxGpSetAsync(bool on) {
     // The worker is idle: hand the partial command and the vertex state over to the thread that splits next.
     // RL-NX (Stage 6): in raw mode the worker splits with s_cmd/s_vtx, the same state the game thread uses with the
     // GP thread off, so nothing moves.
+    flushDecodedLocal(); // RL-NX (Stage100)
+    flushRawLocal();     // RL-NX (Stage102)
+    walkCmdCompact();
     cpLagClear();  // RL-NX (Stage 11): the worker is idle, nothing pending
     if (s_gpRaw) {
     } else if (on) {
@@ -545,6 +798,9 @@ bool gxGpAsync() { return s_gpAsync; }
 void gxSetGpDrain(void (*drain)()) { s_gpDrainBridge = drain; }
 void gxGpSetRaw(bool on) {
     if (on == s_gpRaw) return;
+    flushDecodedLocal(); // RL-NX (Stage100)
+    flushRawLocal();     // RL-NX (Stage102)
+    walkCmdCompact();
     cpLagClear();  // RL-NX (Stage 11): switched with the worker drained: nothing pending
     if (s_gpAsync) {
         gxGpPoll();
@@ -581,6 +837,9 @@ void gxGpParse(const u8* p, u32 n) {
 }
 // RL-NX (9.57): a display list the walker copied (execute's CALL_DL case, on the copy)
 void gxGpParseDl(const u8* p, u32 n) {
+#ifdef __SWITCH__
+    gfx::BridgeWorkScope timing(gfx::BridgeWork::DisplayList);  // RL-NX: queued expanded list.
+#endif
     s_gpParsing = true;
     s_stats.dl++;
     size_t pos = 0;
@@ -591,6 +850,39 @@ void gxGpParseDl(const u8* p, u32 n) {
         pos += len;
     }
     s_gpParsing = false;
+}
+// RL-NX: Stage 67 no cmdLength/partial-buffer pass on this worker path. execute retains
+// CP state, recent-command diagnostics, PE fences/events and the existing renderer sink.
+// RL-NX: Stage 67 execution marker distinguishes actual use from merely selecting the row.
+void gxGpDecoded(const u8* p,u32 n) {
+    static u64 batches=0;
+    if(++batches==1)logf("gx-decoded","GX DECODED producer snapshots executed: no worker cmdLength pass");
+    s_gpParsing=true;
+    const bool ok=rlnx::gxdecode::visit({p,n},[](const u8* cmd,u32 len,bool dl){execute(cmd,len,dl?1:0);},[]{++s_stats.dl;});
+    s_gpParsing=false;
+    if(!ok)fatal("invalid decoded GP snapshot");
+}
+void gxSetDecodedSink(GxDecodedSink sink) { s_decodedSink=sink; }
+void gxFlushDecoded() { flushDecodedLocal(); } // RL-NX (Stage100)
+// RL-NX: Stage75 geometry has no CP/PE commands. Unsupported draw policies replay immutable original draws.
+// RL-NX: Stage75 live-safe admission switch; queued immutable leases always complete in order.
+extern "C" void rlnxGxMeshesSet(int on){rlnx::gxmesh::enabled.store(on!=0,std::memory_order_relaxed);logf("gx-mesh","GX MESHES %s (R2_GX_MESHES / - menu GX MESHES)",on?"on":"off");}
+extern "C" int rlnxGxMeshesOn(){return rlnx::gxmesh::enabled.load(std::memory_order_relaxed);}
+extern "C" void rlnxGxMeshesTotals(uint64_t* out){for(unsigned i=0;i<9;++i)out[i]=rlnx::gxmesh::counters[i].load(std::memory_order_relaxed);}
+void gxSetMeshSink(void(*queue)(rlnx::gxmesh::Mesh*),bool(*run)(rlnx::gxmesh::Mesh*)){s_meshQueue=queue;s_meshExecute=run;}
+void gxSetMeshCanAccept(bool(*fn)(u8)){s_meshCanAccept=fn;} // RL-NX (Stage104)
+void gxGpMesh(rlnx::gxmesh::Mesh* mesh){
+    s_gpParsing=true;
+    if(s_meshExecute&&s_meshExecute(mesh)){
+        s_stats.draws+=mesh->draws.size();for(const auto& d:mesh->draws)s_stats.vertices+=d.vertices;
+    }else{
+        rlnx::gxmesh::counters[5].fetch_add(1,std::memory_order_relaxed);
+        size_t pos=0,j=0;while(pos<mesh->original.size()){
+            const auto n=mesh->original[pos]?3+mesh->draws[j++].vertices*mesh->stride:1;
+            execute(mesh->original.data()+pos,n,1);pos+=n;
+        }
+    }
+    s_gpParsing=false;
 }
 void gxGpPoll() {
     const u32 t = s_gpTokSeq.load(std::memory_order_acquire);
@@ -608,6 +900,8 @@ void gxGpPoll() {
     }
 }
 void gxGpKick() {
+    flushDecodedLocal(); // RL-NX (Stage100): publish coalesced commands before kicking worker.
+    flushRawLocal();     // RL-NX (Stage102): publish coalesced raw bursts before kicking worker.
     if (s_gpAsync && s_gpKickHook) s_gpKickHook();
 }
 void gxInit() {
@@ -635,15 +929,19 @@ u8 (&s_gp)[64] = s_gpBuf;
 inline u32 gpLen() { return u32(g_gpCur - s_gp); }
 inline void gpSetLen(u32 n) { g_gpCur = s_gp + n; }
 
-void burst() {
+void burst32(const u8* src32) {
     const u32 wp = s_piWp & 0x03FFFFE0;
+#if defined(__SWITCH__)
+    u8* dst = (wp + 32u <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, 32);
+#else
     u8* dst = physPtr(wp, 32);
+#endif
     if (!dst || !s_piEnd) {
         static int n = 0;
         if (n++ < 8) logf("gx", "gather pipe burst lost: no CPU FIFO (base %08X end %08X wp %08X)", s_piBase, s_piEnd, s_piWp);
         return;
     }
-    memcpy(dst, s_gp, 32);
+    memcpy(dst, src32, 32);
     u32 nwp = wp + 32;
     u32 wrap = s_piWp & 0x20000000u;
     if (nwp >= s_piEnd + 32) {  // past the end of the buffer: wrap
@@ -652,13 +950,73 @@ void burst() {
     }
     s_piWp = nwp | wrap;
     if (s_cpCr & CR_LINK) {  // linked: each burst also advances the GP's write pointer
+        const u32 prevWp = s_cpWp;
         s_cpWp += 32;
         if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
+        // RL-NX (Stage100/102): fast path for linked active GP FIFO without breakpoint (~99% of bursts).
+        if ((s_cpCr & (CR_READ | CR_BP)) == CR_READ && s_cpEnd > s_cpBase && s_cpRp == prevWp && prevWp == wp && s_gpAsync) [[likely]] {
+            s_cpRp = s_cpWp;
+            if (s_gpRaw) pushRawLocal(dst, 32, s_cpRp);
+            else gpWalk(dst, 32);
+            if (s_cpCr & (CR_OVFINT | CR_UNFINT | CR_BPINT)) cpUpdateIrq();
+            return;
+        }
         cpRun();
-        cpUpdateIrq();  // watermarks (cpRun returns early while reading is off)
+        if (!(s_cpCr & CR_READ)) cpUpdateIrq();  // watermarks (cpRun already updated when CR_READ is set)
     }
 }
+void burst() { burst32(s_gp); }
 }  // namespace
+
+// RL-NX: Caller checks readiness before its first side effect. Debug caller attribution uses the original.
+bool gxNativeFifoReady() { return g_oracleIo || (s_fastPipe && !s_callerOn); }
+void gxNativeFifoAppend(const u8* bytes,u32 length) {
+    if(g_oracleIo)return;
+    // RL-NX (Stage100): stream aligned 32-byte bursts directly from caller when gather pipe is empty.
+    if (gpLen() != 0) {
+        const u32 count = std::min(length, 32u - gpLen());
+        memcpy(g_gpCur, bytes, count); g_gpCur += count; bytes += count; length -= count;
+        if (gpLen() == 32) gxGatherBurst();
+    }
+    // RL-NX (Stage105): bulk contiguous copy + single raw FIFO push when linked active GP FIFO matches.
+    while (length >= 32 && (s_cpCr & (CR_LINK | CR_READ | CR_BP | CR_OVFINT | CR_UNFINT | CR_BPINT)) == (CR_LINK | CR_READ) &&
+           s_piEnd && s_cpEnd == s_piEnd && s_cpBase == s_piBase && s_cpEnd > s_cpBase && s_gpAsync && s_gpRaw) {
+        const u32 wp = s_piWp & 0x03FFFFE0u;
+        if (s_cpRp != s_cpWp || s_cpWp != wp) break;
+        const u32 avail = (s_piEnd + 32u) - wp;
+        const u32 run = std::min(length & ~31u, avail);
+#if defined(__SWITCH__)
+        u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
+#else
+        u8* dst = physPtr(wp, run);
+#endif
+        if (!dst) break;
+        memcpy(dst, bytes, run);
+        u32 nwp = wp + run;
+        u32 wrap = s_piWp & 0x20000000u;
+        if (nwp >= s_piEnd + 32u) {
+            nwp = s_piBase;
+            wrap ^= 0x20000000u;
+        }
+        s_piWp = nwp | wrap;
+        s_cpWp = nwp;
+        s_cpRp = nwp;
+        s_stats.bytes += run;
+        pushRawLocal(dst, run, s_cpRp);
+        bytes += run;
+        length -= run;
+    }
+    while (length >= 32) {
+        s_stats.bytes += 32;
+        burst32(bytes);
+        bytes += 32;
+        length -= 32;
+    }
+    if (length) {
+        memcpy(g_gpCur, bytes, length);
+        g_gpCur += length;
+    }
+}
 
 void gxFifoWrite(u32 v, int size) {
     // RL-NX: oracle test (PERF_PLAN 0b-ii) - a probe runs a function twice; letting either pass push bytes
@@ -833,6 +1191,7 @@ void gxCpWrite(u32 off, u16 v) {
     switch (off) {
     case 0x02: {
         const u16 old = s_cpCr;
+        // RL-NX (Stage102B): do not drain on per-frame CR_READ toggle; GXSetGPFifo (0x20..0x26, 0x38..0x3A) drains on FIFO switch.
         s_cpCr = v;
         if (s_log && (old ^ v)) logf("gx", "CP_CR %04X (read %d, link %d)", v, v & 1, (v >> 4) & 1);
         if (!(v & CR_BP)) s_bpHit = false;  // disabling the breakpoint releases the GP
@@ -843,8 +1202,20 @@ void gxCpWrite(u32 off, u16 v) {
     case 0x04:  // CP_CLEAR: the watermark flags are live; re-evaluate
         cpUpdateIrq();
         break;
-    case 0x20: case 0x22: s_cpBase = regPair(0x20, 0x22) & 0x03FFFFE0; if (off == 0x20) s_gpFifoSets++; break;
-    case 0x24: case 0x26: s_cpEnd = regPair(0x24, 0x26) & 0x03FFFFE0; break;
+    case 0x20: case 0x22:
+        if (s_gpAsync && s_gpRaw) {
+            flushRawLocal();
+            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+            cpLagClear();
+        }
+        s_cpBase = regPair(0x20, 0x22) & 0x03FFFFE0; if (off == 0x20) s_gpFifoSets++; break;
+    case 0x24: case 0x26:
+        if (s_gpAsync && s_gpRaw) {
+            flushRawLocal();
+            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+            cpLagClear();
+        }
+        s_cpEnd = regPair(0x24, 0x26) & 0x03FFFFE0; break;
     case 0x28: case 0x2A: s_cpHi = regPair(0x28, 0x2A); break;
     case 0x2C: case 0x2E: s_cpLo = regPair(0x2C, 0x2E); break;
     case 0x30: case 0x32: break;  // read-write distance: derived from the pointers
@@ -853,10 +1224,15 @@ void gxCpWrite(u32 off, u16 v) {
         if (off == 0x36) cpRun();
         break;
     case 0x38: case 0x3A:
+        flushDecodedLocal(); // RL-NX (Stage100)
+        if (s_gpAsync && s_gpRaw) {
+            flushRawLocal();
+            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+        }
         s_cpRp = regPair(0x38, 0x3A) & 0x03FFFFE0;
         cpLagClear();  // RL-NX (Stage 11): a new read pointer; earlier chunks no longer say where the GP is
         if (s_gpAsync && s_gpRaw) s_chunkSink(nullptr, 0);  // RL-NX (Stage 6): the worker drops its partial command
-        else if (s_gpAsync) s_walkCmd.clear();  // RL-NX (9.57): the walker holds the partial command
+        else if (s_gpAsync) { s_walkCmd.clear(); s_walkHead = 0; }  // RL-NX (9.57): the walker holds the partial command
         else s_cmd.clear();
         break;
     case 0x3C: case 0x3E:
@@ -877,6 +1253,9 @@ void gxCpWrite(u32 off, u16 v) {
 namespace rt {
 void gxFifoSaveState(state::Writer& w) {
     // RL-NX (9.57): s_cmd and the VCD/VAT state are the GP thread's while it runs
+    flushDecodedLocal(); // RL-NX (Stage100)
+    flushRawLocal();     // RL-NX (Stage102)
+    walkCmdCompact();
     if (s_gpAsync && s_gpDrainAll) s_gpDrainAll();
     gxGpPoll();
     const bool walk = s_gpAsync && !s_gpRaw;  // the walker holds the partial command: save it where the old layout has it (RL-NX Stage 6: not in raw mode)
@@ -911,6 +1290,9 @@ void gxFifoSaveState(state::Writer& w) {
 }
 
 void gxFifoLoadState(state::Reader& r) {
+    flushDecodedLocal(); // RL-NX (Stage100)
+    flushRawLocal();     // RL-NX (Stage102)
+    s_walkHead = 0;
     if (s_gpAsync && s_gpDrainAll) s_gpDrainAll();  // RL-NX (9.57): as gxFifoSaveState
     gxGpPoll();
     r.section("GXFF");

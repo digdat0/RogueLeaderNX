@@ -83,6 +83,7 @@ bool Config::load(const std::string& dir) {
             else if (l[0] == "entry") extraEntries.insert(a);
             else if (l[0] == "noentry") notEntries.insert(a);
             else if (l[0] == "idle") idleLoops.insert(a);
+            else if (l[0] == "gqr0") runtimeGqr0.insert(a); // RL-NX: Stage 58 explicit guarded-original contract.
             else if (l[0] == "abi") abiHooks.insert(a);  // RL-NX (Stage 9): see hooks.txt
             else {
                 fprintf(stderr, "hooks.txt: unknown kind %s\n", l[0].c_str());

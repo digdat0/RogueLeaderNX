@@ -15,6 +15,12 @@
 namespace rt {
 
 bool g_trace = false;
+// RL-NX: Register calls start off until the hardware comparison is complete.
+bool g_regCallEnabled = false;
+void setRegCall(bool on) {
+    __atomic_store_n(&g_regCallEnabled, on, __ATOMIC_RELAXED);
+    logf("regcall", "REG CALL %s (integer leaf arguments and r3 host return)", on ? "on" : "off");
+}
 volatile u32 g_irqPending = 0;
 
 // ---------------------------------------------------------------------------------------
@@ -427,6 +433,9 @@ struct QuantScales {
     }
 };
 static const QuantScales s_quant;
+// RL-NX (Stage105): exported for inline quantized psqLdF/psqStF in ctx.h.
+const float* const g_psqLoadScale RT_HIDDEN = s_quant.load;
+const float* const g_psqStoreScale RT_HIDDEN = s_quant.store;
 
 void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
     rl_pm.psqLdQ++;  // RL-NX: PERF LOG - quantized loads leave the inline float path
@@ -509,12 +518,29 @@ void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
 namespace {
 inline u8* psqHostPtr(u32 a, u32 n, bool write) {
 #if defined(__SWITCH__)
+    if (isVm(a)) {
+        if (!crossesPage(a, n)) {
+            u8* p = (write ? g_vmWrite : g_vmRead)[(a - kVmStart) >> 12];
+            if (p) [[likely]] return p + (a & 0xFFFu);
+            return write ? vmw(a) : vmr(a);
+        }
+        return nullptr;
+    }
     if (inArenaN(a, n)) return arenaPtr(a);
 #endif
     if (a - kLockedCacheBase < kLockedCacheLen && (a & (kLockedCacheLen - 1)) + n <= kLockedCacheLen)
         return lockedCachePtr() + (a & (kLockedCacheLen - 1));
     if (isVm(a) && !crossesPage(a, n)) return write ? vmw(a) : vmr(a);
     return nullptr;
+}
+// RL-NX (Stage103): single-precision quantize avoiding double conversion on hot float-FPR stores.
+template <typename T>
+inline T quantizeF(float v, float scale) {
+    float f = v * scale;
+    const float lo = float(std::numeric_limits<T>::min()), hi = float(std::numeric_limits<T>::max());
+    if (!(f >= lo)) f = lo;
+    if (f > hi) f = hi;
+    return T(f);
 }
 inline u32 psqBytes(u32 type, bool w) {
     const u32 one = type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4;
@@ -526,6 +552,40 @@ inline void stBe16(u8* p, u16 v) {
     p[1] = u8(v);
 }
 }  // namespace
+
+// RL-NX: QPS LOOP is sampled once at function entry, and GQR guards survive guest safepoints.
+namespace { bool s_psqLoop = false; }
+void setPsqLoop(bool on) { s_psqLoop=on; logf("qps-loop","QPS LOOP %s (R2_QPS_LOOP / - menu QPS LOOP)",on?"on":"off"); }
+bool psqLoopOn() { return s_psqLoop; }
+bool psqLoopEnter(const Ctx& c) {
+    if(!s_psqLoop || RT_WATCHING())return false;
+    const bool formats=c.gqr[5]==0x00040004u && c.gqr[6]==0x10050707u && c.gqr[7]==0x00060006u;
+    if(!g_oracleIo) {static u64 calls=0; ++calls;
+        if(calls<=2 || !(calls&(calls-1)))logf("qps-loop","7FCC3494 calls=%llu formats=%s gqr5=%08X gqr6=%08X gqr7=%08X",
+            (unsigned long long)calls,formats?"specialized":"fallback",c.gqr[5],c.gqr[6],c.gqr[7]);}
+    return formats;
+}
+
+// RL-NX: Stage 39 caller 7FCC02C0 installs all seven formats. New loops keep independent default-off controls.
+namespace {
+bool s_psq37=false,s_psq33=false;
+bool quantizedLoopEntry39(const Ctx& c,u32 entry,bool enabled,u64& calls) {
+    if(!enabled||RT_WATCHING())return false;
+    constexpr u32 formats[8]={0,0x08070804u,0x07070807u,0x01040104u,0x01060106u,0x00040004u,0x10050707u,0x00060006u};
+    bool match=true;
+    for(unsigned i=entry==0x7fcc33c4u?6u:1u;i<8;++i)match&=c.gqr[i]==formats[i]; // RL-NX: 33C4 consumes only GQR6/7.
+    if(!g_oracleIo) {
+        ++calls;
+        if(calls<=2||!(calls&(calls-1)))logf("qps-loop","%08X calls=%llu formats=%s",entry,(unsigned long long)calls,match?"specialized":"fallback");
+    }
+    return match;
+}
+}
+void setPsq37(bool on){s_psq37=on;logf("qps-loop","QPS 37DC %s (R2_QPS_37DC; next function entry)",on?"on":"off");}
+void setPsq33(bool on){s_psq33=on;logf("qps-loop","QPS 33C4 %s (R2_QPS_33C4; next function entry)",on?"on":"off");}
+bool psq37On(){return s_psq37;}bool psq33On(){return s_psq33;}
+bool psqLoop37Enter(const Ctx& c){static u64 calls=0;return quantizedLoopEntry39(c,0x7fcc37dcu,s_psq37,calls);}
+bool psqLoop33Enter(const Ctx& c){static u64 calls=0;return quantizedLoopEntry39(c,0x7fcc33c4u,s_psq33,calls);}
 
 void psqLoadQv(Ctx& c, u32 a, bool w, u32 gqr, double out[2]) {
     {  // RL-NX (9.57): the direct path (see above)
@@ -556,12 +616,13 @@ void psqLoadQv(Ctx& c, u32 a, bool w, u32 gqr, double out[2]) {
 void psqStoreQv(Ctx& c, u32 a, bool w, u32 gqr, double p0, double p1) {
     {  // RL-NX (9.57): the direct path (see psqLoadQv)
         const u32 type = gqr & 7, n = psqBytes(type, w);
-        u8* p = RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
         // RL-NX (Stage 4): a quantized pair into the gather pipe (the explosions' particle vertices, ~180,000 a
-        // frame at 13:28) is converted straight into the gather buffer, as the elements' wr8/wr16 would put them
+        // frame at 13:28) is converted straight into the gather buffer, as the elements' wr8/wr16 would put them.
+        // RL-NX (Stage 16): tested first - 0xCC008000 is never arena, locked cache or VM, and the pipe is ~63k of
+        // these a frame in explosions (1221 log), which went through the three failing host-pointer tests each
         u8* const gp = g_gpCur;
-        const bool pipe = !p && (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
-        if (pipe) p = gp;
+        const bool pipe = (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+        u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
         if (p) {
             rl_pm.psqStQ++;
             const float scale = s_quant.store[(gqr >> 8) & 0x3F];
@@ -585,6 +646,52 @@ void psqStoreQv(Ctx& c, u32 a, bool w, u32 gqr, double p0, double p1) {
     psqStoreQ(c, 0, a, w, gqr);
     c.f[0] = s0;
     c.ps1[0] = s1;
+}
+
+// RL-NX (Stage103): register-native float quantized load/store for psqLdF/psqStF (121k/frame on Hoth).
+PsPairF psqLoadQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr) {
+    (void)M;
+    const u32 type = (gqr >> 16) & 7;
+    if (u8* p = psqHostPtr(a, psqBytes(type, w), false)) [[likely]] {
+        rl_pm.psqLdQ++;
+        const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+        float p0, p1 = 1.0f;
+        switch (type) {
+        case 4: p0 = float(p[0]) * scale; if (!w) p1 = float(p[1]) * scale; break;
+        case 5: p0 = float(ldBe16(p)) * scale; if (!w) p1 = float(ldBe16(p + 2)) * scale; break;
+        case 6: p0 = float(s8(p[0])) * scale; if (!w) p1 = float(s8(p[1])) * scale; break;
+        case 7: p0 = float(s16(ldBe16(p))) * scale; if (!w) p1 = float(s16(ldBe16(p + 2))) * scale; break;
+        default: p0 = bflt(ld32be(p)); if (!w) p1 = bflt(ld32be(p + 4)); break;
+        }
+        return {p0, p1};
+    }
+    double t[2];
+    psqLoadQv(c, a, w, gqr, t);
+    return {float(t[0]), float(t[1])};
+}
+void psqStoreQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr, float p0, float p1) {
+    (void)M;
+    const u32 type = gqr & 7, n = psqBytes(type, w);
+    u8* const gp = g_gpCur;
+    const bool pipe = (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+    u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
+    if (p) [[likely]] {
+        rl_pm.psqStQ++;
+        const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+        switch (type) {
+        case 4: p[0] = quantizeF<u8>(p0, scale); if (!w) p[1] = quantizeF<u8>(p1, scale); break;
+        case 5: stBe16(p, quantizeF<u16>(p0, scale)); if (!w) stBe16(p + 2, quantizeF<u16>(p1, scale)); break;
+        case 6: p[0] = u8(quantizeF<s8>(p0, scale)); if (!w) p[1] = u8(quantizeF<s8>(p1, scale)); break;
+        case 7: stBe16(p, u16(quantizeF<s16>(p0, scale))); if (!w) stBe16(p + 2, u16(quantizeF<s16>(p1, scale))); break;
+        default: st32be(p, fbits(p0)); if (!w) st32be(p + 4, fbits(p1)); break;
+        }
+        if (pipe) {
+            g_gpCur = gp + n;
+            if (gp + n >= g_gpLimitP) gxGatherBurst();
+        }
+        return;
+    }
+    psqStoreQv(c, a, w, gqr, double(p0), double(p1));
 }
 
 }  // namespace rt

@@ -47,7 +47,7 @@ __libnx_exception_entry:
     cbz     x3, .Lorig
     ldr     x4, [x1, #0x70]                 // far
     sub     x4, x4, x3
-    lsr     x4, x4, #32
+    lsr     x4, x4, #33                     // RL-NX (Stage 16d): read window + store window (8 GiB)
     cbnz    x4, .Lorig                      // not in the window
     adrp    x3, g_rlFmPassPc
     ldr     x4, [x3, :lo12:g_rlFmPassPc]

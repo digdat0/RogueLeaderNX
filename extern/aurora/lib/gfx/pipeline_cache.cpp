@@ -6,6 +6,7 @@
 #include "hash.hpp"
 #include "../gx/pipeline.hpp"
 #include "../gx/uber.hpp"
+#include "../gx/cache_validation.hpp" // RL-NX: reject unusable persisted configs before the shader worker sees them.
 #include "../io.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
@@ -533,6 +534,13 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
 static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
                                     PipelinePriority priority) {
   const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
+  // RL-NX (Stage101): fast-path cache check avoids heap-allocating std::function on 99.99% of draws.
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    if (g_pipelines.contains(runtimeKey)) {
+      return runtimeKey;
+    }
+  }
   return find_pipeline_impl(runtimeKey, [config, layout] { return create_pipeline(config, layout); }, priority);
 }
 
@@ -572,6 +580,13 @@ static bool write_pipeline_cache_record(const PipelineCacheWrite& write);
 
 static std::string pipeline_cache_seed_path() {
   if (g_config.resourcesPath == nullptr || g_config.resourcesPath[0] == '\0') {
+#ifdef __SWITCH__
+    // RL-NX (Stage98): Auto-load side-by-side initial_pipeline_cache.db next to the NRO.
+    if (FILE* sf = std::fopen("sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db", "rb")) {
+      std::fclose(sf);
+      return "sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db";
+    }
+#endif
     return InitialPipelineCacheName;
   }
 
@@ -1018,6 +1033,7 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
   }
 
   size_t acceptedRows = 0;
+  size_t rejectedRows = 0; // RL-NX: invalid cache hints must never latch a background fatal.
   while ((ret = sqlite3_step(g_pipelineCacheLoadStmt)) == SQLITE_ROW) {
     const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(g_pipelineCacheLoadStmt, 0));
     const auto configSize = sqlite3_column_bytes(g_pipelineCacheLoadStmt, 0);
@@ -1032,6 +1048,12 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
       continue;
     }
     if constexpr (std::is_same_v<PipelineConfig, gx::PipelineConfig>) {
+      // RL-NX: Old/incomplete cached texgens can name GX_MAX_TEXGENSRC (21). Live draws rebuild valid configs.
+      if (!gx::cached_pipeline_config_valid(config)) {
+        ++rejectedRows;
+        if (rejectedRows <= 8) Log.warn("Ignored unusable cached GX pipeline at first frame {}", firstFrameUsed);
+        continue;
+      }
       // rows stored before normalization: the same shaders under the keys draws now use
       gx::normalize_pipeline_config(config);
       // ubershaders off (AuroraSetUberShaders(0) before initializing): the uber pipelines stored
@@ -1055,6 +1077,8 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
     pipeline_cache_abort();
   }
 
+  // RL-NX: Keep existing cache records intact; report how many optional warmup hints were rejected.
+  if (rejectedRows) Log.warn("Ignored {} unusable cached pipeline records; live draw compilation remains enabled", rejectedRows);
   sqlite3_reset(g_pipelineCacheLoadStmt);
   sqlite3_clear_bindings(g_pipelineCacheLoadStmt);
   return acceptedRows;

@@ -112,6 +112,7 @@ void gxFifoSaveState(state::Writer& w);
 void gxFifoLoadState(state::Reader& r);
 void musyxSaveState(state::Writer& w);
 void musyxLoadState(state::Reader& r);
+void dspFlushForState();  // RL-NX (Stage 13): hw.cpp - DSP THREAD list finished and its reply posted
 void hleSaveState(state::Writer& w);  // hle_game.cpp (cheats' records, skip)
 void hleLoadState(state::Reader& r);
 void hleAfterLoad();                  // caches of guest objects start over

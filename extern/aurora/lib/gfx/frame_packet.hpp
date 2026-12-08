@@ -230,6 +230,7 @@ struct FramePacket {
   ByteBuffer textureUpload;
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;
+  std::vector<std::shared_ptr<const void>> sceneLeases; // RL-NX: Ready records survive queued frame encoding.
   uint64_t frameId = 0;
   uint32_t frameIndex = 0;
   size_t stagingBuffer = 0;

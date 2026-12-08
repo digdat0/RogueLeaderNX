@@ -232,6 +232,11 @@ void kartpad_deko_group_create(WGPUBindGroup h, const WGPUBindGroupDescriptor *d
       b.sampler = kd::keep(e.sampler);
     g->entries.push_back(std::move(b));
   }
+  // RL-NX (Stage103): populate O(1) binding table once after vector growth finishes.
+  for (auto &e : g->entries) {
+    if (e.binding < g->byBinding.size())
+      g->byBinding[e.binding] = &e;
+  }
   kd::groups[h] = g;
 }
 // Adds n references (negative to release); the record is dropped at zero.
@@ -240,5 +245,10 @@ void kartpad_deko_group_ref(WGPUBindGroup h, int n) {
   auto it = kd::groups.find(h);
   if (it != kd::groups.end() && (it->second->refs += n) == 0)
     kd::groups.erase(it);
+}
+// RL-NX (Stage101): Unconditional teardown called only on the last dk::BindGroup release.
+void kartpad_deko_group_destroy(WGPUBindGroup h) {
+  kd::Lock l(kd::mutex);
+  kd::groups.erase(h);
 }
 }

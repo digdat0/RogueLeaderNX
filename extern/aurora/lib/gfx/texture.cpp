@@ -83,16 +83,16 @@ std::pair<wgpu::FilterMode, wgpu::MipmapFilterMode> wgpu_filter_mode(GXTexFilter
   }
 }
 
-u16 wgpu_aniso(GXAnisotropy aniso) {
+u16 wgpu_aniso(GXAnisotropy aniso,u32 configured) { // RL-NX: Stage69 captured option, no second global read.
   switch (aniso) {
     DEFAULT_FATAL("invalid aniso {}", static_cast<int>(aniso));
   case GX_ANISO_1:
   case GX_MAX_ANISOTROPY:
     return 1;
   case GX_ANISO_2:
-    return std::max<u16>(webgpu::g_graphicsConfig.textureAnisotropy / 2, 1);
+    return std::max<u16>(configured / 2, 1);
   case GX_ANISO_4:
-    return std::max<u16>(webgpu::g_graphicsConfig.textureAnisotropy, 1);
+    return std::max<u16>(configured, 1);
   }
 }
 } // namespace
@@ -304,15 +304,17 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
 }
 
 wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
+  return get_descriptor(g_forcedAnisotropy.load(std::memory_order_relaxed),webgpu::g_graphicsConfig.textureAnisotropy); // RL-NX: Stage69.
+}
+wgpu::SamplerDescriptor TextureBind::get_descriptor(uint16_t forced,uint32_t configuredAnisotropy) const noexcept {
   auto [minFilter, mipFilter] = wgpu_filter_mode(texObj.min_filter());
   auto [magFilter, _] = wgpu_filter_mode(texObj.mag_filter());
   const bool mipsEnabled = mipFilter != wgpu::MipmapFilterMode::Undefined;
   float minLod = texObj.min_lod();
   float maxLod = texObj.max_lod();
-  u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+  u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso(),configuredAnisotropy);
   // Forced anisotropy (Dolphin's rule: not for textures point-sampled both ways)
-  if (const u16 forced = g_forcedAnisotropy.load(std::memory_order_relaxed);
-      forced > maxAnisotropy && (minFilter == wgpu::FilterMode::Linear || magFilter == wgpu::FilterMode::Linear)) {
+  if (forced > maxAnisotropy && (minFilter == wgpu::FilterMode::Linear || magFilter == wgpu::FilterMode::Linear)) {
     maxAnisotropy = forced;
   }
   if (ref && ref->isReplacement) {

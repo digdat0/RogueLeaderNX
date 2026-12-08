@@ -15,11 +15,21 @@
 #include "musyx_dsp.h"
 
 #include <algorithm>
+#include <atomic>              // RL-NX (Stage 13): DSP THREAD
+#include <chrono>              // RL-NX (Stage 13)
 #include <cmath>
+#include <condition_variable>  // RL-NX (Stage 13)
 #include <cstring>
+#include <mutex>               // RL-NX (Stage 13)
+#include <new>                 // RL-NX (Stage 13)
+#include <thread>              // RL-NX (Stage 13)
 
 #include "../perfmon.h"  // RL-NX: PERF LOG DSP timer
 #include "../runtime.h"
+
+#if defined(__SWITCH__)
+extern "C" void rlnxDspThreadStarted(void);  // RL-NX (Stage 13): perf_switch.cpp - places the DSP THREAD worker
+#endif
 
 namespace rt {
 
@@ -733,7 +743,118 @@ void runList(u32 addr) {
 u32 s_pendingFirstSize = 0;
 bool s_expectList = false;
 
+// RL-NX (Stage 13): DSP THREAD (- menu row, on unless R2_DSP_THREAD=0). The GameCube's DSP runs beside the CPU: the
+// game mails it a command list every 5 ms and carries on until the DSP's "resume" interrupt (0xDCD10001) says the
+// mix is done. We ran each list inside the mail write on the game thread (about 1.4 ms of a level-22 frame). Now
+// the list goes to a thread of its own on core 0 (perf_switch.cpp rlnxDspThreadStarted) and the reply is posted
+// from hw.cpp's EV_DSP event once the worker has finished, as the hardware does. The list only touches guest RAM
+// (the voice blocks, aux and output buffers), ARAM and this file's buffers, so nothing else needs a lock; the
+// release/acquire on s_dtDone orders the worker's writes before the game sees the interrupt. Off in deterministic
+// runs (the reply time would depend on the host) and with R2_WATCH / R2_AI_LOG (their trails are game-thread only).
+std::mutex s_dtMx;
+std::condition_variable s_dtCv, s_dtDoneCv;
+std::thread* s_dt = nullptr;            // never deleted: a joinable std::thread destroyed at exit would terminate
+bool s_dtTried = false;                 // game thread: start attempted
+bool s_dtOn = true;                     // game thread: the row (R2_DSP_THREAD, the - menu)
+bool s_dtInit = false;
+bool s_dtAllowed = true;                // not deterministic / no debug trail
+bool s_dtQueued = false;                // under s_dtMx: a list for the worker
+u32 s_dtAddr = 0;                       // under s_dtMx: its address
+bool s_inFlight = false;                // game thread: a list handed over and its reply not yet posted
+std::atomic<bool> s_dtDone{false};      // worker -> game thread: the list handed over is mixed
+std::atomic<bool> s_dtStop{false}, s_dtExited{false};
+
+void dtInitFlags() {
+    if (s_dtInit) return;
+    s_dtInit = true;
+    const char* e = getenv("R2_DSP_THREAD");
+    if (e && *e == '0') s_dtOn = false;
+    s_dtAllowed = !deterministicClock() && !envFlag("R2_DETERMINISTIC") && !getenv("R2_WATCH") && !envFlag("R2_AI_LOG");
+}
+
+void dtMain() {
+#if defined(__SWITCH__)
+    rlnxDspThreadStarted();  // perf_switch.cpp: core 0, priority 0x2B (above the FIFO thread, as the audio-out thread)
+#endif
+    for (;;) {
+        u32 addr;
+        {
+            std::unique_lock<std::mutex> lk(s_dtMx);
+            // 100 ms slices so a stop is seen even if nobody notifies (port skill 3.4: no thread left parked at exit)
+            s_dtCv.wait_for(lk, std::chrono::milliseconds(100), [] { return s_dtQueued || s_dtStop.load(std::memory_order_relaxed); });
+            if (s_dtStop.load(std::memory_order_relaxed)) break;
+            if (!s_dtQueued) continue;
+            s_dtQueued = false;
+            addr = s_dtAddr;
+        }
+        runList(addr);
+        {
+            std::lock_guard<std::mutex> lk(s_dtMx);
+            s_dtDone.store(true, std::memory_order_release);
+        }
+        s_dtDoneCv.notify_all();
+    }
+    s_dtExited.store(true, std::memory_order_release);
+}
+
+bool dtStart() {
+    if (s_dt) return true;
+    if (s_dtTried) return false;
+    s_dtTried = true;
+    s_dt = new (std::nothrow) std::thread(dtMain);
+    logf("dsp", "DSP THREAD: %s (R2_DSP_THREAD / - menu DSP THREAD)", s_dt ? "command lists mixed on their own thread" : "could not start, mixing on the game thread");
+    return s_dt != nullptr;
+}
+
+bool dtUse() {
+    dtInitFlags();
+    return s_dtOn && s_dtAllowed && dtStart();
+}
+
+// Game thread: wait for the list in flight (its reply stays pending for EV_DSP).
+void dtWait() {
+    if (!s_inFlight || s_dtDone.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lk(s_dtMx);
+    s_dtDoneCv.wait(lk, [] { return s_dtDone.load(std::memory_order_acquire); });
+}
+
 }  // namespace
+
+// RL-NX (Stage 13): hw.cpp's side of DSP THREAD (game thread).
+bool musyxDspPending() { return s_inFlight; }
+bool musyxDspCollect(u32& reply, bool wait) {
+    if (!s_inFlight) return false;
+    if (!s_dtDone.load(std::memory_order_acquire)) {
+        if (!wait) return false;
+        RlPmScope pmTimer(RLPM_DSP);  // RL-NX: PERF LOG - time the game thread waits for the DSP thread
+        dtWait();
+    }
+    s_dtDone.store(false, std::memory_order_relaxed);
+    s_inFlight = false;
+    reply = 0xDCD10001;  // the task manager's resume, as the synchronous path answers
+    return true;
+}
+bool musyxDspThreadOn() {
+    dtInitFlags();
+    return s_dtOn;
+}
+void musyxSetDspThread(bool on) {
+    dtInitFlags();
+    dtWait();  // a list in flight finishes on the worker; its reply is still posted by EV_DSP
+    s_dtOn = on;
+}
+// RL-NX (Stage 13): the Switch relaunch - ends the worker (it is a pthread kartpad_end_threads waits for).
+void musyxDspShutdown() {
+    if (!s_dt) return;
+    dtWait();
+    s_dtStop.store(true, std::memory_order_relaxed);
+    { std::lock_guard<std::mutex> lk(s_dtMx); }
+    s_dtCv.notify_all();
+    for (int i = 0; i < 2000 && !s_dtExited.load(std::memory_order_acquire); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    logf("dsp", "DSP THREAD: worker %s", s_dtExited.load() ? "ended" : "did not end in 2 s");
+    s_dt->detach();  // finished (or reported): kartpad_end_threads reaps it
+    s_dt = nullptr;
+}
 
 bool musyxDspMail(u32 mail, u32& reply) {
     RlPmScope pmTimer(RLPM_DSP);  // RL-NX: PERF LOG - HLE DSP time on the game thread
@@ -752,6 +873,21 @@ bool musyxDspMail(u32 mail, u32& reply) {
     }
     if (s_expectList) {
         s_expectList = false;
+        if (s_inFlight) {  // RL-NX (Stage 13): a new list before the last one's reply (not seen): finish that one first
+            u32 r;
+            musyxDspCollect(r, true);
+        }
+        if (dtUse()) {  // RL-NX (Stage 13): DSP THREAD - the worker mixes it, hw.cpp's EV_DSP posts the reply
+            {
+                std::lock_guard<std::mutex> lk(s_dtMx);
+                s_dtAddr = mail;
+                s_dtQueued = true;
+                s_dtDone.store(false, std::memory_order_relaxed);
+            }
+            s_inFlight = true;
+            s_dtCv.notify_one();
+            return false;
+        }
         runList(mail);
         reply = 0xDCD10001;  // done with this frame: the task manager calls MusyX's resume callback
         return true;
@@ -781,6 +917,7 @@ bool musyxFastOn() {
     return s_fast;
 }
 void musyxSetFast(bool on) {
+    dtWait();  // RL-NX (Stage 13): not while the DSP thread mixes with the old setting
     s_fastInit = true;
     s_fast = on;
 }
@@ -799,12 +936,14 @@ std::string musyxDspStats() {
 namespace rt {
 void musyxSaveState(state::Writer& w) {
     w.section("MUSY");
-    w.pod(s_pendingFirstSize);
+    w.pod(s_pendingFirstSize);  // RL-NX (Stage 13): no list is in flight here (savestate.cpp rootSave ran dspFlushForState)
     w.pod(s_expectList);
 }
 void musyxLoadState(state::Reader& r) {
     r.section("MUSY");
     r.pod(s_pendingFirstSize);
     r.pod(s_expectList);
+    s_inFlight = false;  // RL-NX (Stage 13): savestate.cpp rootLoad ran dspFlushForState before memory was replaced
+    s_dtDone.store(false, std::memory_order_relaxed);
 }
 }  // namespace rt

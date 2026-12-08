@@ -5,7 +5,7 @@
 # Dawn Null backend with no picture. The deko3d renderer is then switched on with -DRL_NX_DEKO=ON,
 # which needs switch/deko ported to this Aurora's gfx::present/window seams (see §D.3).
 cmake_minimum_required(VERSION 3.25)
-project(rl-nx LANGUAGES C CXX ASM VERSION 0.1.0)
+project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.0)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -42,6 +42,12 @@ endif()
 if(RL_NX_FASTMEM)
   add_compile_definitions(RL_NX_FASTMEM)
   message(STATUS "RL-NX: FASTMEM window and fault path compiled in (RL_NX_FASTMEM)")
+endif()
+# RL-NX (Stage 14): RL_NX_FASTMEM_PROBE=1 (with RL_NX_FASTMEM=1) - F forms test the window map instead of faulting: the
+# Ryujinx test build of a fastmem gen (Ryujinx kills the process at a guest fault)
+if(RL_NX_FASTMEM_PROBE)
+  add_compile_definitions(RL_NX_FASTMEM_PROBE)
+  message(STATUS "RL-NX: FASTMEM PROBE (F forms test g_rlFmMap)")
 endif()
 
 # Dawn (Null + Tint), SDL3, Aurora (staged copy) and, optionally, the deko3d renderer.
@@ -138,22 +144,27 @@ set(RL_RUNTIME_PARKED
   main.cpp        # the desktop app: SDL window, launcher, menus, restart; replaced by switch/src/main_rl.cpp
   gfx/menu.cpp    # the F1 settings/launcher UI (ImGui)
   gfx/touch.cpp   # Android on-screen controls (ImGui)
+  gfx/button_icons.cpp  # // RL-NX: desktop Xbox/PlayStation prompts are never enabled by Switch startup.
   achievements.cpp# RetroAchievements: needs extern/rcheevos (not fetched yet) + libpng + curl
   update.cpp      # desktop self-updater: the kit's updater replaces it
+  http.cpp        # // RL-NX: used by parked achievements.cpp and update.cpp; the Switch updater uses curl directly
   dolphin_import.cpp
+  codes.cpp       # // RL-NX: the Switch runtime never initializes desktop codes.ini.
   mods.cpp        # texture-pack/code loading from the desktop user folder; goes to mods/hd on SD
   settings.cpp
   savestate.cpp
   audio.cpp       # SDL audio output; replaced by the Switch audio path (audout)
   )
 file(GLOB RL_RUNTIME_SOURCES CONFIGURE_DEPENDS
-  "${RL_ROOT}/src/runtime/*.cpp" "${RL_ROOT}/src/runtime/gfx/*.cpp" "${RL_ROOT}/src/runtime/hw/*.cpp")
+  "${RL_ROOT}/src/runtime/*.cpp" "${RL_ROOT}/src/runtime/gfx/*.cpp" "${RL_ROOT}/src/runtime/gfx/native_scene/*.cpp" "${RL_ROOT}/src/runtime/hw/*.cpp")
 foreach(_p IN LISTS RL_RUNTIME_PARKED)
   list(REMOVE_ITEM RL_RUNTIME_SOURCES "${RL_ROOT}/src/runtime/${_p}")
 endforeach()
 list(APPEND RL_RUNTIME_SOURCES "${RL_ROOT}/src/common/disc_image.cpp")
 
 add_library(runtime STATIC ${RL_RUNTIME_SOURCES})
+# RL-NX: Reverb matches explicit PPC fused operations; prohibit additional contraction.
+set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding.
 target_include_directories(runtime PUBLIC
   "${CMAKE_CURRENT_LIST_DIR}/include"   # RL-NX: execinfo.h / dlfcn.h / sys/prctl.h shims, FIRST
   "${RL_ROOT}/src/runtime" "${RL_ROOT}/src/common" "${RL_ROOT}/build-switch/gen")
@@ -205,6 +216,7 @@ add_executable(rl-nx ${RL_SWITCH_SOURCES})
 target_include_directories(rl-nx PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src" "${RL_ROOT}/src/runtime")
 if(RL_NX_DEKO)
+  target_compile_definitions(rl_entry PRIVATE AURORA_GFX_DEKO3D=1) # RL-NX: NATIVE GX menu row.
   target_sources(rl-nx PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/deko/host/deko_host_switch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/deko/host/gpu_submit_diagnostics.cpp"
@@ -239,8 +251,13 @@ set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group ${MELEE_GFX_LINK_LIBS} -lstd
 
 set_target_properties(rl-nx PROPERTIES OUTPUT_NAME RL-NX)
 nx_generate_nacp(RL-NX.nacp NAME "Rogue Leader" AUTHOR "digdat0" VERSION "${PROJECT_VERSION}")
+set(RL_ROMFS_ARGS "")
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/seed/initial_dksh_cache.bin")
+  set(RL_ROMFS_ARGS ROMFS "${CMAKE_CURRENT_LIST_DIR}/seed")
+  message(STATUS "RL-NX: packing pre-seeded shader cache into NRO RomFS (${CMAKE_CURRENT_LIST_DIR}/seed)")
+endif()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/icon.jpg")
-  nx_create_nro(rl-nx NACP RL-NX.nacp ICON "${CMAKE_CURRENT_LIST_DIR}/icon.jpg")
+  nx_create_nro(rl-nx NACP RL-NX.nacp ICON "${CMAKE_CURRENT_LIST_DIR}/icon.jpg" ${RL_ROMFS_ARGS})
 else()
-  nx_create_nro(rl-nx NACP RL-NX.nacp)
+  nx_create_nro(rl-nx NACP RL-NX.nacp ${RL_ROMFS_ARGS})
 endif()

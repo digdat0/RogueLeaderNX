@@ -28,6 +28,11 @@ add_library(aurora_gx STATIC
         lib/gx/gx.cpp
         lib/gx/texture.cpp
         lib/gx/pipeline.cpp
+        lib/gx/native_geometry.cpp # RL-NX (Stage79): Persistent resource versions.
+        lib/gx/native_scheduler.cpp # RL-NX (Stage80): Bounded asynchronous scene ranges.
+        lib/gx/native_components.cpp # RL-NX (Stage81): Typed component write programs.
+        lib/gx/native_coordinator.cpp # RL-NX (Stage81): Concrete batch scheduling and reuse.
+        lib/gx/native_scene_runtime.cpp # RL-NX (Stage87): Live Core 0 scene runtime and persistent mesh path.
         lib/gx/readback.cpp
         lib/gx/shader.cpp
         lib/gx/shader_info.cpp

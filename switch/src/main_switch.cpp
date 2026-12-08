@@ -15,6 +15,7 @@
 
 #include "hw/musyx_dsp.h"  // rt::audio::init (the MusyX/DSP interface this file provides)
 #include "log_switch.h"  // melee_nx_log_capture_stdio: stdout/stderr -> logs/log.txt on the SD card
+#include "log_sessions.h" // RL-NX: sequential archives keep prior perf/crash sessions.
 #include "rl_boot.h"      // rt::findDiscSwitch, rt::bootDiscSwitch
 #include "runtime.h"
 #include "savestate.h"
@@ -63,13 +64,97 @@ int s_screenFd = -1;
 // R2_UBER, ...) and a console has no shell to set them from, so the same names are read from
 // settings.cfg in the port's folder: one KEY=VALUE per line, # starts a comment. Loaded before anything
 // reads them, and every line that is set is logged, so a log always says how a build was run.
+// RL-NX (v0.2.0): Embedded verified optimal settings, extracted to config/settings.cfg
+// on first boot if the file does not yet exist. Deleting config/settings.cfg restores these.
+static constexpr const char kDefaultSettingsCfg[] =
+    "# RogueLeader-NX v0.2.0 optimized default settings\n"
+    "R2_DEBUG_MENU=0\n"
+    "R2_FPS=0\n"
+    "R2_STATS=0\n"
+    "R2_PROFILER=0\n"
+    "R2_PERFLOG=0\n"
+    "R2_GPU_TIMING=0\n"
+    "R2_BRIDGE_THREAD=1\n"
+    "R2_GP_THREAD=1\n"
+    "R2_AUDIO_THREAD=1\n"
+    "R2_FAST_PIPE=1\n"
+    "R2_GP_RAW=1\n"
+    "R2_FRAME_OVERLAP=1\n"
+    "R2_NATIVE_MTX=1\n"
+    "R2_VM_CENSUS=0\n"
+    "R2_NATIVE_MOVIE=1\n"
+    "R2_CP_LAG=1\n"
+    "R2_HD_TEXTURES=0\n"
+    "R2_ASYNC_VBLANK=1\n"
+    "R2_DSP_FAST=1\n"
+    "R2_DSP_THREAD=1\n"
+    "R2_INVERT_FLIGHT=0\n"
+    "R2_RUMBLE=1\n"
+    "R2_GAME_LOG=0\n"
+    "R2_FM_RO_ALIAS=0\n"
+    "R2_FM_DIRTY_FILL=0\n"
+    "R2_VM_CHECK=1\n"
+#ifdef RL_NX_FASTMEM_PROBE
+    "R2_FM_PROBE=1\n"
+#else
+    "R2_FM_PROBE=0\n"
+#endif
+    "R2_STALL_TRACE=0\n"
+    "R2_BRIDGE_TIMING=0\n"
+    "R2_FM_VM_ALIAS=0\n"
+    "R2_VTX_LAYOUT_CACHE=1\n"
+    "R2_TEX_JOBS=1\n"
+    "R2_NATIVE_GX=1\n"
+    "R2_REGCALL=1\n"
+    "R2_NATIVE_CACHE=1\n"
+    "R2_VM_FRAME=1\n"
+    "R2_NATIVE_REVERB=1\n"
+    "R2_NATIVE_JOBS=1\n"
+    "R2_NATIVE_FIFO=1\n"
+    "R2_NATIVE_VECTORS=1\n"
+    "R2_QPS_LOOP=1\n"
+    "R2_UNIFORM_DIRECT=1\n"
+    "R2_INDEX_PATTERNS=1\n"
+    "R2_TERRAIN_TIMING=0\n"
+    "R2_NATIVE_TERRAIN=1\n"
+    "R2_INPUT_OWNER=1\n"
+    "R2_LIGHT_CACHE=1\n"
+    "R2_QPS_37DC=1\n"
+    "R2_QPS_33C4=1\n"
+    "R2_SLOW_LEAF=1\n"
+    "R2_HOT_NATIVES=1\n"
+    "R2_HOT_LIGHTS=1\n"
+    "R2_HOT_COLLISION=1\n"
+    "R2_HOT_CULLING=1\n"
+    "R2_HOT_OBJECTS=1\n"
+    "R2_HOT_DRAWING=1\n"
+    "R2_HOT_RANKS=1\n"
+    "R2_HOT_TERRAIN=1\n"
+    "R2_HOT_LARGE=1\n"
+    "R2_BRIDGE_BP_FAST=0\n"
+    "R2_FIFO_LIGHT_BLOCK=1\n"
+    "R2_GX_DECODED=1\n"
+    "R2_GX_PREPARED=0\n"
+    "R2_GX_TRANSLATOR=1\n"
+    "R2_GX_SCHEDULED=1\n"
+    "R2_GX_MESHES=1\n"
+    "R2_NATIVE_SCENE=0\n";
+
 void loadOptions() {
     // RL-NX (2026-11-27): config/settings.cfg is the one options file (boot.cfg and menu.cfg are gone). The - menu rows
     // are written into it by the game; any other R2_* line (R2_DEBUG_MENU=1, diagnostics) is kept as written.
-    // Optional: with no file everything starts at its default.
+    // RL-NX (v0.2.0): If config/settings.cfg does not exist yet, extract the embedded optimized defaults.
     FILE* f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
-    if (!f) return;
-    char line[512];
+    if (!f) {
+        if (FILE* wf = fopen(RL_SD_ROOT "/config/settings.cfg", "wb")) {
+            fwrite(kDefaultSettingsCfg, 1, sizeof(kDefaultSettingsCfg) - 1, wf);
+            fclose(wf);
+            rt::logf("opts", "extracted default optimized config/settings.cfg (v0.2.0)");
+        }
+        f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
+        if (!f) return;
+    }
+    char line[1024]; // RL-NX: Stage 48 full campaign address-disable list.
     while (fgets(line, sizeof line, f)) {
         char* p = line;
         while (*p == ' ' || *p == '\t') p++;
@@ -133,9 +218,12 @@ int main(int argc, char** argv) {
     // RL-NX (2026-11-27): the in-game updater: where this NRO lives (argv[0]), and the leftovers of the last update
     rlUpdaterSetNroPath(argc > 0 ? argv[0] : nullptr);
     rlUpdaterApplyPending();
-    const int logFd = open(RL_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (logFd >= 0 && melee_nx_log_capture_stdio(logFd))
+    char archivedLog[512]{}; // RL-NX: Preserve log.txt as log-NNNNNN.txt before starting this session.
+    const int logFd = rlnx::open_session_log(RL_LOG_PATH, archivedLog, sizeof(archivedLog));
+    if (logFd >= 0 && melee_nx_log_capture_stdio(logFd)) {
         printf("RogueLeader-NX %s, build %s\n", rl_nx_version_label, rl_build_stamp);  // RL-NX: the log's first line
+        if (archivedLog[0]) printf("[session] previous log preserved at %s\n", archivedLog); // RL-NX:
+    }
     else
         printf("warning: no log file at %s\n", RL_LOG_PATH);
 

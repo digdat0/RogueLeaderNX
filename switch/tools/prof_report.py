@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Turn an RL-NX profiler report (sdmc:/switch/RogueLeader-NX/logs/profile-NNN.txt) into per-function times.
 
-    py -3 switch/tools/prof_report.py <profile-NNN.txt ...> [elf] [--top N] [--callers N]
+    py -3 switch/tools/prof_report.py <profile-NNN.txt ...> [elf] [--top N] [--callers N] [--thread fifo|render|bridge]
     example: py -3 switch/tools/prof_report.py "logs/profile-*.txt" debug/RL-NX-1556.elf
     
 Reports are incremental (each file = the time since the previous one). Pass several files, or a glob
@@ -159,7 +159,7 @@ def main():
             opts[a] = argv[i + 1] if i + 1 < len(argv) else ""
             i += 2
             continue
-        args.extend(sorted(glob.glob(a)) if any(ch in a for ch in "*?") else [a])
+        args.extend(sorted(glob.glob(a)) if glob.has_magic(a) and not os.path.exists(a) else [a])  # RL-NX: accept profile ranges such as [4-8].
         i += 1
     top = int(opts.get("--top", 40))
     nslow = int(opts.get("--slow", 20))
@@ -169,6 +169,18 @@ def main():
     if not reports:
         sys.exit(__doc__)
     head, rows = merge(reports)
+    # RL-NX: Apply the role filter to samples, lock waits, and the per-frame breakdown.
+    role_filter = None
+    if "--thread" in opts:
+        role_filter = {"fifo": 1, "render": 2, "bridge": 5}.get(opts["--thread"])
+        if role_filter is None:
+            sys.exit("--thread expects fifo, render, or bridge")
+        rows = [r for r in rows if r[0] == role_filter]
+        if not rows:
+            sys.exit("no samples for the requested thread")
+        head["locks"] = [r for r in head["locks"] if r[0] == role_filter]
+        for frame in head["slow"]:
+            frame["samples"] = [r for r in frame["samples"] if r[0] == role_filter]
     if elfs:
         elf, gap = elfs[0], None
     else:
@@ -198,25 +210,26 @@ def main():
         print("audio   %s underruns, %s pumps under 10 ms queued, longest lock wait %s ms" %
               (head["audio_underruns"], head["audio_low"], head["audio_lock_wait_max_ms"]))
 
-    self_counts = Counter()
-    callers = defaultdict(Counter)
-    for role, count, pc, lr in rows:
-        if role != 0:
-            continue
-        f = func(pc)
-        self_counts[f] += count
-        callers[f][func(lr)] += count
+    if role_filter is None:  # RL-NX: a selected worker gets its own report.
+        self_counts = Counter()
+        callers = defaultdict(Counter)
+        for role, count, pc, lr in rows:
+            if role != 0:
+                continue
+            f = func(pc)
+            self_counts[f] += count
+            callers[f][func(lr)] += count
 
-    print("\nSelf time, main thread (samples = ms):")
-    print("%7s %6s %8s  %s" % ("samples", "%", "ms/frame", "function"))
-    for f, c in self_counts.most_common(top):
-        print("%7d %5.1f%% %8.3f  %s" % (c, 100.0 * c / total, c / frames, f))
+        print("\nSelf time, main thread (samples = ms):")
+        print("%7s %6s %8s  %s" % ("samples", "%", "ms/frame", "function"))
+        for f, c in self_counts.most_common(top):
+            print("%7d %5.1f%% %8.3f  %s" % (c, 100.0 * c / total, c / frames, f))
 
-    print("\nCallers (by LR) of the top %d:" % ncallers)
-    for f, c in self_counts.most_common(ncallers):
-        print("  %s  (%d)" % (f, c))
-        for caller, cc in callers[f].most_common(4):
-            print("      %5.1f%%  %s" % (100.0 * cc / c, caller))
+        print("\nCallers (by LR) of the top %d:" % ncallers)
+        for f, c in self_counts.most_common(ncallers):
+            print("  %s  (%d)" % (f, c))
+            for caller, cc in callers[f].most_common(4):
+                print("      %5.1f%%  %s" % (100.0 * cc / c, caller))
 
     # Other sampled threads (perf_switch.cpp roles): 1 FIFO processor, 2 render worker, 3 shader compiler.
     role_names = {1: "FIFO processor", 2: "render worker", 3: "shader compiler", 4: "audio", 5: "gx bridge"}  # RL-NX (9.53): + 5
@@ -227,7 +240,7 @@ def main():
     for role in sorted(other):
         n = sum(other[role].values())
         print("\nRole %d (%s): %d samples, %.2f ms/frame" % (role, role_names.get(role, "?"), n, n / frames))
-        for f, c in other[role].most_common(12):
+        for f, c in other[role].most_common(top if role_filter is not None else 12):  # RL-NX:
             print("%7d %5.1f%% %8.3f  %s" % (c, 100.0 * c / n, c / frames, f))
 
     # Lock waits (threads blocked in libnx mutexLock): which mutex, and the call chain.

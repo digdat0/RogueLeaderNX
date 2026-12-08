@@ -275,6 +275,9 @@ const AuroraEvent* update() noexcept {
 }
 
 bool begin_frame() noexcept {
+#ifdef AURORA_ENABLE_GX
+  if(gx::native::active()&&!rlnxGxScheduledActive())gx::native::synchronize(); // RL-NX: Stage73 queued boundaries own preparation state.
+#endif
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
   if (!window::prepare_frame()) {
@@ -366,6 +369,7 @@ void submit_frame(imgui::DrawData drawData) noexcept {
 // (RL-NX's GX bridge worker) goes straight on with the next frame instead of waiting for this one to be decoded.
 // Off: drain and submit here, as upstream does. The - menu's FRAME OVERLAP row switches it (aurora_set_frame_overlap).
 void end_frame() noexcept {
+  if(gx::native::active()&&!rlnxGxScheduledActive())gx::native::synchronize(); // RL-NX: Stage73 retain asynchronous frame handoff.
   ZoneScoped;
   imgui::DrawData drawData;
   if (g_imguiFrame) {

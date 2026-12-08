@@ -30,11 +30,29 @@ void printHostStack(FILE* f, int skip);  // main.cpp: the host call stack, symbo
 // --- memory ---------------------------------------------------------------------------
 void vmCensusSet(bool on);  // RL-NX (Stage 9): VM CENSUS (memory_switch.cpp)
 bool vmCensusOn();
+void setSlowLeaf(bool on);  // RL-NX (Stage 40): SLOW LEAF (memory_switch.cpp)
+bool slowLeafOn();
 void vmCensusFrame();  // once per vblank (gx_bridge.cpp): writes logs/vmcensus.txt every 30 s while on
 void setNativeMtx(bool on);  // RL-NX (Stage 9): NATIVE MTX (hle_mtx.cpp)
 bool nativeMtxOn();
 void setNativeMovie(bool on);  // RL-NX (Stage 10): NATIVE MOVIE (hle_movie.cpp)
 bool nativeMovieOn();
+void setFmRoAlias(bool on);  // RL-NX (Stage 16c): FM RO ALIAS - read-only VM pages are aliased into the FASTMEM window too (vm.cpp)
+bool fmRoAliasOn();
+void setFmDirtyFill(bool on);  // RL-NX (Stage 16g): FM DIRTY FILL - writable VM pages marked changed when filled (old) (vm.cpp)
+bool fmDirtyFillOn();
+void fmRoAliasFrame();
+void setNativeVectors(bool on); // RL-NX: native math and arrays.
+bool nativeVectorsOn(); // RL-NX: saved Debug preference.
+void setNativeFifo(bool on); // RL-NX: native GX packet preparation.
+bool nativeFifoOn(); // RL-NX: saved menu row.
+void setNativeReverb(bool on); // RL-NX: whole-buffer HI reverb.
+bool nativeReverbOn(); // RL-NX: saved debug row.
+bool vmFrameOn(); // RL-NX: architectural pager epilogue.
+void setVmFrame(bool on); // RL-NX: VM FRAME saved debug row.
+void setVmCheck(bool on);  // RL-NX (Stage 16h): VM CHECK - live VM translations checked against the page table (vm.cpp)
+bool vmCheckOn();
+void vmCheckFrame();       // RL-NX (Stage 16h): game thread, once per vblank (vmCensusFrame)       // RL-NX (Stage 16c): game thread, once per vblank: applies a switch of the row (vm.cpp)
 constexpr u32 kMem1Size = 0x01800000;
 constexpr u32 kVmBase = 0x7E000000, kVmSize = 0x02000000;
 constexpr u32 kLockedCache = 0xE0000000, kLockedCacheSize = 0x4000;

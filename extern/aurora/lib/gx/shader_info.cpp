@@ -2,6 +2,9 @@
 
 #include "../gfx/recording.hpp"
 #include "uber.hpp"
+#include "native_components.hpp" // RL-NX: Owned semantic comparison ingress.
+#include "light_uniform_block.hpp" // RL-NX: Stage 64 byte-keyed FIFO uniform block.
+#include "light_direction_cache.hpp" // RL-NX: cached CPU normalization, no shader source change.
 
 #include <atomic>
 #include <cmath>
@@ -9,6 +12,40 @@
 
 #include <tracy/Tracy.hpp>
 
+// RL-NX: FIFO thread writes counters, reporter reads atomically; control defaults off.
+namespace {
+std::atomic<bool> s_uniformDirect{false};
+// RL-NX: Stage 64 control is shared; cache/counters belong to the FIFO owner.
+std::atomic<bool> s_fifoLightBlock{false};
+std::atomic<uint64_t> s_fifoLightCallsPublished{0},s_fifoLightReusedPublished{0};
+uint64_t s_fifoLightCalls=0,s_fifoLightReused=0;
+bool s_fifoLightReuseLogged=false;
+// RL-NX: Stage 38 independent default-off control and cumulative normalization decisions.
+std::atomic<bool> s_lightCache{false};
+std::atomic<uint64_t> s_lightHits{0}, s_lightMisses{0};
+std::atomic<uint64_t> s_uniformCalls{0}, s_uniformBytes{0}, s_uniformFallbacks{0};
+}
+extern "C" void rlnxUniformDirectSet(int on) { s_uniformDirect.store(on != 0, std::memory_order_relaxed); }
+// RL-NX: Stage 64 saved menu control and reporter snapshots, published every256 calls.
+extern "C" void rlnxFifoLightBlockSet(int on){s_fifoLightBlock.store(on!=0,std::memory_order_relaxed);}
+extern "C" int rlnxFifoLightBlockOn(){return s_fifoLightBlock.load(std::memory_order_relaxed);}
+extern "C" void rlnxFifoLightBlockTotals(uint64_t* calls,uint64_t* reused){
+  *calls=s_fifoLightCallsPublished.load(std::memory_order_relaxed);
+  *reused=s_fifoLightReusedPublished.load(std::memory_order_relaxed);
+}
+extern "C" int rlnxUniformDirectOn() { return s_uniformDirect.load(std::memory_order_relaxed); }
+extern "C" void rlnxUniformDirectTotals(uint64_t* calls, uint64_t* bytes, uint64_t* fallbacks) {
+  *calls=s_uniformCalls.load(std::memory_order_relaxed);
+  *bytes=s_uniformBytes.load(std::memory_order_relaxed);
+  *fallbacks=s_uniformFallbacks.load(std::memory_order_relaxed);
+}
+
+// RL-NX: Safe publication from guest menu to the FIFO; cached entries themselves belong only to the FIFO.
+extern "C" void rlnxLightCacheSet(int on) { s_lightCache.store(on!=0,std::memory_order_relaxed); }
+extern "C" int rlnxLightCacheOn() { return s_lightCache.load(std::memory_order_relaxed); }
+extern "C" void rlnxLightCacheTotals(uint64_t* hits,uint64_t* misses) {
+  *hits=s_lightHits.load(std::memory_order_relaxed); *misses=s_lightMisses.load(std::memory_order_relaxed);
+}
 namespace aurora::gx {
 namespace {
 constexpr Module Log{"aurora::gx"};
@@ -28,14 +65,29 @@ Light normalize_light_dir(Light light) {
   return light;
 }
 
-Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
+// RL-NX: Eight entries shared by specialized and uber serializers on the same FIFO thread.
+detail::LightDirectionCache<Light, GX::MaxLights> s_lightDirections;
+// RL-NX: Stage 64 contains only CPU bytes; valid across frame/storage changes.
+detail::LightUniformBlock<Light,GX::MaxLights> s_lightUniformBlock;
+void record_light_block(bool reused){
+  ++s_fifoLightCalls;s_fifoLightReused+=reused;
+  // RL-NX: Batched stores avoid shared atomic RMWs for every draw. Snapshots lag by at most255 calls.
+  if(s_fifoLightCalls==1 || !(s_fifoLightCalls&255)){
+    s_fifoLightCallsPublished.store(s_fifoLightCalls,std::memory_order_relaxed);
+    s_fifoLightReusedPublished.store(s_fifoLightReused,std::memory_order_relaxed);
+  }
+  if(s_fifoLightCalls==1)Log.info("FIFO LIGHT BLOCK executed ({} bytes)",sizeof(g_gxState.lights));
+  if(reused && !s_fifoLightReuseLogged){s_fifoLightReuseLogged=true;Log.info("FIFO LIGHT BLOCK reused identical input bytes");}
+}
+// RL-NX (Stage78): Read only the batch snapshot.
+Vec4<float> texture_size_bias(const gfx::TextureBind& tex, const GXState& gx) {
   auto width = static_cast<float>(tex.texObj.width());
   auto height = static_cast<float>(tex.texObj.height());
   float vpBias = 0.f;
   if (tex.ref && tex.ref->hasArbitraryMips) {
     const float viewportScale =
-        std::min(g_gxState.renderViewport.width / std::max(g_gxState.logicalViewport.width, 1.f),
-                 g_gxState.renderViewport.height / std::max(g_gxState.logicalViewport.height, 1.f));
+        std::min(gx.renderViewport.width / std::max(gx.logicalViewport.width, 1.f),
+                 gx.renderViewport.height / std::max(gx.logicalViewport.height, 1.f));
     const float replacementScale = static_cast<float>(tex.ref->size.width) / std::max(width, 1.f);
     vpBias = std::log2(viewportScale / std::max(replacementScale, 0.001f));
   }
@@ -210,20 +262,22 @@ f32 tex_offset(GXTexOffset offs) noexcept {
   }
 }
 
-u32 point_texcoord_mask() noexcept {
+// RL-NX (Stage78): Read only the batch snapshot.
+u32 point_texcoord_mask(const GXState& gx) noexcept {
   u32 mask = 0;
   for (int i = 0; i < MaxTexCoord; ++i) {
-    if (g_gxState.texCoordScales[i].pointOffset) {
+    if (gx.texCoordScales[i].pointOffset) {
       mask |= 1 << i;
     }
   }
   return mask;
 }
 
-u32 line_texcoord_mask() noexcept {
+// RL-NX (Stage78): Read only the batch snapshot.
+u32 line_texcoord_mask(const GXState& gx) noexcept {
   u32 mask = 0;
   for (int i = 0; i < MaxTexCoord; ++i) {
-    if (g_gxState.texCoordScales[i].lineOffset) {
+    if (gx.texCoordScales[i].lineOffset) {
       mask |= 1 << i;
     }
   }
@@ -491,37 +545,40 @@ void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info, 
   }
 }
 
-static Mat4x4<float> draw_projection() noexcept {
-  auto proj = g_gxState.proj;
+// RL-NX (Stage78): Read only the batch snapshot.
+static Mat4x4<float> draw_projection(const GXState& gx) noexcept {
+  auto proj = gx.proj;
   if constexpr (UseReversedZ) {
     proj.m2 = proj.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
   } else {
     proj.m2 = proj.m2 + proj.m3;
   }
-  apply_widescreen_scale(proj);
+  apply_widescreen_scale(proj, gx);
   return proj;
 }
 
 // The viewport's depth range is applied in the vertex shader (the render pass viewport always
 // spans 0-1): games may use ranges WebGPU cannot express, e.g. far = 10, where hardware
 // saturates the 24-bit depth.
-static Vec4<f32> draw_depth_range() noexcept {
-  const auto& vp = g_gxState.logicalViewport;
+// RL-NX (Stage78): Read only the batch snapshot.
+static Vec4<f32> draw_depth_range(const GXState& gx) noexcept {
+  const auto& vp = gx.logicalViewport;
   const f32 range = vp.zfar - vp.znear;
   return Vec4<f32>{UseReversedZ ? 1.f - vp.zfar : vp.znear, range, 0.f, 0.f};
 }
 
-static Fog draw_fog() noexcept {
-  const auto& state = g_gxState.fog;
-  const float logicalWidth = std::max(g_gxState.logicalViewport.width, 1.f);
-  const float renderWidth = std::max(g_gxState.renderViewport.width, 1.f);
+// RL-NX (Stage78): Read only the batch snapshot.
+static Fog draw_fog(const GXState& gx) noexcept {
+  const auto& state = gx.fog;
+  const float logicalWidth = std::max(gx.logicalViewport.width, 1.f);
+  const float renderWidth = std::max(gx.renderViewport.width, 1.f);
   Fog fog{
       .color = state.color,
       .a = state.a,
       .b = state.b,
       .c = state.c,
-      .rangeCenter = ((static_cast<float>(state.rangeCenter) - g_gxState.logicalViewport.left) / logicalWidth) * 2.f -
-                     1.f + (g_gxState.renderViewport.left / renderWidth) * 2.f,
+      .rangeCenter = ((static_cast<float>(state.rangeCenter) - gx.logicalViewport.left) / logicalWidth) * 2.f -
+                     1.f + (gx.renderViewport.left / renderWidth) * 2.f,
   };
   for (u32 i = 0; i < state.rangeK.size(); ++i) {
     const u32 source = (i & ~1u) | (1u - (i & 1u));
@@ -532,80 +589,107 @@ static Fog draw_fog() noexcept {
   return fog;
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+template<bool OwnerCaches, typename Writer> // RL-NX (Stage78): Immutable inputs; cache mutation only on compatibility owner.
+static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXState& gx, const std::array<Vec4<f32>, MaxTextures>* textureValues = nullptr) noexcept {
   buf.reserve_extra(info.uniformSize);
 
-  buf.append<f32>(g_gxState.renderViewport.width);
-  buf.append<f32>(g_gxState.renderViewport.height);
-  buf.append<f32>(g_gxState.logicalViewport.width);
-  buf.append<f32>(g_gxState.logicalViewport.height);
+  buf.template append<f32>(gx.renderViewport.width);
+  buf.template append<f32>(gx.renderViewport.height);
+  buf.template append<f32>(gx.logicalViewport.width);
+  buf.template append<f32>(gx.logicalViewport.height);
   if (info.lineMode != 0) {
     if (info.lineMode == 3) { // GX_POINTS
-      buf.append<f32>(static_cast<f32>(g_gxState.pointSize) / 6.f);
-      buf.append<f32>(1.0f);
-      buf.append<f32>(tex_offset(g_gxState.pointTexOffset));
-      buf.append<u32>(point_texcoord_mask());
+      buf.template append<f32>(static_cast<f32>(gx.pointSize) / 6.f);
+      buf.template append<f32>(1.0f);
+      buf.template append<f32>(tex_offset(gx.pointTexOffset));
+      buf.template append<u32>(point_texcoord_mask(gx));
     } else { // GX_LINES / GX_LINESTRIP
-      buf.append<f32>(static_cast<f32>(g_gxState.lineWidth) / 6.f);
-      buf.append<f32>(g_gxState.lineHalfAspect ? 0.5f : 1.f);
-      buf.append<f32>(tex_offset(g_gxState.lineTexOffset));
-      buf.append<u32>(line_texcoord_mask());
+      buf.template append<f32>(static_cast<f32>(gx.lineWidth) / 6.f);
+      buf.template append<f32>(gx.lineHalfAspect ? 0.5f : 1.f);
+      buf.template append<f32>(tex_offset(gx.lineTexOffset));
+      buf.template append<u32>(line_texcoord_mask(gx));
     }
   }
-  buf.append(draw_projection());
-  buf.append(draw_depth_range());
+  buf.append(draw_projection(gx));
+  buf.append(draw_depth_range(gx));
   if (info.zFreeze) {
-    buf.append(g_gxState.zFreezePlane);
+    buf.append(gx.zFreezePlane);
   }
   if (info.nbtCache) {
-    buf.append(g_gxState.nbtCache[0]);
-    buf.append(g_gxState.nbtCache[1]);
+    buf.append(gx.nbtCache[0]);
+    buf.append(gx.nbtCache[1]);
   }
 
-  for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].pos);
+  // RL-NX (Stage103): bulk contiguous matrix writes reduce per-element append overhead on ~2,620 draws/frame.
+  {
+    std::array<Mat3x4<float>, MaxPnMtx> posBlock;
+    for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
+    buf.append(posBlock.data(), sizeof(posBlock));
   }
-
-  for (int i = 0; i < MaxTexMtx; i++) {
-    buf.append(g_gxState.texMtxs[i]);
-  }
+  buf.append(gx.texMtxs.data(), sizeof(gx.texMtxs));
   // XF row 60 (GX_IDENTITY) used as a position matrix
-  buf.append(Mat3x4<float>{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}});
-
-  for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].nrm);
+  static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
+  {
+    std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
+    for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
+    buf.append(nrmBlock.data(), sizeof(nrmBlock));
   }
 
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {
     if (info.loadsTevReg.test(i)) {
-      buf.append(g_gxState.colorRegs[i]);
+      buf.append(gx.colorRegs[i]);
     }
   }
   if (info.lightingEnabled) {
+    // RL-NX: Pure workers do not touch normalization caches, logging, controls, or counters.
+    if constexpr (!OwnerCaches) {
+      for (const auto& light : gx.lights) buf.append(normalize_light_dir(light));
+    } else {
     // Lights
-    static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
-    for (const auto& light : g_gxState.lights) {
-      buf.append(normalize_light_dir(light));
+    static_assert(sizeof(gx.lights) == 80 * GX::MaxLights);
+    // RL-NX: Keep the live Light's color/position/attenuation; reuse only bit-identical direction normalization.
+    const bool cache=s_lightCache.load(std::memory_order_relaxed);
+    uint64_t hits=0;
+    // RL-NX: Stage 64 reuse only the normalized light bytes. Channel masks and
+    // every other uniform field below are still sampled/serialized live.
+    if(s_fifoLightBlock.load(std::memory_order_relaxed)){
+      bool reused=false;
+      const auto& block=s_lightUniformBlock.get(gx.lights,cache,
+        [&](const Light& light,std::size_t slot){
+          bool hit=false;auto packed=s_lightDirections.get(light,slot,cache,normalize_light_dir,hit);hits+=hit;return packed;
+        },reused);
+      if(reused)hits=GX::MaxLights;
+      buf.append(block.data(),sizeof(block));
+      record_light_block(reused);
+    }else{
+    for (u32 i=0;i<GX::MaxLights;++i) {
+      bool hit=false;
+      buf.append(s_lightDirections.get(gx.lights[i],i,cache,normalize_light_dir,hit));
+      hits+=hit;
+    }
+    }
+    if(cache) { s_lightHits.fetch_add(hits,std::memory_order_relaxed); s_lightMisses.fetch_add(GX::MaxLights-hits,std::memory_order_relaxed); }
     }
     // Light state for all channels
     for (int i = 0; i < 4; ++i) {
-      buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
+      buf.template append<u32>(gx.colorChannelState[i].lightMask.to_ulong());
     }
   }
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
     if (!info.sampledColorChannels.test(i)) {
       continue;
     }
-    const auto& ccc = g_gxState.colorChannelConfig[i];
-    const auto& ccs = g_gxState.colorChannelState[i];
+    const auto& ccc = gx.colorChannelConfig[i];
+    const auto& ccs = gx.colorChannelState[i];
     if (ccc.lightingEnabled && ccc.ambSrc == GX_SRC_REG) {
       buf.append(ccs.ambColor);
     }
     if (ccc.matSrc == GX_SRC_REG) {
       buf.append(ccs.matColor);
     }
-    const auto& ccca = g_gxState.colorChannelConfig[i + GX_ALPHA0];
-    const auto& ccsa = g_gxState.colorChannelState[i + GX_ALPHA0];
+    const auto& ccca = gx.colorChannelConfig[i + GX_ALPHA0];
+    const auto& ccsa = gx.colorChannelState[i + GX_ALPHA0];
     if (ccca.lightingEnabled && ccca.ambSrc == GX_SRC_REG) {
       buf.append(ccsa.ambColor);
     }
@@ -615,23 +699,28 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
   for (int i = 0; i < info.sampledKColors.size(); ++i) {
     if (info.sampledKColors.test(i)) {
-      buf.append(g_gxState.kcolors[i]);
+      buf.append(gx.kcolors[i]);
     }
   }
   if (info.usesPTTexMtx.any()) {
-    for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
-      buf.append(g_gxState.ptTexMtxs[i]);
-    }
+    // RL-NX (Stage103): single 960B bulk copy instead of 20 append calls.
+    buf.append(gx.ptTexMtxs.data(), sizeof(gx.ptTexMtxs));
   }
   if (info.usesFog) {
-    buf.append(draw_fog());
+    buf.append(draw_fog(gx));
   }
-  for (const auto& scale : g_gxState.texCoordScales) {
-    buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, 0.0f, 0.0f});
+  {
+    // RL-NX (Stage103): single 128B bulk copy for texCoordScales.
+    std::array<Vec4<f32>, MaxTexCoord> scaleBlock;
+    for (size_t i = 0; i < gx.texCoordScales.size(); ++i) {
+      scaleBlock[i] = Vec4<f32>{static_cast<f32>(gx.texCoordScales[i].scaleS) + 1.0f,
+                                static_cast<f32>(gx.texCoordScales[i].scaleT) + 1.0f, 0.0f, 0.0f};
+    }
+    buf.append(scaleBlock.data(), sizeof(scaleBlock));
   }
   if (info.usedIndTexMtxs.any()) {
     for (u32 i = 0; i < MaxIndTexMtxs; ++i) {
-      const auto& mtx = g_gxState.indTexMtxs[i];
+      const auto& mtx = gx.indTexMtxs[i];
       buf.append(Vec4{mtx.mtx.m0.x, mtx.mtx.m0.y, mtx.mtx.m1.x, mtx.mtx.m1.y});
       buf.append(Vec4{mtx.mtx.m2.x, mtx.mtx.m2.y, std::exp2f(mtx.scaleExp), 0.0f});
     }
@@ -640,12 +729,34 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     if (!info.sampledTextures.test(i)) {
       continue;
     }
-    buf.append(texture_size_bias(get_texture(static_cast<GXTexMapID>(i))));
+    buf.append(textureValues ? (*textureValues)[i] : texture_size_bias(gx.textures[i], gx)); // RL-NX: Frozen resource metadata on native workers.
   }
 }
+// RL-NX: Original owner-only callers retain existing cache controls and output bytes.
+template<typename Writer> static void fill_uniform(Writer& writer, const ShaderInfo& info) noexcept {
+  fill_uniform_state<true>(writer, info, g_gxState);
+}
+// RL-NX: Native scene preparation writes its reserved span without global GX access.
+void write_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderInfo& info) noexcept {
+  fill_uniform_state<false>(writer, info, state);
+}
+
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
+  // RL-NX: Fill the existing byte serializer directly into its final frame allocation.
+  if (s_uniformDirect.load(std::memory_order_relaxed)) {
+    gfx::Range range;
+    const auto fill = [](gfx::UniformWriter& writer, const void* context) noexcept {
+      fill_uniform(writer, *static_cast<const ShaderInfo*>(context));
+    };
+    if (gfx::try_fill_uniform(info.uniformSize, fill, &info, range)) {
+      s_uniformCalls.store(s_uniformCalls.load(std::memory_order_relaxed)+1, std::memory_order_relaxed);
+      s_uniformBytes.store(s_uniformBytes.load(std::memory_order_relaxed)+range.size, std::memory_order_relaxed);
+      return range;
+    }
+    s_uniformFallbacks.store(s_uniformFallbacks.load(std::memory_order_relaxed)+1, std::memory_order_relaxed);
+  }
   static ByteBuffer buf;
   buf.clear();
   fill_uniform(buf, info);
@@ -751,67 +862,77 @@ u32 uber_tev_op(const TevOp& o) noexcept {
 }
 } // namespace
 
-gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info) noexcept {
-  ZoneScoped;
-  static UberUniform u;
+template<bool OwnerCaches> // RL-NX (Stage78): No static scratch or implicit state on workers.
+static void fill_uber_uniform(UberUniform& u, const ShaderConfig& config, const ShaderInfo& info, const GXState& gx, const std::array<Vec4<f32>, MaxTextures>* textureValues = nullptr) noexcept {
   u = {};
-  u.renderViewport[0] = g_gxState.renderViewport.width;
-  u.renderViewport[1] = g_gxState.renderViewport.height;
-  u.logicalViewport[0] = g_gxState.logicalViewport.width;
-  u.logicalViewport[1] = g_gxState.logicalViewport.height;
+  u.renderViewport[0] = gx.renderViewport.width;
+  u.renderViewport[1] = gx.renderViewport.height;
+  u.logicalViewport[0] = gx.logicalViewport.width;
+  u.logicalViewport[1] = gx.logicalViewport.height;
   if (config.lineMode == 3) { // GX_POINTS
-    u.line[0] = static_cast<f32>(g_gxState.pointSize) / 6.f;
+    u.line[0] = static_cast<f32>(gx.pointSize) / 6.f;
     u.line[1] = 1.f;
-    u.line[2] = tex_offset(g_gxState.pointTexOffset);
-    u.lineMask = point_texcoord_mask();
+    u.line[2] = tex_offset(gx.pointTexOffset);
+    u.lineMask = point_texcoord_mask(gx);
   } else if (config.lineMode != 0) { // GX_LINES / GX_LINESTRIP
-    u.line[0] = static_cast<f32>(g_gxState.lineWidth) / 6.f;
-    u.line[1] = g_gxState.lineHalfAspect ? 0.5f : 1.f;
-    u.line[2] = tex_offset(g_gxState.lineTexOffset);
-    u.lineMask = line_texcoord_mask();
+    u.line[0] = static_cast<f32>(gx.lineWidth) / 6.f;
+    u.line[1] = gx.lineHalfAspect ? 0.5f : 1.f;
+    u.line[2] = tex_offset(gx.lineTexOffset);
+    u.lineMask = line_texcoord_mask(gx);
   }
-  u.proj = draw_projection();
-  u.depthRange = draw_depth_range();
-  u.zfreezePlane = g_gxState.zFreezePlane;
+  u.proj = draw_projection(gx);
+  u.depthRange = draw_depth_range(gx);
+  u.zfreezePlane = gx.zFreezePlane;
   for (u32 i = 0; i < MaxPnMtx; ++i) {
-    u.postexMtx[i] = g_gxState.pnMtx[i].pos;
-    u.nrmMtx[i] = g_gxState.pnMtx[i].nrm;
+    u.postexMtx[i] = gx.pnMtx[i].pos;
+    u.nrmMtx[i] = gx.pnMtx[i].nrm;
   }
   for (u32 i = 0; i < MaxTexMtx; ++i) {
-    u.postexMtx[MaxPnMtx + i] = g_gxState.texMtxs[i];
+    u.postexMtx[MaxPnMtx + i] = gx.texMtxs[i];
   }
   u.postexMtx[MaxPnMtx + MaxTexMtx] = Mat3x4<float>{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  // RL-NX: Worker normalization has no shared cache or counter writes.
+  if constexpr (!OwnerCaches) {
+    for (u32 i=0;i<GX::MaxLights;++i) u.lights[i]=normalize_light_dir(gx.lights[i]);
+  } else {
+  // RL-NX: The uber shader uses the identical byte-preserving direction cache and original fallback.
+  const bool cache=s_lightCache.load(std::memory_order_relaxed);
+  uint64_t lightHits=0;
   for (u32 i = 0; i < GX::MaxLights; ++i) {
-    u.lights[i] = normalize_light_dir(g_gxState.lights[i]);
+    bool hit=false;
+    u.lights[i]=s_lightDirections.get(gx.lights[i],i,cache,normalize_light_dir,hit);
+    lightHits+=hit;
+  }
+  if(cache) { s_lightHits.fetch_add(lightHits,std::memory_order_relaxed); s_lightMisses.fetch_add(GX::MaxLights-lightHits,std::memory_order_relaxed); }
   }
   for (u32 i = 0; i < MaxTevRegs; ++i) {
-    u.tevRegs[i] = g_gxState.colorRegs[i];
+    u.tevRegs[i] = gx.colorRegs[i];
   }
   for (u32 i = 0; i < MaxKColors; ++i) {
-    u.kcolors[i] = g_gxState.kcolors[i];
+    u.kcolors[i] = gx.kcolors[i];
   }
   for (u32 c = 0; c < MaxColorChannels; ++c) {
     const auto& cc = config.colorChannels[c];
-    const auto& state = g_gxState.colorChannelState[c];
+    const auto& state = gx.colorChannelState[c];
     u.chanAmb[c] = state.ambColor;
     u.chanMat[c] = state.matColor;
     u.chans[c] = static_cast<u32>(cc.lightingEnabled) | static_cast<u32>(cc.matSrc == GX_SRC_VTX) << 1 |
                  static_cast<u32>(cc.ambSrc == GX_SRC_VTX) << 2 | (static_cast<u32>(cc.diffFn) & 3) << 3 |
                  (static_cast<u32>(cc.attnFn) & 3) << 5 | (static_cast<u32>(state.lightMask.to_ulong()) & 0xFF) << 8;
   }
-  u.fog = draw_fog();
+  u.fog = draw_fog(gx);
   for (u32 i = 0; i < MaxTexCoord; ++i) {
-    const auto& scale = g_gxState.texCoordScales[i];
+    const auto& scale = gx.texCoordScales[i];
     u.texcoordScale[i] = Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, 0.0f, 0.0f};
   }
   for (u32 i = 0; i < MaxIndTexMtxs; ++i) {
-    const auto& mtx = g_gxState.indTexMtxs[i];
+    const auto& mtx = gx.indTexMtxs[i];
     u.indMtx[i * 2] = Vec4{mtx.mtx.m0.x, mtx.mtx.m0.y, mtx.mtx.m1.x, mtx.mtx.m1.y};
     u.indMtx[i * 2 + 1] = Vec4{mtx.mtx.m2.x, mtx.mtx.m2.y, std::exp2f(mtx.scaleExp), 0.0f};
   }
   for (u32 i = 0; i < MaxTextures; ++i) {
     if (info.sampledTextures.test(i)) {
-      u.texSizeBias[i] = texture_size_bias(get_texture(static_cast<GXTexMapID>(i)));
+      u.texSizeBias[i] = textureValues ? (*textureValues)[i] : texture_size_bias(gx.textures[i], gx); // RL-NX:
     }
   }
 
@@ -902,7 +1023,7 @@ gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info
     }
     const bool post = t.postMtx != GX_PTIDENTITY;
     if (post) {
-      u.tcgPost[i] = g_gxState.ptTexMtxs[((t.postMtx - GX_PTTEXMTX0) / 3) % MaxPTTexMtx];
+      u.tcgPost[i] = gx.ptTexMtxs[((t.postMtx - GX_PTTEXMTX0) / 3) % MaxPTTexMtx];
     }
     u.tcgs[i][0] = kind | (kind == 2 ? static_cast<u32>(t.type - GX_TG_BUMP0) << 4 : 0u);
     u.tcgs[i][1] = static_cast<u32>(t.src);
@@ -930,7 +1051,7 @@ gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info
   }
 
   u.counts[0] = stageCount;
-  u.counts[1] = g_gxState.numTexGens;
+  u.counts[1] = gx.numTexGens;
   u.counts[2] = config.numIndStages;
   u.counts[3] = config.vtxStride;
   const auto& ac = config.alphaCompare;
@@ -952,8 +1073,68 @@ gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info
   }
   u.flags[3] |= static_cast<u32>(info.usedIndStages.any());
   u.flags[3] |= static_cast<u32>(config.attrs[GX_VA_NRM].attrType != GX_NONE) << 7;
-  u.nbtCache[0] = g_gxState.nbtCache[0];
-  u.nbtCache[1] = g_gxState.nbtCache[1];
+  u.nbtCache[0] = gx.nbtCache[0];
+  u.nbtCache[1] = gx.nbtCache[1];
+
+}
+// RL-NX: Compatibility reuses its owner scratch; native jobs have independent stack output.
+gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info) noexcept {
+  ZoneScoped;
+  static UberUniform u;
+  fill_uber_uniform<true>(u, config, info, g_gxState);
   return gfx::push_uniform(reinterpret_cast<const u8*>(&u), sizeof(u));
 }
+// RL-NX: Run on the resource owner while texture versions are stable, before publication.
+std::array<Vec4<f32>, MaxTextures> capture_scene_texture_constants(const GXState& state, const ShaderInfo& info) noexcept {
+  std::array<Vec4<f32>, MaxTextures> values{};
+  for (size_t i=0;i<values.size();++i) if (info.sampledTextures.test(i)) values[i]=texture_size_bias(state.textures[i],state);
+  return values;
+}
+// RL-NX (Stage79): Separate binding slices, preserving the existing shader-visible values.
+void write_scene_constants(const scene::ConstantLayout& layout, std::array<scene::ConstantSpan, scene::ConstantBlockCount> spans, const GXState& state, const ShaderConfig& config, const ShaderInfo& info, const std::array<Vec4<f32>, MaxTextures>& textureValues, bool uber) noexcept {
+  scene::ConstantWriter writer(layout, spans);
+  if (uber) {
+    UberUniform values;
+    fill_uber_uniform<false>(values, config, info, state, &textureValues);
+    writer.append(values);
+  } else {
+    fill_uniform_state<false>(writer, info, state, &textureValues);
+  }
+  writer.finish();
+}
+void write_uber_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderConfig& config, const ShaderInfo& info) noexcept {
+  UberUniform u;
+  fill_uber_uniform<false>(u, config, info, state);
+  writer.append(&u, sizeof(u));
+}
+
+
+// RL-NX (Stage81): Canonical ingress for comparison/control; workers never receive GXState or TextureRef.
+scene::ComponentCapture scene::capture_scene_components(const GXState& gx,const ShaderConfig& config,u32 targetWidth) {
+  ComponentCapture out;
+  out.view.raster=gx.renderViewport;out.view.scissor=gx.renderScissor;
+  out.view.renderSize={gx.renderViewport.width,gx.renderViewport.height};out.view.logicalSize={gx.logicalViewport.width,gx.logicalViewport.height};
+  out.view.projection=draw_projection(gx);out.view.depthRange=draw_depth_range(gx);out.view.fog=draw_fog(gx);
+  if(config.fogRangeEnabled){
+    out.view.fogRange.resize(targetWidth);const auto& fog=out.view.fog;
+    for(u32 x=0;x<targetWidth;++x){const f32 screenX=((f32(x)+.5f)/std::max(gx.renderViewport.width,1.f))*2.f-1.f;
+      const f32 offset=screenX-fog.rangeCenter,rangeIndex=std::clamp(9.f-std::abs(offset)*9.f,0.f,9.f);
+      const u32 lower=u32(rangeIndex),upper=std::min(lower+1,9u);const f32 fraction=rangeIndex-f32(lower);
+      const f32 k=std::max(fog.rangeK[lower/4][lower%4]*(1.f-fraction)+fog.rangeK[upper/4][upper%4]*fraction,.000001f);
+      out.view.fogRange[x]=std::sqrt(offset*offset+k*k)/k;
+    }
+  }
+  out.material.kcolors=gx.kcolors;out.material.numTexGens=gx.numTexGens;
+  out.material.textureViewSizes={gx.renderViewport.width,gx.renderViewport.height,gx.logicalViewport.width,gx.logicalViewport.height}; // RL-NX: Capture bias dependency.
+  for(u32 i=0;i<8;++i){const auto& scale=gx.texCoordScales[i];out.material.scales[i]={f32(scale.scaleS)+1.f,f32(scale.scaleT)+1.f,0,0};out.material.textures[i]=texture_size_bias(gx.textures[i],gx);}
+  for(u32 i=0;i<3;++i){const auto& m=gx.indTexMtxs[i];out.material.indirect[i*2]={m.mtx.m0.x,m.mtx.m0.y,m.mtx.m1.x,m.mtx.m1.y};out.material.indirect[i*2+1]={m.mtx.m2.x,m.mtx.m2.y,std::exp2f(m.scaleExp),0};}
+  for(u32 i=0;i<MaxPnMtx;++i){out.instance.positions[i]=gx.pnMtx[i].pos;out.instance.normals[i]=gx.pnMtx[i].nrm;}
+  out.instance.textures=gx.texMtxs;out.instance.postTextures=gx.ptTexMtxs;out.instance.tev=gx.colorRegs;
+  for(u32 i=0;i<4;++i){out.instance.ambient[i]=gx.colorChannelState[i].ambColor;out.instance.material[i]=gx.colorChannelState[i].matColor;out.lights.masks[i]=u32(gx.colorChannelState[i].lightMask.to_ulong());}
+  out.lights.lights=gx.lights;out.draw.plane=gx.zFreezePlane;out.draw.nbt=gx.nbtCache;
+  if(config.lineMode==3){out.draw.line={f32(gx.pointSize)/6.f,1.f,tex_offset(gx.pointTexOffset)};out.draw.lineMask=point_texcoord_mask(gx);}
+  else if(config.lineMode){out.draw.line={f32(gx.lineWidth)/6.f,gx.lineHalfAspect?.5f:1.f,tex_offset(gx.lineTexOffset)};out.draw.lineMask=line_texcoord_mask(gx);}
+  return out;
+}
+
 } // namespace aurora::gx

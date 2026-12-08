@@ -31,6 +31,7 @@ struct Config {
     std::set<uint32_t> idleLoops;            // spin-wait loop heads: block until an event is due
     std::set<uint32_t> vmFns;                // RL-NX (Stage 9): functions whose every access gets them ("F <entry>" lines)
     std::set<uint32_t> vmSites;              // RL-NX (Stage 9): guest pcs whose accesses get the inline VM forms (vmsites.txt)
+    std::set<uint32_t> runtimeGqr0;          // RL-NX: Stage 58 guarded originals retain their actual GQR0 input.
     std::set<uint32_t> abiHooks;             // RL-NX (Stage 9): hle hooks that keep their callers' call-site summaries
     std::set<uint32_t> fmFns;                // RL-NX (Stage 11): fastmem: functions whose accesses stay tested ("F <entry>")
     std::set<uint32_t> fmSites;              // RL-NX (Stage 11): fastmem: guest pcs whose accesses stay tested (fmchecked.txt)

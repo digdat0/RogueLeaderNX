@@ -63,6 +63,9 @@ void destroy_block(DkMemBlock b) {
 
 constexpr uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
+// RL-NX (Stage79): Keep resource charges alive through the same fence as their actual blocks.
+struct RetiredBlock { DkMemBlock block; std::shared_ptr<const void> lifetime; };
+
 // ---- per-frame slots: a fence, a stream slice and a command memory slice each
 struct Slot {
     DkFence fence{};      // after the commands of the frame that used the slot last
@@ -74,7 +77,7 @@ struct Slot {
     std::vector<std::pair<DkMemBlock, uint32_t>> cmdOverflow;
     size_t cmdOverflowUsed = 0;
     std::vector<ImageAlloc> retired;   // image memory freed while the slot's frame was recorded
-    std::vector<DkMemBlock> retiredBlocks;
+    std::vector<RetiredBlock> retiredBlocks; // RL-NX:
 };
 Slot g_slots[kFrames];
 uint32_t g_slot = 0;
@@ -96,7 +99,7 @@ uint32_t g_codeUsed = 0;
 // frees from other threads, handed to the render worker's next frame
 std::mutex g_deferredMutex;
 std::vector<ImageAlloc> g_deferredImages;
-std::vector<DkMemBlock> g_deferredBlocks;
+std::vector<RetiredBlock> g_deferredBlocks; // RL-NX:
 
 // The command buffer asks for memory during a frame (frame_begin feeds the first 64 KB): the next
 // 64 KB of this frame's slice, then the slot's overflow blocks.
@@ -298,8 +301,9 @@ void frame_begin(uint64_t frame) {
                   (unsigned long long)(frame - kFrames), (waited + 1) * 2, int(r),
                   dkQueueIsInErrorState(R.queue) ? "; the queue is in an error state" : "");
             if (waited >= 4) {
-                dklog("giving up on the fence: continuing (the slot's memory may still be in use)");
-                break;
+                // RL-NX: The GPU still owns this slot. Reuse would overwrite live commands/uploads and falsely retire resources.
+                fatal("frame %llu: GPU fence for frame %llu did not finish; refusing to recycle its memory",
+                      (unsigned long long)frame, (unsigned long long)(frame - kFrames));
             }
         }
         note_completed(s.frame);
@@ -323,7 +327,8 @@ void frame_begin(uint64_t frame) {
         if (!s.retired.empty()) trim_image_chunks();
     }
     s.retired.clear();
-    for (DkMemBlock b : s.retiredBlocks) {
+    for (const auto& retired : s.retiredBlocks) {
+        DkMemBlock b = retired.block; // RL-NX: Charge released only after destroy_block.
         g_stats.blockBytes -= dkMemBlockGetSize(b);
         destroy_block(b);
     }
@@ -481,10 +486,10 @@ Block block_create(uint32_t size, const char* what) {
 }
 
 // Destroys the block once the GPU is past the frame that may still use it.
-void block_free_deferred(DkMemBlock b) {
+void block_free_deferred(DkMemBlock b, std::shared_ptr<const void> lifetime) {
     if (!b) return;
     std::lock_guard<std::mutex> lock(g_deferredMutex);
-    g_deferredBlocks.push_back(b);
+    g_deferredBlocks.push_back({b, std::move(lifetime)}); // RL-NX:
 }
 
 // COS_DK_SHADER_SCHED (diagnostic, SwitchWakerHD's grass-speck bisection, bisect.cpp at 936f415): uam's Maxwell

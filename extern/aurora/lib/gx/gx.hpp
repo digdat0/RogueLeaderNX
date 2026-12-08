@@ -473,14 +473,15 @@ struct GXState {
   std::array<u32, XfRegCount> xfRegCache{};
   std::bitset<XfRegCount> xfRegValid;
 
-  void clearVtxSizeCache() { lastVtxFmt = GX_MAX_VTXFMT; }
+  uint64_t inputGeneration=1; // RL-NX: Stage69 CP/API input mutations invalidate prepared compatibility.
+  void clearVtxSizeCache() { ++inputGeneration;lastVtxFmt = GX_MAX_VTXFMT; }
 };
 extern GXState g_gxState;
 
 // Widescreen: the per-draw projection scales (see widescreen_scale in command_processor.cpp)
 // applied to a projection as the vertex shader receives it.
-inline void apply_widescreen_scale(Mat4x4<float>& proj) noexcept {
-  const auto& s = g_gxState;
+// RL-NX (Stage78): Frozen-state projection preparation is safe for independent native batches.
+inline void apply_widescreen_scale(Mat4x4<float>& proj, const GXState& s) noexcept {
   if (s.projXScale != 1.f || s.projXOffsetScale != 1.f) {
     const float x = s.projXScale;
     proj.m0 = proj.m0 * Vec4{x, x, x * s.projXOffsetScale, x};
@@ -496,7 +497,10 @@ inline void apply_widescreen_scale(Mat4x4<float>& proj) noexcept {
   if (s.projYAdd != 0.f) {
     proj.m1 = proj.m1 + proj.m3 * Vec4{s.projYAdd, s.projYAdd, s.projYAdd, s.projYAdd};
   }
-}struct ShaderInfo;
+}
+// RL-NX: Compatibility keeps the existing owner-only entry point.
+inline void apply_widescreen_scale(Mat4x4<float>& proj) noexcept { apply_widescreen_scale(proj, g_gxState); }
+struct ShaderInfo;
 
 void initialize() noexcept;
 void shutdown() noexcept;
@@ -566,7 +570,8 @@ struct ShaderConfig {
   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
   u8 fogRangeEnabled : 1 = false;
   u8 zFreeze : 1 = false; // depth from the zfreeze reference plane (GenMode bit 19)
-  u8 pad1 : 4 = 0;
+  u8 sceneConstants : 1 = false; // RL-NX (Stage79): Versioned five-block native binding schema.
+  u8 pad1 : 3 = 0;
   u8 pad2 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;
@@ -612,6 +617,8 @@ struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
 };
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
+// RL-NX (Stage78): Pure semantic material compilation; no global GX state or GPU/cache mutation.
+void populate_pipeline_config(PipelineConfig& config, const GXState& state, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
 // Clears state the shader does not read (konst selectors of stages without a KONST input), so
 // equal shaders share one pipeline; also applied to configs loaded from the pipeline cache.
 void normalize_pipeline_config(PipelineConfig& config) noexcept;
@@ -622,6 +629,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
                                 uint32_t normalAttachment = UINT32_MAX) noexcept;
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
                                 DstAlphaMode dstAlphaMode) noexcept;
+void clear_prepared_resources() noexcept; // RL-NX: Stage69 FIFO-owned bounded reuse.
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept;
 
 u8 comp_type_size(GXAttr attr, GXCompType type) noexcept;

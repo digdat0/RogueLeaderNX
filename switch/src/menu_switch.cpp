@@ -23,7 +23,11 @@
 #include <string>  // RL-NX: savePrefs keeps the file's other lines
 #include <sys/stat.h>  // RL-NX: mkdir for config/
 
+#include "input_tape.h" // RL-NX: plain API, no ctx.h in GCC menu.
 #include "hotkeys.h"  // RL-NX: the - menu's presses (SDL path)
+#include "gfx/bridge_timing.h"  // RL-NX: the worker timing switch.
+#include "native_jobs.h" // RL-NX: independent native array workers.
+#include "tex_jobs.h"  // RL-NX:
 
 namespace rt {
 void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx.h (Clang only)
@@ -34,6 +38,9 @@ void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx
 // needs are declared here instead.
 namespace rt::gfx {
 void setStatsEnabled(bool on);
+void setVertexLayoutCache(bool on);  // RL-NX: gx_bridge.cpp
+bool vertexLayoutCacheOn();  // RL-NX:
+void setBridgeBpFast(bool on); bool bridgeBpFastOn(); // RL-NX: Stage 63 common BP dispatch.
 void setBridgeThread(bool on);  // RL-NX (9.53): GX THREAD - GX commands decoded on the bridge worker
 bool bridgeThreadOn();
 void setGpThread(bool on);  // RL-NX (9.57): GP THREAD - the CP stream split on the bridge worker
@@ -62,12 +69,49 @@ extern "C" const char rl_nx_version_label[];  // RL-NX (2026-11-27): "v0.1.0 456
 namespace rt {
 void gxSetFastPipe(bool on);  // RL-NX (Stage 4): FAST PIPE - gather pipe stores straight into the buffer (gx_fifo.cpp)
 bool gxFastPipe();
+void setRegCall(bool on); // RL-NX: integer leaf host-register calls.
+extern bool g_regCallEnabled; // RL-NX: guest thread reads the saved switch.
 void setNativeMtx(bool on);  // RL-NX (Stage 9): NATIVE MTX - the matrix natives (hle_mtx.cpp)
 bool nativeMtxOn();
 void musyxSetFast(bool on);  // RL-NX (audit 2026-11-27): DSP FAST (hw/musyx_dsp.cpp)
 bool musyxFastOn();
+void musyxSetDspThread(bool on);  // RL-NX (Stage 13): DSP THREAD - MusyX command lists mixed on their own thread
+bool musyxDspThreadOn();
 void setNativeMovie(bool on);  // RL-NX (Stage 10): NATIVE MOVIE - .movie frames through libjpeg-turbo (hle_movie.cpp)
 bool nativeMovieOn();
+void setFmRoAlias(bool on);  // RL-NX (Stage 16c): FM RO ALIAS (vm.cpp)
+bool fmRoAliasOn();
+void setFmVmAlias(bool on);  // RL-NX: vm.cpp
+bool fmVmAliasOn();  // RL-NX:
+void setFmDirtyFill(bool on);  // RL-NX (Stage 16g): FM DIRTY FILL (vm.cpp)
+bool fmDirtyFillOn();
+void setNativeVectors(bool on); // RL-NX: Stage 24.
+bool nativeVectorsOn();
+void setPsq37(bool); bool psq37On(); // RL-NX: Stage 39 independent loop controls.
+void setPsq33(bool); bool psq33On(); // RL-NX:
+void setSlowLeaf(bool on);  // RL-NX (Stage 40): SLOW LEAF (memory_switch.cpp)
+bool slowLeafOn();
+// RL-NX: Stage 41. Persisted native controls.
+void hotNativeBoot(bool,bool); void setHotMaster(bool); void setHotLights(bool);
+bool hotMasterOn(); bool hotLightsOn();
+void hotCollisionBoot(bool); void setHotCollision(bool); bool hotCollisionOn(); // RL-NX: Stage 42.
+void hotCullingBoot(bool); void setHotCulling(bool); bool hotCullingOn(); // RL-NX: Stage 43.
+void hotObjectsBoot(bool); void setHotObjects(bool); bool hotObjectsOn(); // RL-NX: Stage 45.
+void hotDrawingBoot(bool); void setHotDrawing(bool); bool hotDrawingOn(); // RL-NX: Stage 46.
+void hotRanksBoot(bool); void setHotRanks(bool); bool hotRanksOn(); // RL-NX: Stage 48.
+void hotOtherGroupsBoot(bool,bool); void setHotTerrain(bool); void setHotLarge(bool); bool hotTerrainOn(); bool hotLargeOn();
+void setPsqLoop(bool on); // RL-NX: single-loop quantization specialization.
+bool psqLoopOn(); // RL-NX: // RL-NX: Stage 24.
+void setNativeFifo(bool on); // RL-NX: Stage 23.
+bool nativeFifoOn(); // RL-NX: Stage 23.
+void setNativeReverb(bool on); // RL-NX: Stage 22a.
+bool nativeReverbOn(); // RL-NX: Stage 22a.
+bool vmFrameOn(); // RL-NX: Stage 16l.
+void setVmFrame(bool on); // RL-NX: Stage 16l.
+void setVmCheck(bool on);  // RL-NX (Stage 16h): VM CHECK (vm.cpp)
+bool vmCheckOn();
+void setStallTrace(bool on);  // RL-NX: watchdog guest/device snapshots.
+bool stallTraceOn();  // RL-NX:
 void vmCensusSet(bool on);  // RL-NX (Stage 9): VM CENSUS - VM access sites to logs/vmcensus.txt (memory_switch.cpp)
 bool vmCensusOn();
 }
@@ -93,18 +137,87 @@ extern "C" void rlPmSetEnabled(int on);       // RL-NX: PERF LOG lines (perfmon_
 extern "C" int rlPmEnabled(void);
 extern "C" void rlnxGpuTimingSet(int on);     // RL-NX: GPU TIMING (perfmon_switch.cpp -> gpu_timing.cpp)
 extern "C" int rlnxGpuTimingEnabled(void);
+#ifdef AURORA_GFX_DEKO3D
+extern "C" void aurora_set_direct_renderer(bool on); // RL-NX: NATIVE GX adapter switch.
+extern "C" void aurora_set_native_cache(bool on); // RL-NX: Per-pass native object reuse.
+extern "C" bool aurora_native_cache(); // RL-NX:
+extern "C" bool aurora_direct_renderer(); // RL-NX: NATIVE GX adapter state.
+#endif
 extern "C" void aurora_set_frame_overlap(bool value);  // RL-NX (Stage 7): FRAME OVERLAP (extern/aurora/lib/aurora.cpp)
 extern "C" bool aurora_frame_overlap(void);
 extern "C" void rlnxClockInit(void);  // RL-NX: GPU 460.8 MHz handheld profile at boot (clock_switch.c); CPU BOOST row removed 2026-11-26
+
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+extern "C" {
+__attribute__((visibility("hidden"))) bool g_rlFmProbe = false;  // RL-NX: read by the F accessors in ctx.h.
+}
+#endif
 
 namespace rt::gfx {
 
 // RL-NX (2026-11-27): two tabs. Game (FRAME RATE, HD TEXTURES) always; Debug (everything else) only with R2_DEBUG_MENU=1
 // (config/settings.cfg), as SFA-NX's debug_menu=1. HD TEX 2048 is gone (the 2048 limit keeps its default, R2_HD_LIMIT=0 in settings.cfg lifts it).
-enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kInvertFlight, kRumble, kGameLog, kRowCount, kUpdate = kRowCount };  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
-constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kGameLog, kUpdate};
+// RL-NX: Aurora uniform serialization uses no runtime/ctx header in this GCC-built menu.
+extern "C" void rlnxUniformDirectSet(int on);
+extern "C" int rlnxUniformDirectOn();
+// RL-NX: Stage 29 independent renderer optimization and diagnostic terrain meter.
+extern "C" void rlnxIndexPatternsSet(int);
+extern "C" int rlnxIndexPatternsOn();
+extern "C" void rlnxTerrainTimingSet(int);
+extern "C" int rlnxTerrainTimingOn();
+extern "C" void rlnxNativeTerrainSet(int); // RL-NX: Stage 30.
+extern "C" int rlnxNativeTerrainOn(); // RL-NX:
+// RL-NX: Stage 38 independent saved A/B controls, default off; plain C ABI for GCC.
+extern "C" void rlnxInputOwnerSet(int); extern "C" int rlnxInputOwnerOn();
+extern "C" void rlnxNativeSceneSet(int); extern "C" int rlnxNativeSceneOn(); // RL-NX (Stage87): boot-latched native scene replacement.
+extern "C" void rlnxGxMeshesSet(int); extern "C" int rlnxGxMeshesOn(); // RL-NX: Stage75 reusable native mesh submissions.
+extern "C" void rlnxGxScheduledSet(int); extern "C" int rlnxGxScheduledOn(); // RL-NX: Stage73 boot-latched scheduler.
+extern "C" void rlnxGxTranslatorSet(int); extern "C" int rlnxGxTranslatorOn(); // RL-NX: Stage71 saved request, restart applies ownership.
+extern "C" void rlnxGxPreparedSet(int); extern "C" int rlnxGxPreparedOn(); // RL-NX: Stage69.
+extern "C" void rlnxGxDecodedSet(int); extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67.
+extern "C" void rlnxFifoLightBlockSet(int); extern "C" int rlnxFifoLightBlockOn(); // RL-NX: Stage 64.
+extern "C" void rlnxLightCacheSet(int); extern "C" int rlnxLightCacheOn();
+enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kGameLog, kUpdate, kInputRecord, kInputReplay}; // RL-NX: capture available without Debug tab.
 constexpr int kDebugRows[] = {kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw,
-                              kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast};
+                              kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast, kDspThread, kFmRoAlias, kFmDirtyFill, kVmCheck,
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+                              kFmProbe,  // RL-NX: hardware FM PROBE row.
+                              kFmVmAlias,  // RL-NX: all paged VM aliases.
+#endif
+                              kVmFrame, // RL-NX: preserve pager side effects.
+                              kNativeReverb, // RL-NX: whole-buffer native audio effect.
+                              kNativeJobs, // RL-NX: disjoint array jobs on Cores 0/2.
+                              kNativeFifo, // RL-NX: complete GX packets.
+                              kNativeVectors, // RL-NX: native vector math and whole arrays.
+                              kPsqLoop, // RL-NX: profiled quantized vertex loop.
+                              kUniformDirect, // RL-NX: write uniforms into aligned frame storage.
+                              kFifoLightBlock, // RL-NX: Stage 64 unchanged light-uniform bytes.
+                              kIndexPatterns, kTerrainTiming, // RL-NX: Stage 29 independent controls.
+                              kNativeTerrain, // RL-NX: Stage 30 serial native terrain advance.
+                              kInputOwner, kLightCache, // RL-NX: Stage 38 independent input/lighting controls.
+                              kQps37, kQps33, // RL-NX: Stage 39 independent quantized loops.
+                              kHotMaster, kHotLights, // RL-NX: Stage 48 master followed by campaign groups.
+                              kHotCollision, kHotCulling, kHotTerrain,
+                              kHotObjects, kHotDrawing, kHotLarge, kHotRanks,
+                              kSlowLeaf,  // RL-NX: Stage 40 slow-path common cases without register saves.
+                              kStallTrace,  // RL-NX: stall watchdog guest and device snapshots.
+                              kBridgeTiming,  // RL-NX: optional worker stage measurements.
+                              kNativeScene, // RL-NX (Stage87): boot-latched native scene replacement.
+                              kGxMeshes, // RL-NX: Stage75 compiled geometry work replacement.
+                              kGxScheduled, // RL-NX: Stage73 typed preparation + async boundaries.
+                              kGxTranslator, // RL-NX: Stage71 boot-only complete translator.
+                              kGxPrepared, // RL-NX: Stage69 shared input/resource plans.
+                              kGxDecoded, // RL-NX: Stage 67 decoded graphics architecture.
+                              kBridgeBpFast, // RL-NX: Stage 63 common BP state path.
+                              kVertexLayoutCache,  // RL-NX: cache the descriptor for each vertex format.
+                              kRegCall, // RL-NX: host-register direct leaf calls.
+                              kTexJobs,  // RL-NX: batched texture decoding on the helper.
+#ifdef AURORA_GFX_DEKO3D
+                              kNativeGx, // RL-NX: native GX command recording.
+                              kNativeCache, // RL-NX: native object resolution cache.
+#endif
+};
 constexpr int kGameN = int(sizeof kGameRows / sizeof kGameRows[0]), kDebugN = int(sizeof kDebugRows / sizeof kDebugRows[0]);
 
 namespace {
@@ -120,6 +233,15 @@ bool envOn(const char* name) {
     const char* e = getenv(name);
     return e != nullptr && *e != '\0' && *e != '0';
 }
+
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+// RL-NX: Initialize before memInit and apply live menu changes to subsequent F accesses.
+void setFmProbe(bool on) {
+    __atomic_store_n(&g_rlFmProbe, on, __ATOMIC_RELAXED);
+    rt::logf("fastmem", "FM PROBE: %s (R2_FM_PROBE / - menu FM PROBE)",
+             on ? "check the window map before F accesses" : "use hardware faults");
+}
+#endif
 
 // Each row starts from the state its switch is really in: the counter from R2_FPS (on unless 0), the stats
 // lines from R2_STATS, the profiler from rlProfEnabled() (settings.ini profiler=1 or R2_PROFILE). The old
@@ -143,9 +265,57 @@ void syncRows() {
     s_on[kHdTextures].store(hdTexturesOn(), std::memory_order_relaxed);           // RL-NX (Stage 12)
     s_on[kAsyncVblank].store(asyncVblankOn(), std::memory_order_relaxed);         // RL-NX (audit 2026-11-27)
     s_on[kDspFast].store(rt::musyxFastOn(), std::memory_order_relaxed);           // RL-NX (audit 2026-11-27)
+    s_on[kDspThread].store(rt::musyxDspThreadOn(), std::memory_order_relaxed);    // RL-NX (Stage 13)
     s_on[kInvertFlight].store(rt::input::invertFlightOn(), std::memory_order_relaxed);  // RL-NX (2026-11-27)
     s_on[kRumble].store(rt::input::rumbleOn(), std::memory_order_relaxed);
     s_on[kGameLog].store(rl_log_extra_on != 0, std::memory_order_relaxed);
+    s_on[kFmVmAlias].store(rt::fmVmAliasOn(), std::memory_order_relaxed);  // RL-NX:
+    s_on[kFmRoAlias].store(rt::fmRoAliasOn(), std::memory_order_relaxed);  // RL-NX (Stage 16c)
+    s_on[kFmDirtyFill].store(rt::fmDirtyFillOn(), std::memory_order_relaxed);  // RL-NX (Stage 16g)
+    s_on[kRegCall].store(__atomic_load_n(&rt::g_regCallEnabled, __ATOMIC_RELAXED), std::memory_order_relaxed); // RL-NX:
+    s_on[kTexJobs].store(rlnxTexJobsEnabled(), std::memory_order_relaxed);  // RL-NX:
+#ifdef AURORA_GFX_DEKO3D
+    s_on[kNativeCache].store(aurora_native_cache(), std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeGx].store(aurora_direct_renderer(), std::memory_order_relaxed); // RL-NX: read effective state.
+#endif
+    s_on[kVertexLayoutCache].store(rt::gfx::vertexLayoutCacheOn(), std::memory_order_relaxed);  // RL-NX:
+    s_on[kNativeScene].store(rlnxNativeSceneOn()!=0,std::memory_order_relaxed); // RL-NX (Stage87).
+    s_on[kGxMeshes].store(rlnxGxMeshesOn()!=0,std::memory_order_relaxed); // RL-NX: Stage75.
+    s_on[kGxScheduled].store(rlnxGxScheduledOn()!=0,std::memory_order_relaxed); // RL-NX: Stage73.
+    s_on[kGxTranslator].store(rlnxGxTranslatorOn()!=0,std::memory_order_relaxed); // RL-NX: Stage71 requested next-boot mode.
+    s_on[kGxPrepared].store(rlnxGxPreparedOn()!=0,std::memory_order_relaxed); // RL-NX: Stage69.
+    s_on[kGxDecoded].store(rlnxGxDecodedOn()!=0,std::memory_order_relaxed); // RL-NX: Stage 67.
+    s_on[kBridgeBpFast].store(bridgeBpFastOn(),std::memory_order_relaxed); // RL-NX: Stage 63.
+    s_on[kBridgeTiming].store(rt::gfx::bridgeTimingOn(), std::memory_order_relaxed);  // RL-NX:
+    s_on[kStallTrace].store(rt::stallTraceOn(), std::memory_order_relaxed);  // RL-NX:
+    s_on[kInputOwner].store(rlnxInputOwnerOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kFifoLightBlock].store(rlnxFifoLightBlockOn()!=0,std::memory_order_relaxed); // RL-NX: Stage 64.
+    s_on[kLightCache].store(rlnxLightCacheOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kIndexPatterns].store(rlnxIndexPatternsOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeTerrain].store(rlnxNativeTerrainOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kTerrainTiming].store(rlnxTerrainTimingOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kUniformDirect].store(rlnxUniformDirectOn()!=0,std::memory_order_relaxed); // RL-NX:
+    s_on[kQps37].store(rt::psq37On(),std::memory_order_relaxed); // RL-NX:
+    s_on[kQps33].store(rt::psq33On(),std::memory_order_relaxed); // RL-NX:
+    s_on[kHotRanks].store(rt::hotRanksOn()); // RL-NX: Stage 48.
+    s_on[kHotTerrain].store(rt::hotTerrainOn());s_on[kHotLarge].store(rt::hotLargeOn());
+    s_on[kHotDrawing].store(rt::hotDrawingOn()); // RL-NX: Stage 46.
+    s_on[kHotObjects].store(rt::hotObjectsOn()); // RL-NX: Stage 45.
+    s_on[kHotCulling].store(rt::hotCullingOn()); // RL-NX: Stage 43.
+    s_on[kHotCollision].store(rt::hotCollisionOn()); // RL-NX: Stage 42.
+    s_on[kHotMaster].store(rt::hotMasterOn()); // RL-NX: Stage 41.
+    s_on[kHotLights].store(rt::hotLightsOn());
+    s_on[kSlowLeaf].store(rt::slowLeafOn(),std::memory_order_relaxed); // RL-NX: Stage 40.
+    s_on[kPsqLoop].store(rt::psqLoopOn(),std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeVectors].store(rt::nativeVectorsOn(),std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeFifo].store(rt::nativeFifoOn(),std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeJobs].store(rlnxNativeJobsEnabled(),std::memory_order_relaxed); // RL-NX:
+    s_on[kNativeReverb].store(rt::nativeReverbOn(), std::memory_order_relaxed); // RL-NX:
+    s_on[kVmFrame].store(rt::vmFrameOn(), std::memory_order_relaxed); // RL-NX:
+    s_on[kVmCheck].store(rt::vmCheckOn(), std::memory_order_relaxed);  // RL-NX (Stage 16h)
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+    s_on[kFmProbe].store(__atomic_load_n(&g_rlFmProbe, __ATOMIC_RELAXED), std::memory_order_relaxed);  // RL-NX:
+#endif
 }
 
 // RL-NX: saved rows. Every switch of a row writes all rows into config/settings.cfg (the file also holds any other R2_* lines, kept as written),
@@ -154,7 +324,7 @@ void syncRows() {
 // Delete it to go back to the defaults. PROFILER has no plain form without a time limit
 // (R2_PROFILE=<seconds>), so it is saved as R2_PROFILER and switched on from boot by menuApplyBootPrefs.
 constexpr const char* kPrefKeys[kRowCount] = {"R2_FPS", "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING",
-                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG"};  // RL-NX (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
+                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_DSP_THREAD", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_FM_RO_ALIAS", "R2_FM_DIRTY_FILL", "R2_VM_CHECK", "R2_FM_PROBE", "R2_STALL_TRACE", "R2_BRIDGE_TIMING", "R2_FM_VM_ALIAS", "R2_VTX_LAYOUT_CACHE", "R2_TEX_JOBS", "R2_NATIVE_GX", "R2_REGCALL", "R2_NATIVE_CACHE", "R2_VM_FRAME", "R2_NATIVE_REVERB", "R2_NATIVE_JOBS", "R2_NATIVE_FIFO", "R2_NATIVE_VECTORS", "R2_QPS_LOOP", "R2_UNIFORM_DIRECT", "R2_INDEX_PATTERNS", "R2_TERRAIN_TIMING", "R2_NATIVE_TERRAIN", "R2_INPUT_OWNER", "R2_LIGHT_CACHE", "R2_QPS_37DC", "R2_QPS_33C4", "R2_SLOW_LEAF", "R2_HOT_NATIVES", "R2_HOT_LIGHTS", "R2_HOT_COLLISION", "R2_HOT_CULLING", "R2_HOT_OBJECTS", "R2_HOT_DRAWING", "R2_HOT_RANKS", "R2_HOT_TERRAIN", "R2_HOT_LARGE", "R2_BRIDGE_BP_FAST", "R2_FIFO_LIGHT_BLOCK", "R2_GX_DECODED", "R2_GX_PREPARED", "R2_GX_TRANSLATOR", "R2_GX_SCHEDULED", "R2_GX_MESHES", "R2_NATIVE_SCENE"}; // RL-NX: // RL-NX: REG CALL preference // RL-NX: NATIVE GX preference  // RL-NX (Stage 16c): R2_FM_RO_ALIAS; (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
 constexpr const char* kPrefDir = "sdmc:/switch/RogueLeader-NX/config";
 constexpr const char* kPrefPath = "sdmc:/switch/RogueLeader-NX/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
 constexpr const char* kPrefTmp = "sdmc:/switch/RogueLeader-NX/config/settings.cfg.tmp";
@@ -197,6 +367,21 @@ void savePrefs() {
 
 void apply(int row, bool on) {
     switch (row) {
+    case kQps37: rt::setPsq37(on); break; // RL-NX:
+    case kQps33: rt::setPsq33(on); break; // RL-NX:
+    case kHotRanks: rt::setHotRanks(on); break; // RL-NX: Stage 48.
+    case kHotTerrain: rt::setHotTerrain(on); break;
+    case kHotLarge: rt::setHotLarge(on); break;
+    case kHotDrawing: rt::setHotDrawing(on); break; // RL-NX: Stage 46.
+    case kHotObjects: rt::setHotObjects(on); break; // RL-NX: Stage 45.
+    case kHotCulling: rt::setHotCulling(on); break; // RL-NX: Stage 43.
+    case kHotCollision: rt::setHotCollision(on); break; // RL-NX: Stage 42.
+    case kHotMaster: rt::setHotMaster(on); break; // RL-NX: Stage 41.
+    case kHotLights: rt::setHotLights(on); break;
+    case kSlowLeaf: rt::setSlowLeaf(on); break; // RL-NX: Stage 40.
+    case kInputOwner: rlnxInputOwnerSet(on); break; // RL-NX: no drain or ownership of guest fibers changes.
+    case kFifoLightBlock: rlnxFifoLightBlockSet(on); break; // RL-NX: Stage 64.
+    case kLightCache: rlnxLightCacheSet(on); break; // RL-NX: live FIFO cache control.
     case kFrameRate: swdk::overlay_fps_set(on); break;
     case kStatsLog: setStatsEnabled(on); break;  // gx_bridge's per-frame counters
     case kProfiler: rlProfSetEnabled(on ? 1 : 0); break;
@@ -218,11 +403,49 @@ void apply(int row, bool on) {
     case kRumble: rt::input::setRumbleOn(on); break;             // RL-NX (2026-11-27): at once (off also stops a running rumble)
     case kGameLog: rl_log_set_extra(on ? 1 : 0); break;          // RL-NX (2026-11-27): extra detail in logs/log.txt for bug reports
     case kDspFast: rt::musyxSetFast(on); break;               // RL-NX (audit 2026-11-27): at the next DSP list
+    case kDspThread: rt::musyxSetDspThread(on); break;        // RL-NX (Stage 13): at the next DSP list
+    case kFmVmAlias: rt::setFmVmAlias(on); break;  // RL-NX: next vblank.
+    case kFmRoAlias: rt::setFmRoAlias(on); break;             // RL-NX (Stage 16c): at the next vblank (FASTMEM builds only)
+    case kFmDirtyFill: rt::setFmDirtyFill(on); break;         // RL-NX (Stage 16g): at the next vblank (FASTMEM builds only)
+#ifdef AURORA_GFX_DEKO3D
+    case kNativeCache: aurora_set_native_cache(on); break; // RL-NX:
+    case kNativeGx: aurora_set_direct_renderer(on); break; // RL-NX: effective on the next pass.
+#endif
+    case kRegCall: rt::setRegCall(on); break; // RL-NX:
+    case kTexJobs:  // RL-NX: store the effective setting if creation failed or the run is deterministic.
+        rlnxTexJobsSet(on);
+        on = rlnxTexJobsEnabled();
+        break;
+    case kVertexLayoutCache: rt::gfx::setVertexLayoutCache(on); break;  // RL-NX:
+    case kNativeScene: rlnxNativeSceneSet(on);rt::logf("menu","NATIVE SCENE saved; restart to apply");break; // RL-NX (Stage87).
+    case kGxMeshes: rlnxGxMeshesSet(on);break; // RL-NX: Stage75 admission changes preserve queued leases.
+    case kGxScheduled: rlnxGxScheduledSet(on);rt::logf("menu","GX SCHEDULED saved; restart to apply");break; // RL-NX: Stage73.
+    case kGxTranslator: rlnxGxTranslatorSet(on);rt::logf("menu","GX TRANSLATOR saved; restart to apply");break; // RL-NX: Stage71.
+    case kGxPrepared: rlnxGxPreparedSet(on); break; // RL-NX: Stage69.
+    case kGxDecoded: rlnxGxDecodedSet(on); break; // RL-NX: Stage 67.
+    case kBridgeBpFast: setBridgeBpFast(on); break; // RL-NX: Stage 63.
+    case kBridgeTiming: rt::gfx::setBridgeTiming(on); break;  // RL-NX:
+    case kStallTrace: rt::setStallTrace(on); break;  // RL-NX: capture only when the watchdog fires.
+    case kIndexPatterns: rlnxIndexPatternsSet(on); break; // RL-NX:
+    case kNativeTerrain: rlnxNativeTerrainSet(on); break; // RL-NX:
+    case kTerrainTiming: rlnxTerrainTimingSet(on); break; // RL-NX:
+    case kUniformDirect: rlnxUniformDirectSet(on); break; // RL-NX:
+    case kPsqLoop: rt::setPsqLoop(on); break; // RL-NX:
+    case kNativeVectors: rt::setNativeVectors(on); break; // RL-NX:
+    case kNativeFifo: rt::setNativeFifo(on); break; // RL-NX:
+    case kNativeJobs: rlnxNativeJobsSet(on); on=rlnxNativeJobsEnabled(); break; // RL-NX:
+    case kNativeReverb: rt::setNativeReverb(on); break; // RL-NX:
+    case kVmFrame: rt::setVmFrame(on); break; // RL-NX:
+    case kVmCheck: rt::setVmCheck(on); break;                 // RL-NX (Stage 16h): from the next vblank
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+    case kFmProbe: setFmProbe(on); break;  // RL-NX: hardware exception versus explicit window-map check.
+#endif
     default: return;
     }
     s_on[row].store(on, std::memory_order_relaxed);
     savePrefs();  // RL-NX: remembered for the next boot (config/settings.cfg)
-    static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "invert flight", "rumble", "game logging"};  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
+    static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "dsp thread", "invert flight", "rumble", "game logging", "fm ro alias", "fm dirty fill", "vm check", "fm probe", "stall trace", "bridge timing", "fm vm alias",
+        "vertex layout cache", "tex jobs", "native gx", "reg call", "native cache", "vm frame", "native reverb", "native jobs", "native fifo", "native vectors", "qps loop", "uniform direct", "index patterns", "terrain timing", "native terrain", "input owner", "light cache", "qps 37dc", "qps 33c4", "slow leaf", "hot natives", "hot lights", "hot collision", "hot culling", "hot objects", "hot drawing", "hot ranks", "hot terrain", "hot large", "bridge bp fast", "fifo light block", "gx decoded", "gx prepared", "gx translator", "gx scheduled", "gx meshes"}; // RL-NX: // RL-NX: // RL-NX: complete the row log names through NATIVE GX.  // RL-NX (Stage 16c): fm ro alias  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
     rt::logf("menu", "perf: %s %s", kLogNames[row], on ? "on" : "off");
 }
 
@@ -259,6 +482,8 @@ void pollPad() {
     s_sel.store(sel, std::memory_order_relaxed);
     if (sw) {
         if (rows[sel] == kUpdate) rlUpdaterActivate();  // RL-NX: check / download / install + restart, one step a press
+        else if (rows[sel] == kInputRecord || rows[sel] == kInputReplay)
+            rt::input::tapeAction(rows[sel] == kInputReplay); // RL-NX: guest thread, while menu is open.
         else apply(rows[sel], !s_on[rows[sel]].load(std::memory_order_relaxed));
     }
 }
@@ -314,6 +539,51 @@ void menuLoadPrefs() {
 // RL-NX: the rows that are switched by a call rather than read from the environment, once their switches exist
 // (main_switch.cpp, after the profiler's init).
 void menuApplyBootPrefs() {
+    rt::setPsq37(envOn("R2_QPS_37DC")); // RL-NX: Stage 39 default off until an explicit A/B.
+    rt::setPsq33(envOn("R2_QPS_33C4")); // RL-NX:
+    rt::hotRanksBoot(!getenv("R2_HOT_RANKS") || envOn("R2_HOT_RANKS")); // RL-NX: Stage 48.
+    rt::hotOtherGroupsBoot(!getenv("R2_HOT_TERRAIN") || envOn("R2_HOT_TERRAIN"),!getenv("R2_HOT_LARGE") || envOn("R2_HOT_LARGE"));
+    rt::hotDrawingBoot(!getenv("R2_HOT_DRAWING") || envOn("R2_HOT_DRAWING")); // RL-NX: Stage 46.
+    rt::hotObjectsBoot(!getenv("R2_HOT_OBJECTS") || envOn("R2_HOT_OBJECTS")); // RL-NX: Stage 45.
+    rt::hotCullingBoot(!getenv("R2_HOT_CULLING") || envOn("R2_HOT_CULLING")); // RL-NX: Stage 43.
+    rt::hotCollisionBoot(!getenv("R2_HOT_COLLISION") || envOn("R2_HOT_COLLISION")); // RL-NX: Stage 42.
+    rt::hotNativeBoot(envOn("R2_HOT_NATIVES"), !getenv("R2_HOT_LIGHTS") || envOn("R2_HOT_LIGHTS")); // RL-NX: Stage 41.
+    rt::setSlowLeaf(envOn("R2_SLOW_LEAF")); // RL-NX: Stage 40 default off until an explicit A/B.
+    rlnxInputOwnerSet(envOn("R2_INPUT_OWNER")); // RL-NX: Stage 38 both off unless explicitly selected.
+    rlnxNativeSceneSet(envOn("R2_NATIVE_SCENE")); // RL-NX (Stage87): default OFF until hardware acceptance.
+    rlnxGxMeshesSet(envOn("R2_GX_MESHES")); // RL-NX: Stage75 defaultOFF until hardware acceptance.
+    rlnxGxScheduledSet(envOn("R2_GX_SCHEDULED")); // RL-NX: Stage73 defaultOFF pending hardware.
+    rlnxGxTranslatorSet(envOn("R2_GX_TRANSLATOR")); // RL-NX: Stage71 defaultOFF until device validation.
+    rlnxGxPreparedSet(envOn("R2_GX_PREPARED")); // RL-NX: Stage69 defaultOFF pending hardware.
+    rlnxGxDecodedSet(envOn("R2_GX_DECODED")); // RL-NX: Stage 67 default OFF pending device comparison.
+    setBridgeBpFast(envOn("R2_BRIDGE_BP_FAST")); // RL-NX: Stage 63 default OFF until hardware A/B.
+    rlnxFifoLightBlockSet(envOn("R2_FIFO_LIGHT_BLOCK")); // RL-NX: Stage 64 default OFF pending hardware.
+    rlnxLightCacheSet(envOn("R2_LIGHT_CACHE")); // RL-NX:
+    rt::logf("opts","LIGHT CACHE %s (R2_LIGHT_CACHE / - menu LIGHT CACHE)",rlnxLightCacheOn()?"on":"off");
+    rt::setStallTrace(envOn("R2_STALL_TRACE"));  // RL-NX:
+    rt::gfx::setBridgeTiming(envOn("R2_BRIDGE_TIMING"));  // RL-NX:
+    rt::gfx::setVertexLayoutCache(envOn("R2_VTX_LAYOUT_CACHE"));  // RL-NX:
+    rt::setRegCall(envOn("R2_REGCALL")); // RL-NX: apply before guest execution.
+    rlnxIndexPatternsSet(envOn("R2_INDEX_PATTERNS")); // RL-NX: both new rows default off.
+    rt::logf("opts","INDEX PATTERNS %s (R2_INDEX_PATTERNS / - menu INDEX PATTERNS)",rlnxIndexPatternsOn()?"on":"off");
+    rlnxNativeTerrainSet(envOn("R2_NATIVE_TERRAIN")); // RL-NX: default off, independent of timing.
+    rlnxTerrainTimingSet(envOn("R2_TERRAIN_TIMING")); // RL-NX:
+    rlnxUniformDirectSet(envOn("R2_UNIFORM_DIRECT")); // RL-NX: saved setting, default off.
+    rt::logf("opts","UNIFORM DIRECT %s (R2_UNIFORM_DIRECT / - menu UNIFORM DIRECT)",rlnxUniformDirectOn()?"on":"off");
+    rt::setPsqLoop(envOn("R2_QPS_LOOP")); // RL-NX: default off, saved Debug control.
+    rt::setNativeVectors(envOn("R2_NATIVE_VECTORS")); // RL-NX: honor console boot settings.
+    rt::setNativeFifo(envOn("R2_NATIVE_FIFO")); // RL-NX: boot even when the menu is inaccessible.
+    rt::setNativeReverb(envOn("R2_NATIVE_REVERB")); // RL-NX: saved preference before any guest callback.
+    rlnxNativeJobsSet(envOn("R2_NATIVE_JOBS")); // RL-NX: runtime may refuse unsafe diagnostic modes.
+    rlnxTexJobsSet(envOn("R2_TEX_JOBS"));  // RL-NX:
+#ifdef AURORA_GFX_DEKO3D
+    aurora_set_native_cache(envOn("R2_NATIVE_CACHE")); // RL-NX:
+    aurora_set_direct_renderer(envOn("R2_NATIVE_GX")); // RL-NX: use the persisted startup setting.
+#endif
+#if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
+    setFmProbe(envOn("R2_FM_PROBE"));  // RL-NX: effective before memInit, even if the menu is unavailable.
+    (void)rt::fmVmAliasOn();  // RL-NX: read the saved VM alias policy before guest execution.
+#endif
     // a settings.cfg R2_PROFILE=<seconds> run is asked for on purpose: a saved OFF does not cancel it
     const char* timed = getenv("R2_PROFILE");
     if (s_bootPref[kProfiler] == 1 || (s_bootPref[kProfiler] == 0 && !(timed && *timed))) rlProfSetEnabled(s_bootPref[kProfiler]);
@@ -353,7 +623,7 @@ extern "C" bool rl_nx_menu_draw() {
     static const float kBg[4] = {0.02f, 0.04f, 0.09f, 1.0f};
     static const float kBgRow[4] = {0.10f, 0.16f, 0.30f, 1.0f};
     static const float kLine[4] = {0.30f, 0.42f, 0.70f, 1.0f};
-    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING"};
+    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
 
     const bool debug = s_debug.load(std::memory_order_relaxed);
     const int tab = debug ? s_tab.load(std::memory_order_relaxed) : 0;
@@ -431,9 +701,14 @@ extern "C" bool rl_nx_menu_draw() {
         const int rowY = y + k * lineH;
         if (here) swdk::draw_rect(cx - pad / 2, rowY - 2, contentW + pad, lineH, kBgRow);
         char buf[40];
-        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kUpdate ? "UPDATE" : kNames[r]);
+        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : kNames[r]);
         const char* lines[1] = {buf};
         swdk::draw_text(cx, rowY, scale, lines, 1, here ? kGold : kText, here ? kBgRow : kBg);
+        if (r == kInputRecord || r == kInputReplay) { // RL-NX: atomic status for the render worker.
+            const char* val[1] = {rt::input::tapeStatus(r == kInputReplay)};
+            swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
+            continue;
+        }
         if (r == kUpdate) {  // RL-NX: the updater's state as short text (A does the next step)
             int pct = 0;
             char tag[32] = {}, msg[64] = {}, txt[20] = {};

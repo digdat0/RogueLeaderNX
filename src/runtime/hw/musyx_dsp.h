@@ -11,6 +11,13 @@ namespace rt {
 bool musyxDspMail(u32 mail, u32& reply);
 bool musyxFastOn();  // RL-NX (audit 2026-11-27): DSP FAST (bit-exact resampler with the voice in locals)
 void musyxSetFast(bool on);
+// RL-NX (Stage 13): DSP THREAD - command lists mixed on a worker; the reply is posted later (hw.cpp onDspList).
+bool musyxDspPending();                        // a list handed to the worker, its reply not yet posted
+bool musyxDspCollect(u32& reply, bool wait);   // true with the reply when that list is mixed (wait: block for it)
+bool musyxDspThreadOn();
+void musyxSetDspThread(bool on);
+void musyxDspShutdown();                       // Switch relaunch: ends the worker
+void dspFlushForState();                       // hw.cpp: finish the list in flight and post its reply (save states)
 std::string musyxDspStats();  // lists and voice frames since the last call
 // The discrete channels of an output block the DSP wrote (5.1 / 7.1 output), found by the AI
 // DMA's stereo data (nullptr: not one of the last few blocks, or not 160 frames): per frame

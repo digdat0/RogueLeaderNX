@@ -61,20 +61,46 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
   return pipeline;
 }
 
-void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
-  gfx::CompiledPipeline pipeline;
-  if (!gfx::get_pipeline(data.pipeline, pipeline)) {
-    std::atomic_ref{gfx::detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
-    return;
+// RL-NX: Share pipeline resolution and skip accounting with native GX recording.
+bool resolve_draw_pipeline(const DrawData& data, gfx::CompiledPipeline& pipeline) {
+  if (gfx::get_pipeline(data.pipeline, pipeline)) {
+    return true;
   }
+  std::atomic_ref{gfx::detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+// RL-NX: This only projects common ready fields for shared pipeline/draw code, never GX state.
+DrawData scene_draw_compatibility(const SceneDrawData& data) noexcept {
+  return {.pipeline=data.pipeline, .bindGroups=data.bindGroups, .vertRange={}, .idxRange=data.idxRange,
+          .uniformRange={}, .immediateData=data.immediateData, .vtxCount=data.vtxCount,
+          .indexCount=data.indexCount, .instanceCount=data.instanceCount, .dstAlpha=data.dstAlpha};
+}
+static void render_prepared(const DrawData& data, const wgpu::RenderPassEncoder& pass, const SceneDrawData* scene) {
+  gfx::CompiledPipeline compatibility;
+  if (!scene && !resolve_draw_pipeline(data, compatibility)) return;
+  const auto& pipeline = scene ? scene->preparedPipeline : compatibility; // RL-NX: Ready native GPU handles.
   const auto& resources = gfx::detail::resources();
   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
   const std::array offsets{data.uniformRange.offset};
-  pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
-  if (data.bindGroups.textureBindGroup) {
-    pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+  // RL-NX: Each native dependency slice can be shared across ready draws independently.
+  if (scene) pass.SetBindGroup(1, resources.sceneConstantGroup, scene->constantOffsets.size(), scene->constantOffsets.data());
+  else pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
+  if (scene) {
+    // RL-NX (Stage90): Bind persistent asset buffers when present, or the frame ring for transient draws.
+    if (scene->geometry) {
+      pass.SetBindGroup(0, scene->geometry->storage_group());
+      if (data.indexCount) pass.SetIndexBuffer(scene->geometry->index_buffer(), wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
+    } else {
+      pass.SetBindGroup(0, resources.sceneTransientGroup);
+      if (data.indexCount) pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
+    }
+    pass.SetBindGroup(2, scene->textureGroup);
+  } else {
+    pass.SetBindGroup(0, resources.staticBindGroup); // RL-NX: Restore after a mixed native draw.
+    if (data.bindGroups.textureBindGroup) pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+    pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
   }
-  pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
   if (data.dstAlpha != UINT32_MAX) {
     const wgpu::Color color{0.f, 0.f, 0.f, data.dstAlpha / 255.f};
     pass.SetBlendConstant(&color);
@@ -94,4 +120,10 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   draw();
 }
 
+// RL-NX: Both packet kinds retain the same alpha prepass, blend, geometry and draw ordering.
+void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) { render_prepared(data,pass,nullptr); }
+void render_scene(const SceneDrawRef& reference, const wgpu::RenderPassEncoder& pass) {
+  const auto& data = *reference.draw; // RL-NX: Frame owns its lifetime through encoding.
+  render_prepared(scene_draw_compatibility(data),pass,&data);
+}
 } // namespace aurora::gx

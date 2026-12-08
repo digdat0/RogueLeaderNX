@@ -85,6 +85,9 @@ CaptureHeader read_header(ByteReader& reader) {
 void fail(std::string_view reason) { Log.warn("capture failed: {}", reason); }
 } // namespace
 
+// RL-NX: Stage71 typed captures execute on the same translator/recording owner.
+static void execute_peeks(const CaptureHeader&,GXAlphaReadMode,std::span<const AuroraReadbackPeekRequest>);
+static void execute_copies(const CaptureHeader&,std::span<const AuroraReadbackCopySrc>);
 GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekRequest* requests, u32 count,
                      GXAlphaReadMode alphaMode) {
   ZoneScoped;
@@ -103,6 +106,7 @@ GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekReques
     }
   }
 
+  if(native::active()){native::synchronize();execute_peeks({stream,next_sequence(stream),count},alphaMode,{requests,count});return GX_TRUE;} // RL-NX: Stage71 no encoding.
   write_header(GX_AURORA_READBACK_CAPTURE_PEEKS, stream, count);
   fifo::write_u8(static_cast<u8>(alphaMode));
   for (u32 i = 0; i < count; ++i) {
@@ -126,6 +130,7 @@ GXBool capture_copies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* 
     }
   }
 
+  if(native::active()){native::synchronize();execute_copies({stream,next_sequence(stream),count},{srcs,count});return GX_TRUE;} // RL-NX: Stage71 no encoding.
   write_header(GX_AURORA_READBACK_CAPTURE_COPIES, stream, count);
   for (u32 i = 0; i < count; ++i) {
     fifo::write_u64(srcs[i].key);
@@ -167,19 +172,15 @@ GXBool get(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {
   return any;
 }
 
-void handle_capture_peeks(ByteReader& reader) {
+static void execute_peeks(const CaptureHeader& header,GXAlphaReadMode alphaMode,std::span<const AuroraReadbackPeekRequest> requests) {
   ZoneScoped;
-  const auto header = read_header(reader);
-  const auto alphaMode = static_cast<GXAlphaReadMode>(reader.read<u8>());
   const auto pixelFormat = g_gxState.pixelFmt;
   std::vector<Output> outputs(header.count);
   std::vector<EfbGatherJob> jobs(header.count);
   bool color = false;
   for (uint32_t i = 0; i < header.count; ++i) {
-    const auto key = reader.read<u64>();
-    const bool isColor = reader.read<u8>() == AURORA_READBACK_PEEK_ARGB;
-    const uint32_t x = reader.read<u16>();
-    const uint32_t y = reader.read<u16>();
+    const auto key=requests[i].key;const bool isColor=requests[i].kind==AURORA_READBACK_PEEK_ARGB;
+    const uint32_t x=requests[i].x,y=requests[i].y; // RL-NX: Stage71 typed request.
     outputs[i] = {
         .key = key,
         .payloadOffset = i * 4,
@@ -248,15 +249,17 @@ void handle_capture_peeks(ByteReader& reader) {
     fail_job(*job, "could not record the EFB capture");
   }
 }
+void handle_capture_peeks(ByteReader& reader) {
+  const auto header=read_header(reader);const auto alpha=static_cast<GXAlphaReadMode>(reader.read<u8>());
+  std::vector<AuroraReadbackPeekRequest> requests(header.count);
+  for(auto& q:requests){q.key=reader.read<u64>();q.kind=static_cast<AuroraReadbackPeekKind>(reader.read<u8>());q.x=reader.read<u16>();q.y=reader.read<u16>();}
+  execute_peeks(header,alpha,requests); // RL-NX: Stage71 OFF path retains the same interpreter.
+}
 
-void handle_capture_copies(ByteReader& reader) {
+static void execute_copies(const CaptureHeader& header,std::span<const AuroraReadbackCopySrc> requests) {
   ZoneScoped;
-  const auto header = read_header(reader);
   std::vector<std::pair<uint64_t, const void*>> sources(header.count);
-  for (auto& [key, source] : sources) {
-    key = reader.read<u64>();
-    source = reinterpret_cast<const void*>(reader.read<u64>());
-  }
+  for(size_t i=0;i<sources.size();++i)sources[i]={requests[i].key,requests[i].src}; // RL-NX: Stage71 typed requests.
 
   std::vector<Output> outputs;
   std::vector<std::pair<gfx::TextureHandle, CopyPackParams>> packs;
@@ -317,6 +320,11 @@ void handle_capture_copies(ByteReader& reader) {
   if (!gfx::push_readback_op(job, false)) {
     fail_job(*job, "could not record the copy readback");
   }
+}
+void handle_capture_copies(ByteReader& reader) {
+  const auto header=read_header(reader);std::vector<AuroraReadbackCopySrc> requests(header.count);
+  for(auto& q:requests){q.key=reader.read<u64>();q.src=reinterpret_cast<const void*>(reader.read<u64>());}
+  execute_copies(header,requests); // RL-NX: Stage71 OFF path shares capture semantics.
 }
 
 } // namespace aurora::gx::readback

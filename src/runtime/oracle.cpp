@@ -110,7 +110,8 @@ u64 stateHash(const Ctx& c, const u8* mem, const u8* locked) {
     h = add(h, c.f, sizeof c.f);
     h = add(h, c.ps1, sizeof c.ps1);
     h = add(h, c.cr, sizeof c.cr);
-    const u32 regs[] = {c.lr,      c.ctr,     c.so,       c.ov,       c.ca,       c.xerBytes, c.fpscr,
+    // RL-NX (Stage 16): FPSCR[FPCC] (0xF000) left out: an FPCC OFF gen does not write it (emit.cpp cmpFn)
+    const u32 regs[] = {c.lr,      c.ctr,     c.so,       c.ov,       c.ca,       c.xerBytes, c.fpscr & ~0xF000u,
                         c.msr,     c.srr0,    c.srr1,     c.sprg[0],  c.sprg[1],  c.sprg[2],  c.sprg[3],
                         c.dar,     c.dsisr,   c.resvAddr, c.gqr[0],   c.gqr[1],   c.gqr[2],   c.gqr[3],
                         c.gqr[4],  c.gqr[5],  c.gqr[6],   c.gqr[7]};
@@ -137,7 +138,18 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     memcpy(s_scratch, g_ram, kGuestRamSize);
     memcpy(lockedCachePtr(), s_locked, kLockedCacheLen);
     u8* const live = g_ram;
+#if defined(RL_NX_FASTMEM)
+    // RL-NX (Stage 16): a FASTMEM gen's F forms go through the fixed window onto the live arena, not g_ram, so a pass
+    // cannot be moved onto the scratch copy (the 20:45 gate: 8 false mismatches, every one an F read of live bytes the
+    // interpreter's scratch pass had not written). Both passes run IN PLACE on the live arena instead: s_scratch is
+    // the backup, copied back after the pass (the TLB and the window's VM aliases point at live frames, as they should).
+    constexpr bool inPlace = true;
+    u8* const mem = live;
+#else
+    constexpr bool inPlace = false;
+    u8* const mem = s_scratch;
     g_ram = s_scratch;  // every guest access in both engines goes through memPtr() -> g_ram
+#endif
     // RL-NX (9.55): the VM TLB caches host pointers into the LIVE arena, so VM-region accesses went around the
     // scratch copy: the interpreter pass wrote live memory and the recompiled pass then started from what it
     // left (false mismatches, and the live game corrupted - an illegal instruction at 7FC3DA04 in a sweep).
@@ -151,10 +163,11 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     auto toScratch = [live](u8* p) -> u8* {
         return p && p >= live && p < live + kGuestRamSize ? s_scratch + (p - live) : nullptr;
     };
-    for (u32 i = 0; i < (kVmLen >> 12); i++) {
-        g_vmRead[i] = toScratch(g_vmRead[i]);
-        g_vmWrite[i] = toScratch(g_vmWrite[i]);
-    }
+    if (!inPlace)  // RL-NX (Stage 16)
+        for (u32 i = 0; i < (kVmLen >> 12); i++) {
+            g_vmRead[i] = toScratch(g_vmRead[i]);
+            g_vmWrite[i] = toScratch(g_vmWrite[i]);
+        }
     g_oracleIo = true;
     gxGatherRefresh();  // RL-NX (9.53): the inline gather pipe steps aside while devices are muted
     static Ctx work;  // RL-NX (9.55): static, so its contents are well defined after oracleAbandon's longjmp
@@ -203,15 +216,16 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     if (!hitLimit && abiCmp) {
         const u32 sp = start.r[1];
         if (inArena(sp) && (sp & kGuestRamMask) >= kChunk)
-            memset(s_scratch + ((sp & kGuestRamMask) - kChunk), 0, kChunk);
+            memset(mem + ((sp & kGuestRamMask) - kChunk), 0, kChunk);  // RL-NX (Stage 16): mem
     }
     if (!hitLimit) {
-        h = stateHash(work, s_scratch, lockedCachePtr());
+        h = stateHash(work, mem, lockedCachePtr());  // RL-NX (Stage 16): mem
         const int k = interpreted ? 0 : 1;  // RL-NX (9.55): for the mismatch report
         s_outCtx[k] = work;
-        for (u32 i = 0; i < kChunks; i++) s_chunks[k][i] = XXH3_64bits(s_scratch + size_t(i) * kChunk, kChunk);
+        for (u32 i = 0; i < kChunks; i++) s_chunks[k][i] = XXH3_64bits(mem + size_t(i) * kChunk, kChunk);
     }
     g_ram = live;
+    if (inPlace) memcpy(live, s_scratch, kGuestRamSize);  // RL-NX (Stage 16): the live arena back from the backup
     memcpy(g_vmRead, savedR, sizeof savedR);  // RL-NX (9.55): the live TLB back, no scratch pointer survives
     memcpy(g_vmWrite, savedW, sizeof savedW);
     memcpy(lockedCachePtr(), s_locked, kLockedCacheLen);
@@ -234,8 +248,34 @@ void oracleInit() {
 }
 
 // Emitted at every guest function entry of a probe build (emit.cpp), after the trace hook.
+#if defined(RL_NX_ORACLE)
+bool nativeTerrainOracleEligible(Ctx& c); // RL-NX: Stage 30 eligibility has no guest writes.
+#endif
 void oracleProbe(u32 pc, Ctx& c) {
     if (!s_on || s_budget == 0 || s_inProbe) return;
+#if defined(RL_NX_ORACLE)
+    // RL-NX: Do not spend the once-only terrain target on a row transition or protection fallback.
+    static const bool terrainNativeOnly=[](){const char* p=getenv("R2_ORACLE_TERRAIN_NATIVE");return p&&*p!='0';}();
+    extern bool hotLightFixtureActive; // RL-NX: Stage 41. Reserve the targeted probe for the cached-ID fixture.
+    static const bool fixtureOnly=envFlag("R2_HOT_FIXTURE_ONLY");
+    extern bool hotRanksFixtureActive; // RL-NX: Stage 48.
+    if(fixtureOnly && pc==0x7fca8eacu && !hotRanksFixtureActive)return; // RL-NX: Stage 59.
+    if(fixtureOnly && pc==0x80009ff8u && !hotRanksFixtureActive)return; // RL-NX: Stage 57.
+    if(fixtureOnly && (pc==0x80031e54u || pc==0x80032340u || pc==0x80036aecu || pc==0x800327d4u) && !hotRanksFixtureActive)return; // RL-NX: Stage 53.
+    if(fixtureOnly && (pc==0x80035974u || pc==0x7fc0e1e0u) && !hotRanksFixtureActive)return; // RL-NX: Stage 50.
+    if(fixtureOnly && (pc==0x7fc0a8b4u || pc==0x7fd43364u || pc==0x800344acu || pc==0x7fc0d820u || pc==0x800366ecu || pc==0x80033130u || pc==0x7fc12848u) && !hotRanksFixtureActive)return;
+    extern bool hotDrawingFixtureActive,hotSlabFixtureActive; // RL-NX: Stage 46.
+    if(fixtureOnly && pc==0x800350dcu && !hotDrawingFixtureActive)return;
+    if(fixtureOnly && pc==0x7fca8518u && !hotSlabFixtureActive)return;
+    extern bool hotObjectsFixtureActive; // RL-NX: Stage 45.
+    if(fixtureOnly && (pc==0x7fc0ce48u || pc==0x7fc0dc60u || pc==0x7fc12734u) && !hotObjectsFixtureActive)return;
+    extern bool hotCullingFixtureActive; // RL-NX: Stage 43.
+    if(fixtureOnly && (pc==0x7fd2900cu || pc==0x7fd29220u || pc==0x7fd2934cu) && !hotCullingFixtureActive) return;
+    extern bool hotCollisionFixtureActive; // RL-NX: Stage 42.
+    if (fixtureOnly && pc==0x7fc09b68u && !hotCollisionFixtureActive) return;
+    if (fixtureOnly && pc==0x7fd2f26cu && !hotLightFixtureActive) return;
+    if(terrainNativeOnly&&pc==0x7fcbad28u&&!nativeTerrainOracleEligible(c))return;
+#endif
     // Let the guest get past bring-up before touching it: the first entries run before the guest arena
     // exists and are not worth the 256 MiB copy (an earlier build that probed from entry hung in a run
     // with no log at all).
@@ -324,8 +364,8 @@ void oracleProbe(u32 pc, Ctx& c) {
                 }
             for (int i = 0; i < 8; i++)
                 if (a.cr[i] != b.cr[i]) snprintf(buf, sizeof buf, " cr%d=%X/%X", i, a.cr[i], b.cr[i]), d += buf;
-            const u32 ra[] = {a.lr, a.ctr, a.so, a.ov, a.ca, a.fpscr, a.msr, a.srr0, a.srr1, a.dar, a.dsisr, a.resvAddr};
-            const u32 rb[] = {b.lr, b.ctr, b.so, b.ov, b.ca, b.fpscr, b.msr, b.srr0, b.srr1, b.dar, b.dsisr, b.resvAddr};
+            const u32 ra[] = {a.lr, a.ctr, a.so, a.ov, a.ca, a.fpscr & ~0xF000u, a.msr, a.srr0, a.srr1, a.dar, a.dsisr, a.resvAddr};  // RL-NX (Stage 16)
+            const u32 rb[] = {b.lr, b.ctr, b.so, b.ov, b.ca, b.fpscr & ~0xF000u, b.msr, b.srr0, b.srr1, b.dar, b.dsisr, b.resvAddr};
             static const char* rn[] = {"lr", "ctr", "so", "ov", "ca", "fpscr", "msr", "srr0", "srr1", "dar", "dsisr", "resv"};
             for (int i = 0; i < 12; i++)
                 if (ra[i] != rb[i]) snprintf(buf, sizeof buf, " %s=%08X/%08X", rn[i], ra[i], rb[i]), d += buf;

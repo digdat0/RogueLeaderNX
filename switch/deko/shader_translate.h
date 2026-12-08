@@ -37,7 +37,7 @@ enum class ShaderStage : uint8_t { Vertex = 0, Fragment = 4 };
 // How WGSL bindings map to deko3d slots.
 enum class BindingScheme : uint8_t {
     // Aurora's GX shaders (gx/shader.cpp): @group(0) @binding(0, 1, 2) storage -> SSBO 0, 1, 2
-    // (vbuf, abuf, census); @group(1) @binding(0) uniform -> UBO 0 (ubuf); @group(2) @binding(2i)
+    // (vbuf, abuf, census); @group(1) @binding(0..4) uniform -> UBO 0..4 (legacy/native scene); // RL-NX: @group(2) @binding(2i)
     // texture + @binding(2i + 1) sampler -> combined sampler i (texture map i). The renderer binds by
     // these numbers without reading a table.
     GX,
@@ -51,7 +51,7 @@ enum class BindingScheme : uint8_t {
 constexpr uint32_t kImmediatesUboSlot = 15;
 // Changes whenever this file's output for the same input changes (Tint options, post-pass rules):
 // part of the DKSH cache's compiler id.
-constexpr uint32_t kTranslateRevision = 2; // KartPad Dawn pin and explicit sampler binding metadata
+constexpr uint32_t kTranslateRevision = 4; // RL-NX (Stage81): Native geometry/fog storage and split constant dependencies.
 
 struct SlotBinding {
     enum class Kind : uint8_t { Uniform, Storage, Sampler, Immediates };

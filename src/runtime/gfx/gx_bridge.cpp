@@ -12,6 +12,10 @@
 //   * EFB copies: source rect, destination size/format/address; display copies end the frame
 // Display lists are inlined by the CP model (hw/gx_fifo.cpp), so CALL_DL never arrives here.
 #include "gx_bridge.h"
+#include "../../../extern/aurora/lib/gx/compiled_mesh.hpp" // RL-NX: Stage75 immutable mesh compiler.
+#include "../../../switch/src/native_jobs.h" // RL-NX: Stage75 independent compile ranges.
+#include "../../../extern/aurora/lib/gx/prepared_state.hpp" // RL-NX: Stage69 shared immutable input state.
+#include "bridge_bp_fast.h" // RL-NX: Stage 63 small common state updates.
 #include "../settings.h"  // RL-NX: the menu's PERF page switches the per-frame counters
 
 #include <aurora/aurora.h>
@@ -54,6 +58,7 @@ extern "C" void rlnxRelaunchTeardown(void);  // relaunch_switch.cpp, does not re
 #include <unordered_set>
 
 #include "../../../extern/aurora/lib/gx/fifo.hpp"
+#include "../../../extern/aurora/lib/gx/native_translator.hpp" // RL-NX: Stage71 no rewritten command stream.
 
 #ifdef _WIN32
 // user32 SetWindowPos without pulling <windows.h> into this file (its macros clash with GX names).
@@ -73,6 +78,9 @@ extern "C" __declspec(dllimport) int __stdcall ShowWindow(void*, int);
 #include "../savestate.h"
 #include "../settings.h"
 #include "../perfmon.h"  // RL-NX: PERF LOG counters (draws, copies, textures, Aurora stats)
+#ifdef __SWITCH__
+#include "bridge_timing.h"  // RL-NX: bridge worker timing.
+#endif
 
 #ifdef AURORA_GFX_DEKO3D
 // RL-NX: switch/src/vsync_switch.cpp creates the display, layer and default window on demand (the
@@ -102,6 +110,42 @@ const TextureStats& texture_stats() noexcept;
 }  // namespace aurora::gx
 
 namespace rt::gfx {
+#ifdef __SWITCH__
+// RL-NX: Worker-local nesting makes the emitted buckets exclusive. Only the reporter reads the totals.
+std::atomic<bool> g_bridgeTiming{false};
+namespace {
+std::atomic<uint64_t> s_bridgeWorkTicks[static_cast<unsigned>(BridgeWork::Count)];
+thread_local BridgeWorkScope* s_bridgeWork = nullptr;
+}
+
+bool bridgeTimingOn() { return g_bridgeTiming.load(std::memory_order_relaxed); }
+void setBridgeTiming(bool on) {
+    g_bridgeTiming.store(on, std::memory_order_relaxed);
+    logf("gfx", "BRIDGE TIMING: %s (R2_BRIDGE_TIMING / - menu BRIDGE TIMING)", on ? "on" : "off");
+}
+
+BridgeWorkTicks bridgeWorkTicks() {
+    BridgeWorkTicks snapshot{};
+    for (unsigned i = 0; i < snapshot.size(); ++i)
+        snapshot[i] = s_bridgeWorkTicks[i].load(std::memory_order_relaxed);
+    return snapshot;
+}
+
+void BridgeWorkScope::begin() noexcept {
+    parent_ = s_bridgeWork;
+    if (!parent_ && work_ != BridgeWork::Parse) return;
+    start_ = rlPmTick();
+    s_bridgeWork = this;
+}
+
+void BridgeWorkScope::finish() noexcept {
+    const uint64_t elapsed = rlPmTick() - start_;
+    s_bridgeWork = parent_;
+    if (parent_) parent_->children_ += elapsed;
+    s_bridgeWorkTicks[static_cast<unsigned>(work_)].fetch_add(elapsed - children_, std::memory_order_relaxed);
+}
+#endif
+
 namespace fifo = aurora::gx::fifo;
 
 namespace {
@@ -160,8 +204,16 @@ Array s_arrays[16];
 struct TexMap {
     bool dirty = true;
     u64 frame = ~0ull;  // frame the map was last sent
+    u64 tlutGen = 0;    // RL-NX (Stage92): TLUT generation when last bound
+    // RL-NX (Stage99B): skip redundant same-frame outTexture when regs/epoch/tlut unchanged
+    u32 lastImage0 = ~0u, lastImage3 = ~0u, lastMode0 = ~0u, lastMode1 = ~0u, lastTlutReg = ~0u;
+    u64 lastSentFrame = ~0ull, lastSentTlutGen = 0;
+    u32 lastSentEpoch = ~0u;
 };
 TexMap s_tex[8];
+u64 s_tlutGen = 1;           // RL-NX (Stage92): incremented on BP 0x65 LOADTLUT / state load
+u8 s_texDirtyMask = 0xFF;    // RL-NX (Stage92): bitmask of texture slots needing prepareTextures
+u64 s_texLastFrame = ~0ull;  // RL-NX (Stage92): forces once-per-frame recheck on frame advance
 
 struct TlutLoad {
     u32 addr = 0, entries = 0;
@@ -178,15 +230,52 @@ u32 s_nextTlutId = 1;
 inline u32 be16(const u8* p) { return (u32(p[0]) << 8) | p[1]; }
 inline u32 be32(const u8* p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
 
+// RL-NX: Stage 67 native transport for complete common commands; fallback remains byte exact.
+void emitGx(const u8* p,u32 len) {
+    if(aurora::gx::native::active())aurora::gx::native::violation(true); // RL-NX: Stage71 complete native endpoints cannot redispatch a GX header.
+    if(!fifo::write_decoded_gx(p,len))fifo::write_data(p,len);
+}
+// RL-NX: Stage 67 reuse the value the bridge already decoded/shadowed.
+void emitBp(const u8* p,u32 len,u32 value) {
+    if(aurora::gx::native::active()){aurora::gx::native::bp(value);return;} // RL-NX: Stage71 direct state commit.
+    if(!fifo::write_decoded_bp(value))fifo::write_data(p,len);
+}
 void aur(u16 sub) {
     fifo::write_u8(GX_AURORA);
     fifo::write_u16(sub);
 }
 
+// RL-NX: Stage71 complete semantic output operations. Legacy writers exist only in OFF branches.
+namespace native = aurora::gx::native;
+void outDraw(const u8* p,u32 len){if(native::active()){native::draw(p[0],be16(p+1),{p+3,len-3});return;}emitGx(p,len);} // RL-NX: Stage71 generated geometry only.
+void outBp(u32 value){if(native::active()){native::bp(value);return;}fifo::write_u8(0x61);fifo::write_u32(value);}
+void outCp(u8 reg,u32 value){if(native::active()){native::cp(reg,value);return;}if(!fifo::write_decoded_cp(reg,value)){fifo::write_u8(8);fifo::write_u8(reg);fifo::write_u32(value);}}
+void outXf(u16 addr,std::span<const u8> words){if(native::active()){native::xf(addr,words);return;}if(!fifo::write_decoded_xf(addr,words.size()/4,words.data())){fifo::write_u8(0x10);fifo::write_u32(((u32(words.size()/4)-1)<<16)|addr);fifo::write_data(words.data(),words.size());}}
+void outXfWords(u16 addr,std::span<const u32> words){
+ // RL-NX: Stage71 projection/matrix constants use bounded stack storage, not a per-load allocation.
+ std::array<u8,64> local{};std::vector<u8> large;u8* data=local.data();
+ if(words.size()>16){large.resize(words.size()*4);data=large.data();}
+ for(size_t i=0;i<words.size();++i)for(unsigned j=0;j<4;++j)data[i*4+j]=u8(words[i]>>(24-8*j));
+ outXf(addr,{data,words.size()*4});
+}
+void outTlut(u8 idx,const void* data,u32 fmt,u16 count,u32 id,u32 version){if(native::active()){native::tlut(idx,data,fmt,count,id,version);return;}aur(GX_AURORA_LOAD_TLUT);fifo::write_u8(idx);fifo::write_u64(reinterpret_cast<u64>(data));fifo::write_u32(fmt);fifo::write_u16(count);fifo::write_u32(id);fifo::write_u32(version);}
+void outTexture(u8 idx,const void* data,u32 w,u32 h,u32 fmt,u32 tlut,bool mips,u32 id,u32 version){if(native::active()){native::texture(idx,data,w,h,fmt,tlut,mips,id,version);return;}aur(GX_AURORA_LOAD_TEXOBJ);fifo::write_u8(idx);fifo::write_u64(reinterpret_cast<u64>(data));fifo::write_u32(w);fifo::write_u32(h);fifo::write_u32(fmt);fifo::write_u32(tlut);fifo::write_u8(mips);fifo::write_u32(id);fifo::write_u32(version);}
+void outCopySource(u32 x,u32 y,u32 w,u32 h,bool display){if(native::active()){native::copy_source(x,y,w,h,display);return;}aur(display?GX_AURORA_LOAD_DISP_COPY_SRC:GX_AURORA_LOAD_COPY_SRC);fifo::write_u32(x);fifo::write_u32(y);fifo::write_u32(w);fifo::write_u32(h);}
+void outCopyDestination(u32 w,u32 h,u32 fmt,bool half,const void* data){if(native::active()){native::copy_destination(w,h,fmt,half);native::copy_pointer(data);return;}aur(GX_AURORA_LOAD_COPY_DST);fifo::write_u32(w);fifo::write_u32(h);fifo::write_u32(fmt);fifo::write_u8(half);aur(GX_AURORA_LOAD_COPY_DEST);fifo::write_u64(reinterpret_cast<u64>(data));}
+void outDisplayDestination(u32 y,u32 h){if(native::active()){native::display_destination(y,h);return;}aur(GX_AURORA_LOAD_DISP_COPY_DST);fifo::write_u32(y);fifo::write_u32(h);}
+void outScreenSpace(bool on){if(native::active()){native::screen_space(on);return;}aur(GX_AURORA_SET_SCREEN_SPACE_2D);fifo::write_u8(on);}
+void outFill(bool on,float x,float y){if(native::active()){native::fill_screen(on,x,y);return;}aur(GX_AURORA_SET_FILL_SCREEN);fifo::write_u8(on);fifo::write_f32(x);fifo::write_f32(y);}
+void outDestroyCopy(const void* data){if(native::active()){native::destroy(2,reinterpret_cast<u64>(data));return;}aur(GX_AURORA_DESTROY_COPY_TEX);fifo::write_u64(reinterpret_cast<u64>(data));}
+
 // ---------------------------------------------------------------------------------------
 // frames
 // ---------------------------------------------------------------------------------------
-u64 s_lastPollTb = 0;
+// RL-NX: Stage 38 event ownership; old path remains default, including an in-flight old poll at a toggle.
+std::atomic<u64> s_lastPollTb{0};
+std::atomic<bool> s_inputOwner{false};
+std::atomic<bool> s_inputPollWanted{true}; // RL-NX: combine frame-start requests; 100 ms fallback keeps loading responsive.
+std::atomic<u64> s_ownedPolls{0}, s_workerPollSkips{0};
+bool onWorker(); // RL-NX: declaration before the input/event boundary.
 
 // RL-NX (audit 2026-11-27): ASYNC VBLANK. vblank() used to drain the whole bridge ring every frame so that the
 // game thread's input/hotkey/SDL work never ran beside the worker's own pollEvents (3.6 ms a frame on level 22,
@@ -194,8 +283,14 @@ u64 s_lastPollTb = 0;
 std::recursive_mutex s_inputMx;
 
 void pollEvents() {
+    // RL-NX: The guest retrace owns SDL pumping in the candidate; never skip guest input or block a worker on it.
+    if (s_inputOwner.load(std::memory_order_acquire) && onWorker()) {
+        s_inputPollWanted.store(true, std::memory_order_release); // RL-NX: guest consumes at its next retrace.
+        s_workerPollSkips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> inputLock(s_inputMx);
-    s_lastPollTb = tbNow();
+    s_lastPollTb.store(tbNow(), std::memory_order_relaxed);
     const AuroraEvent* e = aurora_update();
     for (; e && e->type != AURORA_NONE; ++e) {
         if (e->type == AURORA_EXIT) {
@@ -341,6 +436,8 @@ bool s_gxThread = false;
 // without one, every vblank (input, window events, the menu's presses), save states, setMenuTiling and stats().
 // R2_BRIDGE_THREAD=0 starts with it off; the - menu's GX THREAD row switches it (applied at the next vblank).
 void onCommand(const u8* p, u32 len);  // below
+bool onMesh(rlnx::gxmesh::Mesh*); // RL-NX: Stage75 material-scoped native geometry submission.
+bool onMeshCanAccept(u8 firstOp); // RL-NX (Stage104): cheap pre-filter before s_meshCache admission.
 
 constexpr u32 kRingBytes = 8u << 20;   // commands queued ahead of the worker (a heavy frame is ~1-2 MiB)
 constexpr u32 kWrapMark = 0xFFFFFFFFu;  // "the rest of the ring is unused, continue at its start"
@@ -365,10 +462,13 @@ bool s_peLazy = false;  // a token without an interrupt was queued: drain before
 // the worker (bridgeDrain, a full ring), so no wait can miss a command. The worker sees work a little later and
 // in bigger pieces; it is at ~34 % busy, so that costs nothing.
 u64 s_wrLocal = 0;                       // game thread: bytes written, published or not
-constexpr u64 kPublishBytes = 16u << 10;  // publish after this much
+u64 s_rdCached = 0;                      // RL-NX (Stage105): game-thread cached s_ringRd (avoids ldar per 32B burst)
+constexpr u64 kPublishBytes = 32u << 10;  // RL-NX (Stage105): 32 KiB halves ringPublish/wakeups
 // RL-NX (9.57): GP thread records. A record's 4-byte header is the command length, or one of these: raw CP bytes
 // for gx_fifo.cpp's splitter (gxGpParse) with the length in the low bits, or "drop the partial command".
 constexpr u32 kRawBit = 0x40000000u;
+constexpr u32 kMeshBit = 0x08000000u; // RL-NX: Stage75 opaque leased mesh pointer, never source bytes.
+constexpr u32 kDecodedBit = 0x10000000u; // RL-NX: Stage 67 sized snapshots.
 constexpr u32 kDlBit = 0x20000000u;  // a copied display list (gxGpParseDl)
 constexpr u32 kResetMark = 0xFFFFFFFEu;
 // The raw record still open for appending (absolute ring position of its header), or ~0. Only an unpublished
@@ -387,7 +487,8 @@ void ringPublish() {
     }
 }
 
-bool onWorker() { return s_workerUp && pthread_equal(pthread_self(), s_worker); }
+thread_local bool s_isWorkerThread = false; // RL-NX (Stage101): 1-insn TLS check replaces pthread_equal per cmd.
+inline bool onWorker() { return s_isWorkerThread; }
 inline void cpuRelax() {
 #if defined(__aarch64__)
     __asm__ volatile("yield");
@@ -427,6 +528,7 @@ static inline void addDrain(int cause, u64 t0) {
 // the counters; it is the first argument so the callers read as "drain for X".
 void bridgeDrain(int cause = RLPM_DRAIN_STATE) {
     if (!s_async.load(std::memory_order_relaxed) || onWorker()) return;
+    gxFlushDecoded();  // RL-NX (Stage100): flush coalesced immediate decoded commands before publish/drain.
     ringPublish();  // RL-NX (9.55): everything queued is visible before waiting for it
     const u64 w = s_wrLocal;
     if (s_ringRd.load(std::memory_order_acquire) >= w) return;
@@ -443,13 +545,21 @@ u64 ringWritePos() { return s_wrLocal; }
 u64 ringReadPos() { return s_ringRd.load(std::memory_order_acquire); }
 
 // RL-NX (9.57): `tag` is 0 for a command, or kRawBit / kResetMark (gx_fifo.cpp's raw CP bytes for the GP thread).
-void ringPush(const u8* p, u32 len, u32 tag = 0) {
+// RL-NX: Stage 67 optional length-table prefix is copied separately, with no payload scratch.
+void ringPush(const u8* p, u32 len, u32 tag = 0,const u8* prefix=nullptr,u32 prefixLen=0) {
+    const u32 payloadLen=len;len+=prefixLen;
     s_rawOpen = ~0ull;
     const u32 need = (4 + len + 3) & ~3u;
     if (need > kRingBytes / 2) {  // never seen; run it here rather than size the ring for it
         bridgeDrain(RLPM_DRAIN_BIGCMD);
         if (tag == kRawBit) gxGpParse(p, len);  // RL-NX (9.57): the worker is idle, so the splitter may run here
         else if (tag == kDlBit) gxGpParseDl(p, len);
+        else if (tag == kDecodedBit) { // RL-NX: oversized command fallback, worker already idle.
+            std::vector<u8> joined(prefixLen+payloadLen);
+            memcpy(joined.data(),prefix,prefixLen);
+            if(payloadLen)memcpy(joined.data()+prefixLen,p,payloadLen);
+            gxGpDecoded(joined.data(),u32(joined.size()));
+        }
         else onCommand(p, len);
         return;
     }
@@ -457,7 +567,10 @@ void ringPush(const u8* p, u32 len, u32 tag = 0) {
     u32 pos = u32(w % kRingBytes);
     const u32 tail = kRingBytes - pos;  // >= 4: positions are 4-aligned
     const u32 total = need <= tail ? need : tail + need;
-    if (w + total - s_ringRd.load(std::memory_order_acquire) > kRingBytes) {
+    if (w + total - s_rdCached > kRingBytes) {
+        s_rdCached = s_ringRd.load(std::memory_order_acquire);
+    }
+    if (w + total - s_rdCached > kRingBytes) {
         const u64 t0 = rlPmTick();
         ringPublish();  // RL-NX (9.55): the worker can only free what it can see
         waitConsumed(w + total - kRingBytes);  // full: wait for the worker to free what this needs
@@ -470,7 +583,8 @@ void ringPush(const u8* p, u32 len, u32 tag = 0) {
     }
     const u32 head = tag == kResetMark ? kResetMark : len | tag;  // RL-NX (9.57)
     memcpy(s_ring + pos, &head, 4);
-    if (len) memcpy(s_ring + pos + 4, p, len);
+    if(prefixLen)memcpy(s_ring+pos+4,prefix,prefixLen); // RL-NX: Stage 67 metadata.
+    if(payloadLen)memcpy(s_ring+pos+4+prefixLen,p,payloadLen); // RL-NX: sole snapshot payload copy.
     s_wrLocal = w + need;
     if (tag == kRawBit) s_rawOpen = w;  // RL-NX (9.57): the next raw bytes may join it
     if (s_wrLocal - s_ringWr.load(std::memory_order_relaxed) >= kPublishBytes) ringPublish();  // RL-NX (9.55)
@@ -487,22 +601,31 @@ void gpChunkSink(const u8* p, u32 n) {
         memcpy(&head, s_ring + hpos, 4);
         const u32 len = head & ~kRawBit;
         const u64 newEnd = s_rawOpen + ((4 + u64(len) + n + 3) & ~3ull);
-        if (u64(hpos) + 4 + len + n <= kRingBytes && len + n < kDlBit &&
-            newEnd - s_ringRd.load(std::memory_order_acquire) <= kRingBytes) {
+        if (u64(hpos) + 4 + len + n <= kRingBytes && len + n < kDlBit) {
+            if (newEnd - s_rdCached > kRingBytes) s_rdCached = s_ringRd.load(std::memory_order_acquire);
+            if (newEnd - s_rdCached <= kRingBytes) {
             memcpy(s_ring + hpos + 4 + len, p, n);
             head = (len + n) | kRawBit;
             memcpy(s_ring + hpos, &head, 4);
             s_wrLocal = newEnd;
             if (s_wrLocal - s_ringWr.load(std::memory_order_relaxed) >= kPublishBytes) ringPublish();
             return;
+            }
         }
     }
     ringPush(p, n, kRawBit);
 }
 // RL-NX (9.57): a display list the walker copied, in place of its call
 void gpDlSink(const u8* p, u32 n) { ringPush(p, n, kDlBit); }
+// RL-NX: Stage 67 a batch preserves all producer-computed lengths and copied DL bytes.
+void gpDecodedSink(const u8* p,u32 n,const u32* metadata,u32 metadataBytes) {
+    ringPush(p,n,kDecodedBit,reinterpret_cast<const u8*>(metadata),metadataBytes);
+}
 
+// RL-NX: Stage75 ring owns a lease until translation has handed the mesh to preparation.
+void gpMeshSink(rlnx::gxmesh::Mesh* mesh){mesh->retain();ringPush(reinterpret_cast<const u8*>(&mesh),sizeof(mesh),kMeshBit);}
 void* workerMain(void*) {
+    s_isWorkerThread = true; // RL-NX (Stage101)
 #ifdef __SWITCH__
     rlnxBridgeThreadStarted();  // switch/src/perf_switch.cpp: core, priority, profiler, PERF LOG thread list
 #endif
@@ -511,7 +634,8 @@ void* workerMain(void*) {
         u64 w = s_ringWr.load(std::memory_order_acquire);
         s_workerStage.store(r == w ? 1 : 3, std::memory_order_relaxed);
         if (r == w) {
-            for (int i = 0; i < 20000 && r == w; i++) {  // tens of us: the next command is usually close
+            // RL-NX (Stage102): reduced spin from 20000 to 2000 (11.8 ms/frame wasted spinning on Core 2).
+            for (int i = 0; i < 2000 && r == w; i++) {
                 cpuRelax();
                 w = s_ringWr.load(std::memory_order_acquire);
             }
@@ -525,6 +649,9 @@ void* workerMain(void*) {
                 continue;
             }
         }
+#ifdef __SWITCH__
+        BridgeWorkScope timing(BridgeWork::Parse);  // RL-NX: only around queued worker work.
+#endif
         while (r != w) {
             const u32 pos = u32(r % kRingBytes);
             u32 len;
@@ -538,6 +665,12 @@ void* workerMain(void*) {
             if (len == kResetMark) {
                 gxGpParse(nullptr, 0);
                 len = 0;
+            } else if(len&kMeshBit){ // RL-NX: Stage75 whole mesh boundary.
+                len&=~kMeshBit;rlnx::gxmesh::Mesh* mesh;memcpy(&mesh,s_ring+pos+4,sizeof(mesh));
+                gxGpMesh(mesh);mesh->release();
+            } else if (len & kDecodedBit) { // RL-NX: Stage 67 no second command sizing.
+                len &= ~kDecodedBit;
+                gxGpDecoded(s_ring+pos+4,len);
             } else if (len & kRawBit) {
                 len &= ~kRawBit;
                 gxGpParse(s_ring + pos + 4, len);
@@ -581,6 +714,7 @@ void gpFence() {
 }
 
 void bridgeStartWorker() {
+    native::install_sync(+[]{bridgeDrain(RLPM_DRAIN_STATE);}); // RL-NX: Stage71 safe main-thread borrow, no worker self-wait.
     if (s_workerUp) return;
     s_ring = static_cast<u8*>(malloc(kRingBytes));
     if (!s_ring) {
@@ -604,6 +738,9 @@ void bridgeStartWorker() {
     // RL-NX (9.57): the GP thread - on unless R2_GP_THREAD=0, and never in a deterministic run (its PE events
     // arrive when the worker gets there, not at a fixed point of the guest's execution). Oracle probes are
     // unaffected: their gather pipe is silent (gxFifoWrite).
+    gxSetMeshSink(gpMeshSink,onMesh); // RL-NX: Stage75 same ordered ring for mesh and state jobs.
+    gxSetMeshCanAccept(onMeshCanAccept); // RL-NX (Stage104): avoid admitting non-mesh runs.
+    gxSetDecodedSink(gpDecodedSink); // RL-NX: Stage 67.
     gxSetGpThread(gpChunkSink, gpDlSink, gpKick, gpDrainAll, gpFence);
     gxSetGpDrain(bridgeDrainCpRead);  // RL-NX (Stage 6): raw mode's CP register reads wait for the worker
     gxSetGpProgress(ringWritePos, ringReadPos);  // RL-NX (Stage 11): CP LAG's progress
@@ -782,6 +919,12 @@ void peBarrier(int kind) {
     gpSync();
 }
 
+void ensureFrame();
+// RL-NX (Stage99B): inline 1-branch fast check avoids ~35k out-of-line calls/frame on Core 2.
+inline void ensureFrameFast() {
+    if (!s_inFrame) [[unlikely]] ensureFrame();
+}
+
 void ensureFrame() {
     if (s_inFrame) return;
 #if defined(__SWITCH__)
@@ -798,23 +941,24 @@ void ensureFrame() {
     pollEvents();
     s_inFrame = aurora_begin_frame();
     if (s_inFrame && s_testClear) {
+        if(native::active())native::clear(15,0,0,0,0,255,0,255,255,0xffffff); // RL-NX: Stage71.
+        else {
         aur(GX_AURORA_CLEAR);
         fifo::write_u8(0x0F);  // whole target, color, alpha, depth
         for (int i = 0; i < 4; i++) fifo::write_u32(0);
         fifo::write_u8(255); fifo::write_u8(0); fifo::write_u8(255); fifo::write_u8(255);
         fifo::write_u32(0xFFFFFF);
+        }
         testQuad();
     }
 }
 
 // A green quad drawn purely with raw hardware registers, as the game's own GX code would.
 void testQuad() {
-    auto bp = [](u32 v) { fifo::write_u8(0x61); fifo::write_u32(v); };
-    auto cp = [](u8 r, u32 v) { fifo::write_u8(0x08); fifo::write_u8(r); fifo::write_u32(v); };
+    auto bp = [](u32 v) {outBp(v);}; // RL-NX: Stage71.
+    auto cp = [](u8 r,u32 v){outCp(r,v);}; // RL-NX: Stage71.
     auto xf = [](u16 a, std::initializer_list<u32> vals) {
-        fifo::write_u8(0x10);
-        fifo::write_u32((u32(vals.size() - 1) << 16) | a);
-        for (u32 v : vals) fifo::write_u32(v);
+        outXfWords(a,{vals.begin(),vals.size()}); // RL-NX: Stage71.
     };
     auto f = [](float x) { u32 u; memcpy(&u, &x, 4); return u; };
     cp(0x50, 0x2200);      // POS, CLR0 direct
@@ -840,15 +984,12 @@ void testQuad() {
     bp(0x20154154);
     bp(0x213D3333);
     bp(0x590D5B56);  // scissor offset 340 in Aurora's (negated) convention
-    fifo::write_u8(0x80);  // quads, format 0
-    fifo::write_u16(4);
-    const float vtx[4][2] = {{100, 100}, {540, 100}, {540, 380}, {100, 380}};
-    for (auto& v : vtx) {
-        fifo::write_u32(f(v[0]));
-        fifo::write_u32(f(v[1]));
-        fifo::write_u32(0);
-        fifo::write_u32(0x00FF00FF);
-    }
+    const float vtx[4][2] = {{100,100},{540,100},{540,380},{100,380}};
+    // RL-NX: Stage71 only vertex data is generated; no GX command transport in native mode.
+    std::vector<u8> vertices;
+    for(auto& v:vtx)for(u32 word:{f(v[0]),f(v[1]),0u,0x00FF00FFu})for(int bit=24;bit>=0;bit-=8)vertices.push_back(u8(word>>bit));
+    if(native::active())native::draw(0x80,4,vertices);
+    else {fifo::write_u8(0x80);fifo::write_u16(4);fifo::write_data(vertices.data(),vertices.size());}
     fifo::finish_draw();
 }
 
@@ -1005,10 +1146,14 @@ void sendArray(u32 n, u32 need) {
     if (size > maxSize) size = maxSize;
     u8* host = physPtr(a.base, size);
     if (!host) return;
-    aur(u16(GX_AURORA_LOAD_ARRAYBASE | n));
-    fifo::write_u64(reinterpret_cast<u64>(host));
-    fifo::write_u32(size);
-    fifo::write_u8(0);  // big-endian data
+    // RL-NX: Stage 67 resolved array descriptor; original lifetime/fence rules are unchanged.
+    if(native::active())native::array(n,host,size,false); // RL-NX: Stage71 no array descriptor byte stream.
+    else if (!fifo::write_decoded_array(n,host,size,false)) {
+        aur(u16(GX_AURORA_LOAD_ARRAYBASE | n));
+        fifo::write_u64(reinterpret_cast<u64>(host));
+        fifo::write_u32(size);
+        fifo::write_u8(0);  // big-endian data
+    }
     a.sentSize = size;
     s_arraySends++;
     s_arrayBytes += size;
@@ -1021,22 +1166,20 @@ u32 colSize(u32 fmt) {
     return k[fmt & 7];
 }
 
-// Walk the vertices of a draw: grow each indexed array to cover the largest index used.
-void prepareArrays(const u8* p) {
-    const u32 fmt = p[0] & 7;
-    const u32 count = be16(p + 1);
-    const u32 lo = s_vcdLo, hi = s_vcdHi, A = s_vatA[fmt], B = s_vatB[fmt], C = s_vatC[fmt];
-    struct Ref {
-        u32 array, offset, bytes, count;  // count: indices per vertex for this attribute
-    } refs[12];
-    u32 nrefs = 0, off = 0;
+// RL-NX: The descriptor depends on VCD and the format's VAT words. Array state and index bytes stay live.
+using ArrayLayout = rlnx::gxprep::InputPlan; // RL-NX: Stage69 one input plan for bridge and FIFO.
+
+void decodeArrayLayout(ArrayLayout& layout, const std::array<u32, 5>& registers) {
+    const auto [lo, hi, A, B, C] = registers;
+    layout.count = 0;
+    u32 off = 0;
     for (int i = 0; i < 9; i++)
         if (lo & (1u << i)) off += 1;
     auto attr = [&](u32 type, u32 array, u32 directBytes, u32 idxPerVtx) {
         if (type == 1) off += directBytes;
         else if (type >= 2) {
             const u32 b = type == 2 ? 1 : 2;
-            refs[nrefs++] = {array, off, b, idxPerVtx};
+            layout.refs[layout.count++] = {array, off, b, idxPerVtx};
             off += b * idxPerVtx;
         }
     };
@@ -1048,34 +1191,77 @@ void prepareArrays(const u8* p) {
     const u32 texCnt[8] = {(A >> 21) & 1, B & 1, (B >> 9) & 1, (B >> 18) & 1, (B >> 27) & 1, (C >> 5) & 1, (C >> 14) & 1, (C >> 23) & 1};
     const u32 texFmt[8] = {(A >> 22) & 7, (B >> 1) & 7, (B >> 10) & 7, (B >> 19) & 7, (B >> 28) & 7, (C >> 6) & 7, (C >> 15) & 7, (C >> 24) & 7};
     for (u32 t = 0; t < 8; t++) attr((hi >> (2 * t)) & 3, 4 + t, compSize(texFmt[t]) * (texCnt[t] ? 2 : 1), 1);
-    // 8-bit indices (the common case) cannot pass 255: size those arrays for 256 entries at
-    // once instead of scanning every draw's indices. 16-bit ones are scanned unless the array
-    // already went up big enough for any index.
-    u32 n = 0;
-    for (u32 r = 0; r < nrefs; r++) {
-        const Array& a = s_arrays[refs[r].array];
-        const u32 stride = a.stride ? a.stride : 16;
-        if (a.sentSize && a.sentSize >= (refs[r].bytes == 1 ? 256u : 65536u) * stride + 16) continue;
-        refs[n++] = refs[r];
+    layout.stride = off;
+    // RL-NX: Stage69 position decoding shares the same descriptor as array preparation.
+    layout.registers=registers;layout.posOffset=0;
+    for(unsigned i=0;i<9;++i)layout.posOffset+=(lo>>i)&1u;
+    layout.posType=(lo>>9)&3;layout.compType=(A>>1)&7;
+    layout.components=(A&1)?3:2;layout.componentSize=compSize(layout.compType);
+    layout.frac=(A>>4)&31;layout.matrixOffset=(lo&1)?0:-1;
+}
+
+#ifdef __SWITCH__
+// RL-NX: As with s_arrays, the active bridge consumer owns these entries, even in inline mode.
+struct CachedArrayLayout {
+    std::array<u32, 5> registers;
+    ArrayLayout layout;
+    bool valid;
+};
+CachedArrayLayout s_arrayLayouts[8]{};
+std::atomic<bool> s_vertexLayoutCache{false};
+#endif
+
+// RL-NX: Grow each indexed array to cover the largest index used in the current draw.
+const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable cached plan only.
+#ifdef __SWITCH__
+    BridgeWorkScope timing(BridgeWork::Vertex);
+#endif
+    const u32 fmt = p[0] & 7;
+    const u32 count = be16(p + 1);
+    const std::array<u32, 5> registers = {s_vcdLo, s_vcdHi, s_vatA[fmt], s_vatB[fmt], s_vatC[fmt]};
+    ArrayLayout local;
+    const ArrayLayout* layout = &local;
+#ifdef __SWITCH__
+    // RL-NX (Stage92): Always cache decoded VCD/VAT layouts under native translator (saves ~5800 decodes/frame).
+    if (rlnxGxTranslatorActive() || rlnxGxPreparedOn() || s_vertexLayoutCache.load(std::memory_order_relaxed)) { // RL-NX: Stage69.
+        auto& cached = s_arrayLayouts[fmt];
+        if (!cached.valid || cached.registers != registers) {
+            decodeArrayLayout(cached.layout, registers);
+            cached.registers = registers;
+            cached.valid = true;
+        } else {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                logf("gfx", "VTX LAYOUT CACHE: first hit, format %u", fmt);
+            }
+        }
+        layout = &cached.layout;
+    } else
+#endif
+    {
+        decodeArrayLayout(local, registers);
     }
-    nrefs = n;
-    if (!nrefs) return;
-    // one tight loop per index (attribute outer, vertices inner: no per-vertex branching)
-    const u32 vsize = off;
-    for (u32 r = 0; r < nrefs; r++) {
+
+    // RL-NX: Each array has one descriptor. Check its live binding and scan its current indices.
+    const u32 vsize = layout->stride;
+    for (u32 r = 0; r < layout->count; ++r) {
+        const ArrayLayout::Ref& ref = layout->refs[r];
+        const Array& a = s_arrays[ref.array];
+        const u32 stride = a.stride ? a.stride : 16;
+        if (a.sentSize && a.sentSize >= (ref.bytes == 1 ? 256u : 65536u) * stride + 16) continue;
         u32 maxIdx = 0;
-        for (u32 k = 0; k < refs[r].count; k++) {
-            const u8* q = p + 3 + refs[r].offset + k * refs[r].bytes;
-            if (refs[r].bytes == 1) {
+        for (u32 k = 0; k < ref.count; k++) {
+            const u8* q = p + 3 + ref.offset + k * ref.bytes;
+            if (ref.bytes == 1) {
                 for (u32 i = 0; i < count; i++, q += vsize) maxIdx = std::max<u32>(maxIdx, q[0]);
             } else {
                 for (u32 i = 0; i < count; i++, q += vsize) maxIdx = std::max<u32>(maxIdx, u32(q[0]) << 8 | q[1]);
             }
         }
-        const Array& a = s_arrays[refs[r].array];
-        const u32 stride = a.stride ? a.stride : 16;
-        sendArray(refs[r].array, (maxIdx + 1) * stride + 16);
+        sendArray(ref.array, (maxIdx + 1) * stride + 16);
     }
+    return layout==&local?nullptr:layout; // RL-NX: Stage69 no pointer to stack state escapes.
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1099,7 +1285,8 @@ u32 bindTlut(u32 tlutReg) {
     const u32 bytes = ld.entries * 2;
     const u8* src = physPtr(ld.addr, bytes);
     if (!src) return 0;
-    const u64 key = hashBytes(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
+    // RL-NX (Stage92): SIMD/64-bit XXH3 replaces byte-by-byte FNV-1a palette hash.
+    const u64 key = XXH3_64bits(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
     u32& id = s_tlutIds[key];
     if (!id) id = s_nextTlutId++;
     u32 slot = 0;
@@ -1109,13 +1296,7 @@ u32 bindTlut(u32 tlutReg) {
     TlutSlot& s = s_tlutSlots[slot];
     if (s.tmem != tmem || s.fmt != fmt || s.id != id || s.addr != ld.addr || s.entries != ld.entries) {
         s = {tmem, fmt, ld.addr, ld.entries, id};
-        aur(GX_AURORA_LOAD_TLUT);
-        fifo::write_u8(u8(slot));
-        fifo::write_u64(reinterpret_cast<u64>(src));
-        fifo::write_u32(fmt);
-        fifo::write_u16(u16(ld.entries));
-        fifo::write_u32(id);
-        fifo::write_u32(0);
+        outTlut(u8(slot),src,fmt,u16(ld.entries),id,0); // RL-NX: Stage71.
     }
     return slot;
 }
@@ -1227,19 +1408,21 @@ u32 textureBytes(u32 fmt, u32 w, u32 h, u32 levels) {
 // rewritten in place (a movie frame, a menu fade, a texture the CPU decodes) moves it as soon as it touches one
 // of them. The full hash still decides; this only says whether to bother taking it.
 u64 textureProbe(const u8* p, u32 bytes) {
-    constexpr u32 kWindow = 64, kWindows = 8;
-    if (bytes <= kWindow * kWindows) return XXH3_64bits(p, bytes);
-    const u32 step = (bytes / kWindows) & ~u32(63);
-    u64 h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < kWindows; i++) h = XXH3_64bits_withSeed(p + size_t(step) * i, kWindow, h);
-    return h;
+    // RL-NX (Stage99B): gather 8 evenly-spaced 16-byte windows into 128B stack buffer + 1 XXH3 call
+    // (replaces 8 separate XXH3_64bits_withSeed calls/texture, ~1.74 ms/frame on Core 2).
+    constexpr u32 kSample = 16, kWindows = 8;
+    if (bytes <= kSample * kWindows) return XXH3_64bits(p, bytes);
+    const u32 step = (bytes / kWindows) & ~u32(15);
+    u8 buf[kSample * kWindows];
+    for (u32 i = 0; i < kWindows; i++) memcpy(buf + i * kSample, p + size_t(step) * i, kSample);
+    return XXH3_64bits(buf, sizeof(buf));
 }
 
 void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host, u32& id, u32& version,
                      u64 tlutHash = 0) {
     id = version = 0;
     s_lastBindChanged = false;
-    if (s_copyDests.count(addr)) {
+    if (!s_copyDests.empty() && s_copyDests.count(addr)) {
         s_lastBindChanged = true;  // render target: let Aurora resolve it every time
         return;
     }
@@ -1349,24 +1532,46 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
 }
 
 void prepareTextures() {
-    for (u32 m = 0; m < 8; m++) {
+    // RL-NX (Stage92): 1-branch fast skip when no texture BP / LOADTLUT / frame boundary occurred.
+    if (s_texLastFrame != s_frames) {
+        s_texLastFrame = s_frames;
+        s_texDirtyMask = 0xFF;
+    }
+    if (!s_texDirtyMask) return;
+#ifdef __SWITCH__
+    BridgeWorkScope timing(BridgeWork::Texture);  // RL-NX: exclude texture preparation from its caller.
+#endif
+    u8 mask = s_texDirtyMask;
+    s_texDirtyMask = 0;
+    while (mask) {
+        const u32 m = u32(__builtin_ctz(mask));
+        mask &= u8(mask - 1);
         TexMap& t = s_tex[m];
         const u32 base = texRegBase(m);
         const u32 image3 = s_bp[base + 0x14];
         const u32 tlutReg = s_bp[base + 0x18];
         const u32 image0 = s_bp[base + 0x08];
         const u32 fmt = (image0 >> 20) & 0xF;
-        // re-sent when the registers change, once a frame (contents may change behind
-        // unchanged registers: movies, render targets), and for palettes
-        if (!t.dirty && t.frame == s_frames && !isPalette(fmt)) continue;
+        // re-sent when the registers change, once a frame (movies/RTs), or when LOADTLUT updated TMEM
+        if (!t.dirty && t.frame == s_frames && (!isPalette(fmt) || t.tlutGen == s_tlutGen)) continue;
         t.dirty = false;
         t.frame = s_frames;
+        t.tlutGen = s_tlutGen;
         const u32 addr = (image3 & 0x1FFFFF) << 5;
         if (!addr) continue;
+        const u32 mode0 = s_bp[base + 0x00], mode1 = s_bp[base + 0x04];
+        const bool hasCopy = !s_copyDests.empty() && s_copyDests.count(addr) != 0;
+        // RL-NX (Stage99B): if this slot already sent identical regs/epoch/tlut this frame (and is not an EFB copy), skip.
+        if (!hasCopy && !s_strictOn && !s_flatOn && !s_statsOn && !texdump::directory() &&
+            t.lastSentFrame == s_frames && t.lastSentEpoch == s_texEpoch &&
+            t.lastImage0 == image0 && t.lastImage3 == image3 && t.lastMode0 == mode0 && t.lastMode1 == mode1 &&
+            (!isPalette(fmt) || (t.lastSentTlutGen == s_tlutGen && t.lastTlutReg == tlutReg))) {
+            continue;
+        }
         const u32 w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
         u8* host = physPtr(addr, 32);
         if (!host) continue;
-        if (const auto it = s_copyDests.find(addr); it != s_copyDests.end() && it->second.checked != s_frames) {
+        if (hasCopy) if (const auto it = s_copyDests.find(addr); it != s_copyDests.end() && it->second.checked != s_frames) {
             it->second.checked = s_frames;
             const u8* mem = physPtr(addr, it->second.bytes);
             if (s_statsOn) s_statsFrame.hashBytesCopy += it->second.bytes;  // RL-NX (PERF_PLAN 1b)
@@ -1393,12 +1598,10 @@ void prepareTextures() {
                     c.hash = hsh;
                 } else {
                     s_copyDests.erase(it);
-                    aur(GX_AURORA_DESTROY_COPY_TEX);
-                    fifo::write_u64(reinterpret_cast<u64>(host));
+                    outDestroyCopy(host); // RL-NX: Stage71.
                 }
             }
         }
-        const u32 mode0 = s_bp[base + 0x00], mode1 = s_bp[base + 0x04];
         const u32 minFilter = (mode0 >> 5) & 7;
         const bool mips = (minFilter == 1 || minFilter == 2 || minFilter == 5 || minFilter == 6) && ((mode1 >> 8) & 0xFF) > 0;
         const u32 tlut = isPalette(fmt) ? bindTlut(tlutReg) : 0;
@@ -1425,10 +1628,12 @@ void prepareTextures() {
                  w, h, fmt, tlut, int(mips), mode0, mode1, w, h, mips ? "_m" : "", (unsigned long long)h64,
                  isPalette(fmt) ? "_<tlut>" : "", fmt);
         }
+#if !defined(__SWITCH__)  // RL-NX: Switch startup never enables desktop prompt replacement.
         {  // prompts baked into textures (button_icons.cpp; it only looks at a few sizes)
             const u32 bytes0 = textureBytes(fmt, w, h, 1);
             buttonIconsNoteTexture(fmt, w, h, physPtr(addr, bytes0), bytes0);
         }
+#endif  // RL-NX:
         if (texdump::directory() && !s_copyDests.count(addr)) {  // R2_TEX_DUMP (tex_dump.cpp)
             const u8* all = physPtr(addr, textureBytes(fmt, w, h, 1));
             const u8* pal = nullptr;
@@ -1443,14 +1648,6 @@ void prepareTextures() {
             }
             texdump::dump(fmt, w, h, mips, all, palFmt, pal, entries);
         }
-        aur(GX_AURORA_LOAD_TEXOBJ);
-        fifo::write_u8(u8(m));
-        fifo::write_u64(reinterpret_cast<u64>(host));
-        fifo::write_u32(sendW);
-        fifo::write_u32(sendH);
-        fifo::write_u32(fmt);
-        fifo::write_u32(tlut);
-        fifo::write_u8(mips && !s_flatOn ? 1 : 0);
         u32 id, version;
         const u32 levels = mips ? ((mode1 >> 8) & 0xFF) / 16 + 1 : 1;
         textureIdentity(addr, image0, mips, levels, host, id, version, tlutHash);
@@ -1461,8 +1658,9 @@ void prepareTextures() {
             else if (s_lastBindChanged) s_statsFrame.bindChanged++;
             else s_statsFrame.bindRepeat++;
         }
-        fifo::write_u32(id);
-        fifo::write_u32(version);
+        t.lastImage0 = image0; t.lastImage3 = image3; t.lastMode0 = mode0; t.lastMode1 = mode1;
+        t.lastTlutReg = tlutReg; t.lastSentFrame = s_frames; t.lastSentEpoch = s_texEpoch; t.lastSentTlutGen = s_tlutGen;
+        outTexture(u8(m),host,sendW,sendH,fmt,tlut,mips&&!s_flatOn,id,version); // RL-NX: Stage71.
     }
 }
 
@@ -1529,11 +1727,7 @@ void prepareCopy(u32 cp) {
         rl_pm.copyXfb++;  // RL-NX: PERF LOG - display copies and their pixels
         rl_pm.copyXfbPx += u64(w) * h;
         s_dispDests.insert((s_bp[0x4B] & 0xFFFFFF) << 5);  // (see CopyDest)
-        aur(GX_AURORA_LOAD_DISP_COPY_SRC);
-        fifo::write_u32(left);
-        fifo::write_u32(top);
-        fifo::write_u32(w);
-        fifo::write_u32(h);
+        outCopySource(left,top,w,h,true); // RL-NX: Stage71.
         return;
     }
     const bool half = (cp >> 9) & 1;
@@ -1555,18 +1749,7 @@ void prepareCopy(u32 cp) {
         d.hash = mem ? XXH3_64bits(mem, d.bytes) : 0;
         d.checked = s_frames;
     }
-    aur(GX_AURORA_LOAD_COPY_SRC);
-    fifo::write_u32(left);
-    fifo::write_u32(top);
-    fifo::write_u32(w);
-    fifo::write_u32(h);
-    aur(GX_AURORA_LOAD_COPY_DST);
-    fifo::write_u32(dw);
-    fifo::write_u32(dh);
-    fifo::write_u32(copyFormat(cp));
-    fifo::write_u8(half ? 1 : 0);
-    aur(GX_AURORA_LOAD_COPY_DEST);
-    fifo::write_u64(reinterpret_cast<u64>(host));
+    outCopySource(left,top,w,h,false);outCopyDestination(dw,dh,copyFormat(cp),half,host); // RL-NX: Stage71.
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1669,6 +1852,13 @@ u32 asBits(float f) {
 
 // A BP write that is complete on its own (no pending mask from the game's stream).
 void bpFull(u32 v) {
+    if(native::active()){native::bp(0xFEFFFFFFu);native::bp(v);return;} // RL-NX: Stage71 retain mask/value order.
+    // RL-NX: Stage 67 generated full writes keep mask consumption but need no GX encoding.
+    if(fifo::write_decoded_bp(0xFEFFFFFFu)) {
+        // RL-NX: A live menu toggle between the pair must still submit the second word.
+        if(!fifo::write_decoded_bp(v)){fifo::write_u8(0x61);fifo::write_u32(v);}
+        return;
+    }
     fifo::write_u8(0x61);
     fifo::write_u32(0xFEFFFFFFu);
     fifo::write_u8(0x61);
@@ -1710,9 +1900,7 @@ void sendProjection(float shiftX = 0.f, bool mirror = false, float axis = 0.f) {
         pr[1] = asBits(asFloat(pr[1]) + (ortho ? dx : -dx));
         pr[3] = asBits(asFloat(pr[3]) + (ortho ? dy : -dy));
     }
-    fifo::write_u8(0x10);
-    fifo::write_u32((6u << 16) | 0x1020);
-    for (u32 w : pr) fifo::write_u32(w);
+    outXfWords(0x1020,pr); // RL-NX: Stage71 original projection values, direct semantic call.
 }
 
 // --- screen-space 2D ---------------------------------------------------------------------
@@ -1745,8 +1933,7 @@ void screenSpace2D() {
         logs++;
         logf("gfx", "screen-space 2D %s (projection p0 %g)", want ? "on" : "off", asFloat(s_xfProj[0]));
     }
-    aur(GX_AURORA_SET_SCREEN_SPACE_2D);
-    fifo::write_u8(want ? 1 : 0);
+    outScreenSpace(want); // RL-NX: Stage71.
 }
 
 // --- movies filling the screen -------------------------------------------------------------
@@ -1793,10 +1980,7 @@ void fillScreen() {
     s_fillSent = on;
     s_fillShiftX = dx;
     s_fillShiftY = dy;
-    aur(GX_AURORA_SET_FILL_SCREEN);
-    fifo::write_u8(on ? 1 : 0);
-    fifo::write_f32(dx);
-    fifo::write_f32(dy);
+    outFill(on,dx,dy); // RL-NX: Stage71.
 }
 
 // Debugging: R2_GX_SKIP=<first>-<last>:<filter>[;...] drops the draws matching <filter> while
@@ -1949,7 +2133,7 @@ void tileDraw(const u8* p, u32 len) {
     for (int i = 1; i <= n; i++)
         for (const float side : {2.f, -2.f}) {
             sendProjection(side * float(i));
-            fifo::write_data(p, len);
+            outDraw(p,len); // RL-NX: Stage71 typed extra tile draw.
             fifo::finish_draw();
         }
     sendProjection();
@@ -2935,7 +3119,7 @@ void xwingDraw(const u8* p, u32 len) {
     const bool swap = cull == 1 || cull == 2;
     if (swap) bpFull((gen & ~(3u << 14)) | ((3 - cull) << 14));
     sendProjection(0.f, true, c + s_wingOffset);
-    fifo::write_data(p, len);
+    outDraw(p,len); // RL-NX: Stage71 typed mirrored draw.
     fifo::finish_draw();
     sendProjection();
     if (swap) bpFull(gen);
@@ -3020,7 +3204,7 @@ void cardFill(const u8* p, u32 len) {
                 }
             }
         }
-        fifo::write_data(buf.data(), len);
+        outDraw(buf.data(),len); // RL-NX: Stage71 typed extended-card draw.
         fifo::finish_draw();
     }
 }
@@ -3051,8 +3235,179 @@ void setMenuTiling(bool on) {
 
 namespace {
 
-void onCommand(const u8* p, u32 len) {
+// RL-NX: Stage 63. Only the command owner writes this count; menu changes
+// publish the flag atomically. No shared atomic increment on each command.
+std::atomic<bool> s_bridgeBpFast{false};
+u64 s_bridgeBpFastCalls=0;
+void onCommandSlow(const u8* p,u32 len);
+// RL-NX: Stage75 higher-level mesh path: resource/array preparation once per compiled run, not per primitive.
+bool onMeshCanAccept(u8 firstOp) {
+    // RL-NX (Stage104): Mirror onMesh cheap rejections before s_meshCache allocates/evicts.
+    static const bool diagnostic = envFlag("R2_DRAW_LOG") || envFlag("R2_NO_GATES") || envFlag("R2_NO_MERGE") || envFlag("R2_STRICT") || getenv("R2_GX_SKIP");
+    if (!native::active() || !rlnxGxScheduledActive() || !s_projKnown || s_xfProj[6] || s_fillWindow || s_seamPending ||
+        s_statsOn || s_boundsOn || s_drawListOn || s_dumpAtTb || s_dump || s_dumpFrame != ~0ull || diagnostic || cinematicSkip())
+        return false;
+    const u32 posMode = (s_vcdLo >> 9) & 3u;
+    if (posMode == 0) return false;
+    if (posMode == 1 && (firstOp & 0xf8u) == 0x80u) return false;
+    return true;
+}
+bool onMesh(rlnx::gxmesh::Mesh* mesh){
     ensureFrame();
+    static const bool diagnostic=envFlag("R2_DRAW_LOG")||envFlag("R2_NO_GATES")||envFlag("R2_NO_MERGE")||envFlag("R2_STRICT")||getenv("R2_GX_SKIP");
+    if(!native::active()||!rlnxGxScheduledActive()||!s_projKnown||s_xfProj[6]||s_fillWindow||s_seamPending||
+       s_statsOn||s_boundsOn||s_drawListOn||s_dumpAtTb||s_dump||s_dumpFrame!=~0ull||diagnostic||cinematicSkip()||
+       ((s_vcdLo>>9)&3)==0)return false; // RL-NX: HUD/cards and diagnostic observers retain original execution.
+    if(((s_vcdLo>>9)&3)==1)for(const auto& d:mesh->draws)if((d.op&0xf8)==0x80)return false; // RL-NX: direct-position cinematic quad extensions remain per draw.
+    const auto fmt=mesh->format;const auto& key=mesh->key.cp;
+    if(key[0]!=s_vcdLo||key[1]!=s_vcdHi||key[2+fmt*3]!=s_vatA[fmt]||key[3+fmt*3]!=s_vatB[fmt]||key[4+fmt*3]!=s_vatC[fmt])return false;
+    if(!mesh->compiled){
+        decodeArrayLayout(mesh->input,{s_vcdLo,s_vcdHi,s_vatA[fmt],s_vatB[fmt],s_vatC[fmt]});
+        if(mesh->input.stride!=mesh->stride)return false;
+        mesh->vertices.resize(size_t(mesh->vertexCount)*mesh->stride);mesh->indices.resize(mesh->indexCount);
+        bool parallel=false;
+#ifdef __SWITCH__
+        if(mesh->vertices.size()+mesh->indices.size()*2>=64u*1024u&&mesh->draws.size()>=3)
+            parallel=rlnxNativeArray(+[](void* p,u32 a,u32 b){static_cast<rlnx::gxmesh::Mesh*>(p)->compile_range(a,b);},mesh,u32(mesh->draws.size()),1); // RL-NX: Stage75 only wake helpers for substantial compile work.
+#endif
+        if(!parallel)mesh->compile_range(0,u32(mesh->draws.size()));
+        else rlnx::gxmesh::counters[8].fetch_add(1,std::memory_order_relaxed); // RL-NX: Stage75 actual parallel compile.
+        mesh->finish_compile();
+    }
+    screenSpace2D();fillScreen();
+    for(u32 i=0;i<mesh->input.count;++i){const auto& ref=mesh->input.refs[i];const auto stride=s_arrays[ref.array].stride?s_arrays[ref.array].stride:16;sendArray(ref.array,(mesh->maxIndex[i]+1)*stride+16);}
+    prepareTextures();
+    s_frameDraws+=u32(mesh->draws.size());rl_pm.draws+=mesh->draws.size();
+    u32 commands=u32(mesh->draws.size()); // RL-NX: source draw count; NOPs are accounted below.
+    u32 payloadBytes=0;for(const auto& d:mesh->draws)payloadBytes+=3+d.vertices*mesh->stride;
+    native::source_commands(commands+u32(mesh->original.size())-payloadBytes);
+    native::mesh(mesh);fifo::finish_draw();return true;
+}
+// RL-NX (Stage99B): 256-byte lookup table for simple BP registers (no bridge-side special actions).
+constexpr std::array<u8, 256> makeSimpleBpTable() {
+    std::array<u8, 256> t{};
+    for (u32 r = 0; r < 256; ++r) {
+        const bool special = (r == 0x20 || r == 0x21 || r == 0x45 || r == 0x47 || r == 0x48 ||
+                              r == 0x52 || r == 0x59 || r == 0x65 || r == 0x66 || r == 0xFE ||
+                              r == kScreenSpaceMarker || (r >= 0x80 && r <= 0x9B) || (r >= 0xA0 && r <= 0xBB));
+        t[r] = special ? 0 : 1;
+    }
+    return t;
+}
+constexpr std::array<u8, 256> kSimpleBp = makeSimpleBpTable();
+
+void onCommand(const u8* p,u32 len) {
+    // RL-NX (Stage99B): Hot fast-path for active-frame non-dumping BP/CP/XF/NOP commands (works in both
+    // native translator and legacy modes; eliminates ensureFrame() call and slow-path branch chain).
+    if (s_inFrame && s_dumpAtTb == 0 && !s_dump && s_dumpFrame == ~0ull) [[likely]] {
+        const u8 op = p[0];
+        if (op == 0x61 && len == 5) {
+            static const char* s_ovr = getenv("R2_GX_OVERRIDE");
+            const u8 reg = p[1];
+            if (kSimpleBp[reg] && !s_ovr) {
+                const u32 raw = be32(p + 1);
+                const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+                s_bpMask = 0xFFFFFF;
+                s_bp[reg] = v;
+                s_bpValid.set(reg);
+                if (native::active()) { native::source_command(); native::bp(raw); }
+                else emitBp(p, len, raw);
+                return;
+            }
+            if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
+                const u32 raw = be32(p + 1);
+                const u32 prev = s_bp[reg];
+                const u32 v = (prev & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+                s_bpMask = 0xFFFFFF;
+                s_bp[reg] = v;
+                s_bpValid.set(reg);
+                if (v != prev) {
+                    const u32 idx = reg & 0x1F;
+                    if (idx < 0x1C) {
+                        const u32 slot = (idx & 3) + (reg >= 0xA0 ? 4 : 0);
+                        s_tex[slot].dirty = true;
+                        s_texDirtyMask |= u8(1u << slot);
+                    }
+                }
+                if (native::active()) { native::source_command(); native::bp(raw); }
+                else emitBp(p, len, raw);
+                return;
+            }
+            if (reg == 0xFE) {
+                const u32 raw = be32(p + 1);
+                s_bpMask = raw & 0xFFFFFF;
+                if (native::active()) { native::source_command(); native::bp(raw); }
+                else emitBp(p, len, raw);
+                return;
+            }
+        } else if (op >= 0x80 && op < 0xC0) {
+            // RL-NX (Stage101): fast-path immediate draws under native translator when no diagnostic flags are active.
+            static const bool s_fastDrawOk = !envFlag("R2_DRAW_LOG") && !envFlag("R2_NO_GATES") &&
+                                             !envFlag("R2_NO_MERGE") && !envFlag("R2_STRICT") &&
+                                             !getenv("R2_SKIP_DRAW");
+            if (s_fastDrawOk && native::active() && !cinematicSkip() && !s_seamPending && !s_drawListOn &&
+                !s_statsOn && !s_boundsOn && !s_menuTiling && !s_screenSpaceWindow &&
+                !s_screenSpaceAllWindow && !s_fillWindow) [[likely]] {
+                native::source_command();
+                s_frameDraws++;
+                rl_pm.draws++;
+                prepareArrays(p);
+                prepareTextures();
+                native::draw(op, be16(p + 1), {p + 3, len - 3});
+                fifo::finish_draw();
+                if (op == 0x80 && be16(p + 1) == 4) cardFill(p, len);
+                return;
+            }
+        } else if (op == 0x10) {
+            // RL-NX (Stage101): cover all non-viewport/projection XF writes (< 0x101A or > 0x1026).
+            static const bool s_noEmbossFast = envFlag("R2_NO_EMBOSS");
+            const u32 addr = be32(p + 1) & 0xFFFF;
+            const u32 cnt = (len - 5) / 4;
+            if (!s_noEmbossFast && (addr + cnt <= 0x101Au || addr > 0x1026u)) [[likely]] {
+                if (addr < kXfShadow) {
+                    s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));
+                    const u32 n = std::min(cnt, kXfShadow - addr);
+                    for (u32 i = 0; i < n; ++i) s_xfMem[addr + i] = be32(p + 5 + 4 * i);
+                    if (addr < 0x100u) {
+                        const u32 m = std::min(n, 0x100u - addr);
+                        for (u32 i = 0; i < m; ++i) memcpy(&s_xfMtx[addr + i], &s_xfMem[addr + i], 4);
+                    }
+                }
+                if (native::active()) native::source_command();
+                outXf(u16(addr), {p + 5, cnt * 4});
+                return;
+            }
+        } else if (op == 0x08 && len == 6) {
+            const u8 reg = p[1];
+            const u32 v = be32(p + 2);
+            s_cp[reg] = v;
+            s_cpValid.set(reg);
+            if (native::active()) native::source_command();
+            if (reg >= 0xA0 && reg <= 0xAF) {
+                Array& a = s_arrays[reg - 0xA0];
+                if (a.base != (v & 0x03FFFFFF)) { a.base = v & 0x03FFFFFF; a.sentSize = 0; }
+                return;
+            }
+            if (reg >= 0xB0 && reg <= 0xBF) s_arrays[reg - 0xB0].stride = v & 0xFF;
+            else if (reg == 0x50) s_vcdLo = v;
+            else if (reg == 0x60) s_vcdHi = v;
+            else if ((reg & 0xF8) == 0x70) s_vatA[reg & 7] = v;
+            else if ((reg & 0xF8) == 0x80) s_vatB[reg & 7] = v;
+            else if ((reg & 0xF8) == 0x90) s_vatC[reg & 7] = v;
+            else if (reg == 0x30) s_cpMtxA = v;
+            outCp(reg, v);
+            return;
+        } else if (op == 0x00 && native::active()) {
+            native::source_command();
+            return;
+        }
+    }
+    onCommandSlow(p,len);
+}
+// RL-NX: The complete original path remains the fallback and OFF implementation.
+void onCommandSlow(const u8* p, u32 len) {
+    if(native::active())native::source_command(); // RL-NX: Stage71 same sole state owner and all diagnostics.
+    ensureFrameFast();
     if (s_dumpAtTb && tbNow() >= s_dumpAtTb && !s_dump) [[unlikely]] {
         s_dumpAtTb = 0;
         if (!s_dumpTimes.empty()) {
@@ -3155,7 +3510,7 @@ void onCommand(const u8* p, u32 len) {
         }
         screenSpace2D();
         fillScreen();
-        prepareArrays(p);
+        const auto* drawPlan=prepareArrays(p); // RL-NX: Stage69 snapshot reused downstream.
         // RL-NX: R2_NO_GATES - the bisect that asks the renderer instead of the measurer: every draw goes out
         // with the scissor opened to the whole EFB, culling off, depth compare "always" with update on, and
         // colour+alpha update on. A screen that is black in the port and appears with this on is hidden by a
@@ -3179,10 +3534,10 @@ void onCommand(const u8* p, u32 len) {
     // indistinguishable from one the game never sent, which is the whole ambiguity this bug is about).
     static const bool allowMerge = !envFlag("R2_NO_MERGE") && !envFlag("R2_STRICT");
         if (!allowMerge && s_bpMask == 0xFFFFFF) {
-            fifo::write_u8(0x61);
-            fifo::write_u32(0x650003FFu);
+            outBp(0x650003FFu); // RL-NX: Stage71 merge barrier.
         }
-        fifo::write_data(p, len);
+        if(native::active())native::draw(p[0],be16(p+1),{p+3,len-3}); // RL-NX: Stage71 no copied vertex transport.
+        else if(!drawPlan || !fifo::write_prepared_draw(p,len,*drawPlan))emitGx(p,len); // RL-NX: Stage69.
         fifo::finish_draw();
         tileDraw(p, len);
         xwingDraw(p, len);
@@ -3210,7 +3565,7 @@ void onCommand(const u8* p, u32 len) {
         else if ((reg & 0xF8) == 0x80) s_vatB[reg & 7] = v;
         else if ((reg & 0xF8) == 0x90) s_vatC[reg & 7] = v;
         else if (reg == 0x30) s_cpMtxA = v;
-        fifo::write_data(p, len);
+        outCp(reg,v); // RL-NX: Stage 67.
         return;
     }
     case 0x20: case 0x28: case 0x30: case 0x38: {  // indexed XF load from arrays 12-15
@@ -3257,7 +3612,7 @@ void onCommand(const u8* p, u32 len) {
         // the only measure of how much of a frame takes this path: none before a level, hundreds to thousands
         // per level frame.
         if (s_statsOn) s_statsFrame.indxSnap++;
-        fifo::write_data(p, len);
+        if(native::active())native::indexed_xf(n,idx,dst,cnt);else emitGx(p,len); // RL-NX: Stage71 decoded fields directly.
         return;
     }
     case 0x61: {  // BP register
@@ -3277,7 +3632,7 @@ void onCommand(const u8* p, u32 len) {
         }
         if (reg == 0xFE) {
             s_bpMask = raw & 0xFFFFFF;
-            fifo::write_data(p, len);
+            emitBp(p,len,raw);
             return;
         }
         const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
@@ -3286,10 +3641,10 @@ void onCommand(const u8* p, u32 len) {
         s_bpValid.set(reg);
         // RL-NX: BP 0x66 is GXInvalidateTexAll - the game telling the GPU that texture memory changed. The
         // hashing cache (9.34) takes it as its own signal: every texture's next bind takes a full hash again.
-        if (reg == 0x66) ++s_texEpoch;
+        if (reg == 0x66) { ++s_texEpoch; s_texDirtyMask = 0xFF; }
         if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
             const u32 idx = reg & 0x1F;
-            if (idx < 0x1C) s_tex[(idx & 3) + (reg >= 0xA0 ? 4 : 0)].dirty = true;
+            if (idx < 0x1C) { const u32 slot = (idx & 3) + (reg >= 0xA0 ? 4 : 0); s_tex[slot].dirty = true; s_texDirtyMask |= u8(1u << slot); }
         } else if (reg == 0x59) {
             // Scissor box offset. Hardware: field = (offset + 340) / 2, and both the scissor
             // box and the primitives move by -offset in the EFB. Aurora only moves its scissor,
@@ -3323,6 +3678,8 @@ void onCommand(const u8* p, u32 len) {
             return;
         } else if (reg == 0x65) {  // TLUT load into TMEM: remember it, bind at draw time
             s_tlutLoads[v & 0x3FF] = {(s_bp[0x64] & 0x1FFFFF) << 5, ((v >> 10) & 0x7FF) * 16};
+            ++s_tlutGen;
+            s_texDirtyMask = 0xFF;
             return;
         } else if (reg == 0x52) {
             if (s_seamPending) seamBlend();  // before the copy takes the background
@@ -3356,8 +3713,7 @@ void onCommand(const u8* p, u32 len) {
             if (disp && !shown) {
                 const u32 tex = v & ~(1u << 14);
                 prepareCopy(tex);
-                fifo::write_u8(0x61);
-                fifo::write_u32(0x52000000u | tex);
+                outBp(0x52000000u|tex); // RL-NX: Stage71 generated copy trigger.
                 fifo::publish();
                 return;
             }
@@ -3387,12 +3743,10 @@ void onCommand(const u8* p, u32 len) {
                 }
             }
             if (shown) {
-                aur(GX_AURORA_LOAD_DISP_COPY_DST);
-                fifo::write_u32(line);
-                fifo::write_u32(lines);
+                outDisplayDestination(line,lines); // RL-NX: Stage71.
             }
             prepareCopy(v);
-            fifo::write_data(p, len);
+            emitBp(p,len,raw);
             fifo::publish();
             if (completes && s_xfb) endFrame();  // the XFB is complete
             return;
@@ -3415,7 +3769,7 @@ void onCommand(const u8* p, u32 len) {
             bpFull((u32(reg) << 24) | w);
             return;
         }
-        fifo::write_data(p, len);
+        emitBp(p,len,raw);
         // Draw done / draw sync tokens: the game may reuse the memory behind earlier draws once
         // it sees them (Aurora's worker reads arrays and textures when it gets to a draw)
         if ((reg == 0x45 && (v & 2)) || reg == 0x47 || reg == 0x48) gpSync();
@@ -3425,17 +3779,24 @@ void onCommand(const u8* p, u32 len) {
         const u32 hdr = be32(p + 1);
         const u32 addr = hdr & 0xFFFF, cnt = (len - 5) / 4;
         if (addr < kXfShadow) s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));  // (the longest: it covers most)
-        for (u32 i = 0; i < cnt; i++) {
-            const u32 a = addr + i, w = be32(p + 5 + 4 * i);
-            if (a < kXfShadow) s_xfMem[a] = w;
-            if (a < 0x100) {
-                memcpy(&s_xfMtx[a], &w, 4);
-            } else if (a >= 0x101A && a <= 0x101F) {
-                s_xfVp[a - 0x101A] = w;
-            } else if (a >= 0x1020 && a <= 0x1026) {
-                s_xfProj[a - 0x1020] = w;
-                s_projKnown = true;
-                if (a == 0x1026) s_projTypeWrites++;  // RL-NX: is the projection type ever written directly?
+        // RL-NX (Stage99B): hoist range checks out of per-word XF shadow loop.
+        if (addr < kXfShadow) {
+            const u32 n = std::min(cnt, kXfShadow - addr);
+            for (u32 i = 0; i < n; i++) s_xfMem[addr + i] = be32(p + 5 + 4 * i);
+            if (addr < 0x100) {
+                const u32 m = std::min(cnt, 0x100u - addr);
+                for (u32 i = 0; i < m; i++) memcpy(&s_xfMtx[addr + i], &s_xfMem[addr + i], 4);
+            }
+            if (addr <= 0x1026 && addr + cnt > 0x101A) {
+                for (u32 i = 0; i < n; i++) {
+                    const u32 a = addr + i, w = s_xfMem[a];
+                    if (a >= 0x101A && a <= 0x101F) s_xfVp[a - 0x101A] = w;
+                    else if (a >= 0x1020 && a <= 0x1026) {
+                        s_xfProj[a - 0x1020] = w;
+                        s_projKnown = true;
+                        if (a == 0x1026) s_projTypeWrites++;
+                    }
+                }
             }
         }
         // RL-NX: the viewport goes through untouched. (The rework that translated its origin by the
@@ -3458,9 +3819,9 @@ void onCommand(const u8* p, u32 len) {
                     buf[7 + 4 * i] = u8(w >> 8);  buf[8 + 4 * i] = u8(w);
                 }
             }
-            fifo::write_data(buf, len);
+            outXf(u16(addr),{buf+5,cnt*4}); // RL-NX: Stage71 modified words directly, no GX header dispatch.
         } else {
-            fifo::write_data(p, len);
+            outXf(u16(addr),{p+5,cnt*4}); // RL-NX: Stage 67.
         }
         // RL-NX: a projection (or viewport, whose scale sets the shift) loaded while a scissor box offset is
         // active must carry the offset too. It was forwarded only as the game wrote it, and the shifted
@@ -3479,8 +3840,12 @@ void onCommand(const u8* p, u32 len) {
     case 0x40:  // CALL_DL: inlined by the CP model
         return;
     default:
-        fifo::write_data(p, len);
-        return;
+        if(native::active()) {
+            if((op&0xf8)==0)return; // RL-NX: Stage71 hardware NOPs have no render operation.
+            if(op==0x48){native::invalidate_vertices();return;}
+            fatal("GX TRANSLATOR unsupported source opcode %02x",unsigned(op));
+        }
+        emitGx(p,len);return;
     }
 }
 
@@ -3637,7 +4002,9 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     }
     applyDisplaySettings();  // (also the ubershader mode)
     mods::texturesInit();  // texture packs (Dolphin's format) into Aurora's replacement registry
+#if !defined(__SWITCH__)  // RL-NX: desktop prompt implementation is parked on Switch.
     buttonIconsUpdate();   // Xbox button prompts (button_icons.cpp)
+#endif  // RL-NX:
     static const char* backends[] = {"auto", "D3D11", "D3D12", "Metal", "Vulkan", "OpenGL", "OpenGL ES", "WebGPU", "null"};
     logf("gfx", "Aurora up: %s backend, window %ux%u", backends[info.backend], info.windowSize.width, info.windowSize.height);
     input::init(true);  // (before the launcher: the controllers drive it)
@@ -3663,6 +4030,8 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
 // GX path - FIFO, textures, shaders, pipelines - running on the console, which is what the renderer
 // step builds on. switch/deko replaces the headless surface with a deko3d one (§C.10).
 bool switchInit() {
+    rlnxGxTranslatorBoot(); // RL-NX: Stage71 ownership changes only at process initialization.
+    rlnxNativeSceneBoot(); // RL-NX (Stage87): boot-latched native scene runtime.
     AuroraConfig cfg{};
     cfg.appName = "RL-NX";
     // RL-NX: SD layout (2026-11-26) - the folder root holds only the NRO and the disc; Aurora's user files
@@ -3681,12 +4050,12 @@ bool switchInit() {
     // the game's core 1 (switch/src/perf_switch.cpp). It costs a frame of latency. boot.cfg
     // R2_GX_THREAD=0 puts it back inline on the guest's thread.
     const char* gxThread = getenv("R2_GX_THREAD");
-    cfg.gxProcessingMode = gxThread && *gxThread == '0' ? GX_PROCESSING_INLINE : GX_PROCESSING_THREAD;
+    cfg.gxProcessingMode = native::active() ? (rlnxGxScheduledActive()?GX_PROCESSING_THREAD:GX_PROCESSING_INLINE) : ((gxThread&&*gxThread=='0')?GX_PROCESSING_INLINE:GX_PROCESSING_THREAD); // RL-NX: Stage73 scheduled native preparation preserves the threaded frame lifecycle.
     // RL-NX: gpSync must drain Aurora's thread at draw done / sync tokens in this mode (the PC entry sets
     // it the same way), or the game reuses vertex arrays and textures before that thread has read them.
     s_gxThread = cfg.gxProcessingMode == GX_PROCESSING_THREAD;
     logf("gfx", "GX processing: %s (boot.cfg R2_GX_THREAD=0/1)",
-         cfg.gxProcessingMode == GX_PROCESSING_THREAD ? "Aurora's FIFO thread" : "inline on the game thread");
+         native::active()?(rlnxGxScheduledActive()?"typed preparation worker; no Aurora GX decoder":"direct translator/preparation owner; no Aurora GX FIFO worker"):(cfg.gxProcessingMode==GX_PROCESSING_THREAD?"Aurora's FIFO thread":"inline on the game thread"));
     cfg.mem1Size = 0;  // the port owns guest memory (src/runtime/memory_switch.cpp)
     cfg.mem2Size = 0;
     cfg.surface.type = AURORA_SURFACE_HEADLESS;
@@ -3777,7 +4146,11 @@ void vblank() {
     pending = pending || s_hdWant.load(std::memory_order_relaxed) >= 0 || s_hdLimitWant.load(std::memory_order_relaxed) >= 0;
 #endif
     const bool lite = s_asyncVblank && s_workerUp && s_async.load(std::memory_order_relaxed) && !pending && !menuOpen();
-    if (!lite) bridgeDrain(RLPM_DRAIN_VBLANK);
+    // RL-NX (Stage 15): counted by the reason (perfmon.h RLPM_DRAIN_VB_*); plain "vblank" = ASYNC VBLANK off or no worker
+    if (!lite)
+        bridgeDrain(!(s_asyncVblank && s_workerUp && s_async.load(std::memory_order_relaxed)) ? RLPM_DRAIN_VBLANK
+                    : pending                                                                  ? RLPM_DRAIN_VB_SWITCH
+                                                                                               : RLPM_DRAIN_VB_MENU);
 #if defined(__SWITCH__)
     // RL-NX (2026-11-27): the updater's restart, on the game thread at the vblank (the only thread that may end the GX worker;
     // ensureFrame's copy of this check is skipped on the worker, which also reaches it). Never returns.
@@ -3791,14 +4164,24 @@ void vblank() {
     scriptedResize();
     {
         std::lock_guard<std::recursive_mutex> inputLock(s_inputMx);
+        // RL-NX: Pump before the same retrace's hotkeys and final pad shaping; the old order stays in fallback.
+        if (s_inputOwner.load(std::memory_order_acquire) &&
+            (s_inputPollWanted.exchange(false, std::memory_order_acq_rel) ||
+             tbNow() - s_lastPollTb.load(std::memory_order_relaxed) > kTbClock / 10)) {
+            // RL-NX: Preserve frame-driven update frequency; several worker requests need only one event pump.
+            pollEvents();
+            s_ownedPolls.fetch_add(1, std::memory_order_relaxed);
+        }
         const unsigned fired = hotkeys::fireCount();
         hotkeys::tick();  // (before the game's input: a hotkey's buttons are muted for it)
         input::poll();
-        if (lite && (hotkeys::fireCount() != fired || menuOpen())) bridgeDrain(RLPM_DRAIN_VBLANK);
+        if (lite && (hotkeys::fireCount() != fired || menuOpen())) bridgeDrain(RLPM_DRAIN_VB_HOTKEY);  // RL-NX (Stage 15)
     }
     // Keep the window responsive (and closable) while the game is not presenting: loading
     // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame.
-    if (tbNow() - s_lastPollTb > kTbClock / 10) pollEvents();
+    // RL-NX: Owned polling already ran this retrace; keep the old 100 ms liveness check only in fallback.
+    if (!s_inputOwner.load(std::memory_order_acquire) &&
+        tbNow() - s_lastPollTb.load(std::memory_order_relaxed) > kTbClock / 10) pollEvents();
 }
 
 u64 frames() { return s_frames; }
@@ -3812,6 +4195,13 @@ u64 drawCalls() {
 
 // RL-NX (9.53): the - menu's GX THREAD row (gx_bridge.h). Runs on whichever thread draws the menu, so it only
 // asks; the game thread switches at its next vblank (bridgeApplyWanted).
+// RL-NX: Stage 63 common BP dispatch. Single command-owner state needs no invalidation:
+// switching paths changes neither FIFO contents nor the shared BP shadow.
+void setBridgeBpFast(bool on) {
+    s_bridgeBpFast.store(on,std::memory_order_relaxed);
+    logf("bridge-bp","BRIDGE BP FAST %s (R2_BRIDGE_BP_FAST / - menu BRIDGE BP FAST)",on?"on":"off");
+}
+bool bridgeBpFastOn(){return s_bridgeBpFast.load(std::memory_order_relaxed);}
 void setBridgeThread(bool on) { s_asyncWant.store(on ? 1 : 0, std::memory_order_relaxed); }
 // RL-NX (9.57): the - menu's GP THREAD row, applied at the next vblank as GX THREAD is
 void setGpThread(bool on) { s_gpWant.store(on ? 1 : 0, std::memory_order_relaxed); }
@@ -3859,6 +4249,15 @@ bool bridgeThreadOn() {
     const int want = s_asyncWant.load(std::memory_order_relaxed);
     return want >= 0 ? want != 0 : s_async.load(std::memory_order_relaxed);
 }
+
+#ifdef __SWITCH__
+// RL-NX: Switch only the descriptor cache. Draw preparation still reads live vertex memory.
+bool vertexLayoutCacheOn() { return s_vertexLayoutCache.load(std::memory_order_relaxed); }
+void setVertexLayoutCache(bool on) {
+    s_vertexLayoutCache.store(on, std::memory_order_relaxed);
+    logf("gfx", "VTX LAYOUT CACHE: %s (R2_VTX_LAYOUT_CACHE / - menu VTX LAYOUT CACHE)", on ? "on" : "off");
+}
+#endif
 
 // RL-NX: the - menu's stats switch (gx_bridge.h)
 void setStatsEnabled(bool on) {
@@ -3982,11 +4381,13 @@ void bridgeAfterLoad() {
     sendProjection();
     if (mask != 0xFFFFFF) {  // the game's pending BP mask (its next write takes it)
         s_bpMask = mask;
-        fifo::write_u8(0x61);
-        fifo::write_u32(0xFE000000u | mask);
+        outBp(0xFE000000u|mask); // RL-NX: Stage71 state replay mask.
     }
     for (Array& a : s_arrays) a.sentSize = 0;
     for (TexMap& t : s_tex) t.dirty = true;
+    s_texDirtyMask = 0xFF;
+    ++s_texEpoch;
+    ++s_tlutGen;
     for (TlutSlot& t : s_tlutSlots) t = TlutSlot{};
     for (auto& [key, t] : s_texInfo) {
         t.frame = ~0ull;
@@ -3997,3 +4398,15 @@ void bridgeAfterLoad() {
 }
 
 }  // namespace rt::gfx
+
+// RL-NX: Stage 38 controls; only publication changes, no bridge drain or thread migration inside a menu callback.
+extern "C" void rlnxInputOwnerSet(int on) {
+    if(on) rt::gfx::s_inputPollWanted.store(true, std::memory_order_release); // RL-NX: refresh immediately on enable.
+    rt::gfx::s_inputOwner.store(on != 0, std::memory_order_release);
+    rt::logf("input-owner", "INPUT OWNER %s; guest retrace event pump, existing SDL mapping retained", on ? "on" : "off");
+}
+extern "C" int rlnxInputOwnerOn() { return rt::gfx::s_inputOwner.load(std::memory_order_acquire); }
+extern "C" void rlnxInputOwnerTotals(uint64_t* polls, uint64_t* skips) {
+    *polls=rt::gfx::s_ownedPolls.load(std::memory_order_relaxed);
+    *skips=rt::gfx::s_workerPollSkips.load(std::memory_order_relaxed);
+}

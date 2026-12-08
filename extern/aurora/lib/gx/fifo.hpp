@@ -2,6 +2,10 @@
 
 #include "../internal.hpp"
 
+#include "native_jobs.hpp" // RL-NX: Stage73 typed preparation jobs.
+#include "native_translator.hpp" // RL-NX: Stage71 direct-path invariant.
+#include "prepared_state.hpp" // RL-NX: Stage69 input-plan records.
+#include "decoded_stream.hpp" // RL-NX: Stage 67 typed records.
 #include <cstring>
 #include <functional>  // RL-NX (Stage 7): end_frame_async
 
@@ -11,6 +15,8 @@ namespace detail {
 extern uint8_t* sBufferData;
 extern uint32_t sBufferSize;
 extern uint32_t sBufferCapacity;
+extern uint32_t sDecodedBpAt; // RL-NX: Stage 67 producer-only unpublished run.
+extern uint16_t sDecodedBpCount;
 extern bool sInDisplayList;
 extern uint8_t* sDlBuffer;
 extern uint32_t sDlSize;
@@ -40,8 +46,25 @@ void end_frame_async(std::function<void()> work);
 
 // Out-of-line slow path: grows internal buffer then appends data
 void write_data_grow(const void* data, uint32_t length);
+// RL-NX: Stage 67 these records share FIFO byte ownership, publication and frame boundaries.
+// They never execute on the producer and are never recorded into public display lists.
+bool decoded_on() noexcept;
+// RL-NX: Stage 67 bridge-resolved values, no GX opcode/value encode/decode round trip.
+bool write_decoded_bp(uint32_t value);
+bool write_decoded_cp(uint8_t reg,uint32_t value);
+bool write_decoded_xf(uint16_t addr,uint32_t count,const uint8_t* words);
+bool write_prepared_draw(const uint8_t*,uint32_t,const rlnx::gxprep::InputPlan&); // RL-NX: Stage69.
+bool write_decoded_gx(const uint8_t* data,uint32_t size);
+bool write_decoded_array(uint32_t slot,const void* data,uint32_t size,bool le);
+// RL-NX: Stage 67 raw writers avoid an out-of-line call when no native run is open.
+inline void close_decoded() noexcept {
+  if(detail::sDecodedBpAt!=~0u) {detail::sDecodedBpAt=~0u;detail::sDecodedBpCount=0;}
+}
+
 
 inline void write_data(const void* data, const uint32_t length) {
+  if(native::active()&&!detail::sInDisplayList)native::violation(false); // RL-NX: Stage71.
+  close_decoded(); // RL-NX: Stage 67 no record may extend across a raw command.
   if (!detail::sInDisplayList)
     LIKELY {
       if (length <= detail::sBufferCapacity - detail::sBufferSize)
@@ -59,6 +82,8 @@ inline void write_data(const void* data, const uint32_t length) {
 }
 
 inline void write_u8(const uint8_t val) {
+  if(native::active()&&!detail::sInDisplayList)native::violation(false); // RL-NX: Stage71.
+  close_decoded(); // RL-NX: Stage 67.
   if (!detail::sInDisplayList)
     LIKELY {
       if (detail::sBufferSize < detail::sBufferCapacity)
@@ -102,6 +127,7 @@ void finish_draw() noexcept;
 // Makes commands written so far available to the FIFO processor.
 void publish() noexcept;
 
+void notify_draw_done() noexcept; // RL-NX: Stage71 synchronous translated draw-done.
 using DrawDoneCallback = void (*)();
 DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept;
 

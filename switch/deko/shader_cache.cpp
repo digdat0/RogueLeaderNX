@@ -54,6 +54,12 @@ void shader_cache_init(uint32_t gxConfigVersion) {
     const uint64_t t0 = now_ns();
     std::vector<uint8_t> data;
     const char* seed = getenv("SFA_SHADER_SEED");
+    if (seed == nullptr || seed[0] == '\0') {
+        if (FILE* sf = fopen(COS_SWITCH_DATA_DIR "/initial_dksh_cache.bin", "rb")) {
+            fclose(sf);
+            seed = COS_SWITCH_DATA_DIR "/initial_dksh_cache.bin";
+        }
+    }
     const char* kCachePath = seed != nullptr && seed[0] != '\0' ? seed : "(no shader database)";
     if (seed == nullptr || seed[0] == '\0' || !read_whole(kCachePath, &data)) {
         dklog("shader cache: no %s: no precompiled shaders (no shader database installed, or Shader Pack off)",

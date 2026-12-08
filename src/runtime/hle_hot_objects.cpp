@@ -1,0 +1,169 @@
+// RL-NX: Stage 45 resident object helpers and original fallbacks.
+#include "funcs.h"
+#include "runtime.h"
+#include "native_span.h"
+#include <array>
+#include <atomic>
+namespace rt {
+bool hotMasterOn();bool hotFunctionDisabled(u32);
+namespace {
+std::atomic<bool> groupOn{true};
+// RL-NX: Stage 45 BE halfword accessor.
+u16 hotHalf(const u8* p) { return u16((u16(p[0])<<8)|p[1]); }
+// RL-NX: Stage 45. Resident handle lookup, preserving r4 on every return.
+bool objectHandle(Ctx& c) {
+    if (g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo)) return false;
+    const u32 handle=c.r[3], index=handle&0xffffu;
+    u32 arg4=0x7fdf0000u, result=0;
+    constexpr u32 state=0x7fde9840u;
+    if (index!=0xffffu) {
+        const u8* globals=nativeSpan(state+628,20,false);
+        if (!globals) return false;
+        arg4=ld32be(globals+16);
+        const u8* serial=nativeSpan(arg4+2*index,2,false);
+        if (!serial) return false;
+        if (hotHalf(serial)==handle>>16) {
+            const u8* entry=nativeSpan(ld32be(globals+12)+8*index+4,4,false);
+            if (!entry) return false;
+            const u32 objectId=ld32be(entry);
+            arg4=objectId;
+            const u8* slot=nativeSpan(ld32be(globals)+4*(objectId&0x3fffu),4,false);
+            if (!slot) return false;
+            result=ld32be(slot);
+            if (result) {
+                const u8* generation=nativeSpan(ld32be(globals+8)+2*(objectId&0x3fffu),2,false);
+                if (!generation) return false;
+                arg4=rotl(objectId,18)&0x3ffffu;
+                if (arg4!=hotHalf(generation)) result=0;
+            }
+        }
+    }
+    c.r[3]=result;c.r[4]=arg4;
+    return true;
+}
+
+// RL-NX: Resolve the linked list once. No guest mutation occurs until a live
+// entry or list end is established, so a pending loop IRQ can use the original.
+bool nextLiveObject(Ctx& c) {
+    if (g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo)) return false;
+    u8* cursor=nativeSpan(c.r[3],2,true);
+    const u8* input=nativeSpan(c.r[3],2,false);
+    if (!cursor || !input) return false;
+    const u32 index=hotHalf(input);
+    if (index==0xffffu) { c.r[3]=~0u;return true; }
+    constexpr u32 state=0x7fde984cu;
+    const u8* globals=nativeSpan(state+616,16,false);
+    if (!globals) return false;
+    const u32 links=ld32be(globals+12),objects=ld32be(globals);
+    const u8* first=nativeSpan(links+8*index,2,false);
+    if (!first) return false;
+    u32 next=hotHalf(first),arg4=state,result=~0u;
+    unsigned visited=0;
+    while (next!=0xffffu) {
+        if ((g_irqPending && !g_oracleIo) || ++visited>65536) return false;
+        if(g_irqPending && g_oracleIo)oracleSafepoint(); // RL-NX: Stage 45 muted reference edge.
+        const u8* node=nativeSpan(links+8*(next&0xffffu),8,false);
+        if (!node) return false;
+        const u32 handle=ld32be(node+4);
+        if (handle!=0xffffffffu) {
+            arg4=8*(handle&0xffffu);
+            const u8* indirect=nativeSpan(links+arg4+4,4,false);
+            if (!indirect) return false;
+            const u8* pointer=nativeSpan(objects+4*(ld32be(indirect)&0x3fffu),4,false);
+            if (!pointer) return false;
+            arg4=ld32be(pointer);
+            const u8* flag=nativeSpan(arg4+122,2,false);
+            if (!flag) return false;
+            if (hotHalf(flag)==0) { result=handle;break; }
+        }
+        next=hotHalf(node);
+    }
+    cursor[0]=u8(next>>8);cursor[1]=u8(next);
+    c.r[3]=result;c.r[4]=arg4;
+    return true;
+}
+
+// RL-NX: Stage 45. A valid position cache only needs the optional vec4 copy.
+// Cache construction retains the original PSMTXMultVec path until its combined
+// register outputs have passed the interpreter gate with native matrices enabled.
+bool cachedObjectPosition(Ctx& c) {
+    if(g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo)) return false;
+    const u8* object=nativeSpan(c.r[4],530,false);
+    u8* stack=nativeSpan(c.r[1]-40,48,true);
+    if(!object || !stack || !object[529] || c.r[1]<0x80000028u || c.r[1]>=0x90000000u ||
+       nativeOverlap(stack,48,object,530)) return false;
+    u8* output=c.r[5]?nativeSpan(c.r[5],16,true):nullptr;
+    if(c.r[5] && (!output || nativeOverlap(output,16,object,530) || nativeOverlap(output,16,stack,48))) return false;
+    st32be(stack+44,c.lr);
+    if(output)std::memcpy(output,object+440,16);
+    c.r[3]=c.r[4]+440;
+    return true;
+}
+struct Entry {
+    u32 address;bool (*native)(Ctx&);void (*translated)(Ctx&);
+    bool disabled=false;std::atomic<u64> calls{0},fallbacks{0};
+};
+Entry entries[]={
+{0x7fc0ce48u,nextLiveObject,f_7FC0CE48_orig},
+{0x7fc0dc60u,objectHandle,f_7FC0DC60_orig},
+{0x7fc12734u,cachedObjectPosition,f_7FC12734_orig}
+};
+bool enabled(const Entry& entry){return hotMasterOn() && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
+void note(const char* phase,const Entry& entry){
+    logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
+         (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
+}
+void run(unsigned index,Ctx& c){
+    auto& entry=entries[index];
+#if defined(RL_NX_ORACLE)
+    oracleProbe(entry.address,c);
+#endif
+    if(enabled(entry) && entry.native(c)){
+        if(g_oracleIo)logf("hot-oracle","%08X ran native",entry.address);
+        else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
+        return;
+    }
+    if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+    entry.translated(c);
+}
+} // namespace
+void hotObjectsTotals(const char* phase){for(const auto& entry:entries)note(phase,entry);}
+void hotObjectsBoot(bool on){for(auto& entry:entries)entry.disabled=hotFunctionDisabled(entry.address);groupOn.store(on);}
+void setHotObjects(bool on){groupOn.store(on);hotObjectsTotals("objects");}
+bool hotObjectsOn(){return groupOn.load();}
+void hle_NextLiveObjectHot(Ctx& c){run(0,c);}
+void hle_ObjectHandleHot(Ctx& c){run(1,c);}
+void hle_CachedPositionHot(Ctx& c){run(2,c);}
+
+#if defined(RL_NX_ORACLE)
+bool hotObjectsFixtureActive=false;
+void hotObjectsOracleFrame(const Ctx& saved){
+    if(!hotMasterOn() || !groupOn.load())return;
+    constexpr u32 base=0x8f060000,state=0x7fde9840u,page=(0x7fde9000u-kVmStart)>>12;
+    static std::array<u8,0xa000> prior;
+    memcpy(prior.data(),arenaPtr(base),prior.size());memset(arenaPtr(base),0,prior.size());
+    u8* priorRead=g_vmRead[page];u8* priorWrite=g_vmWrite[page];
+    g_vmRead[page]=g_vmWrite[page]=arenaPtr(base+0x8000);
+    const u32 serial=base+0x1000,links=base+0x2000,pointers=base+0x3000,generations=base+0x3800;
+    const u32 object=base+0x4000,output=base+0x6000;
+    wr32(state+644,serial);wr32(state+640,links);wr32(state+628,pointers);wr32(state+636,generations);
+    wr16(serial+2,0x1234);wr32(links+12,0x4002);wr32(pointers+8,object);wr16(generations+4,1);
+    hotObjectsFixtureActive=true;
+    for(auto& entry:entries){
+        Ctx fixture=saved;fixture.r[1]=base+0x7000;fixture.r[2]=0x8009ea20;fixture.r[13]=0x8009ada0;fixture.lr=0x7fc12340;
+        fixture.r[3]=0x12340001;fixture.r[4]=object;fixture.r[5]=output;
+        if(entry.address==0x7fc0ce48){
+            fixture.r[3]=output;wr16(output,0);wr16(links,1);wr16(links+8,0xffff);wr32(links+12,1);
+            wr32(pointers+4,object);wr16(object+122,0);
+        }else if(entry.address==0x7fc0dc60){wr32(links+12,0x4002);}
+        else{
+            fixture.r[3]=base+0x5000;wr8(object+529,1);
+            for(unsigned i=0;i<4;++i)wr32(object+440+4*i,fbits(float(i)+1));
+        }
+        oracleProbe(entry.address,fixture);
+    }
+    hotObjectsFixtureActive=false;
+    g_vmRead[page]=priorRead;g_vmWrite[page]=priorWrite;memcpy(arenaPtr(base),prior.data(),prior.size());
+}
+#endif
+} // namespace rt

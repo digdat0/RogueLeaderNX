@@ -14,6 +14,8 @@
 #include <cstring>
 #include <mutex>
 
+extern "C" int rlnxGxTranslatorActive();
+extern "C" int rlnxGxScheduledActive(); // RL-NX: Stage73 mapping/preparation placement. // RL-NX: Stage71 sole translator/preparation owner.
 extern "C" void pc_log_line(const char* fmt, ...);
 
 namespace {
@@ -266,7 +268,7 @@ extern "C" void melee_nx_perf_thread(const char* name) {
     int role;
     if (std::strcmp(name, "Main thread") == 0)
         role = 0;
-    else if (std::strcmp(name, "Aurora FIFO processor") == 0)
+    else if (std::strcmp(name, "Aurora FIFO processor") == 0 || std::strcmp(name,"GX native preparation")==0) // RL-NX: Stage73 native role1.
         role = 1;
     else if (std::strcmp(name, "Aurora render worker") == 0)
         role = 2;
@@ -287,19 +289,47 @@ extern "C" void melee_nx_perf_thread(const char* name) {
 // and kept off the game thread's core unless the policy is baseline.
 // RL-NX: PERF LOG - background threads by name, for their CPU time (rlnx_perf_threads).
 namespace {
-constexpr int kBgMax = 6;
-Handle g_bgHandles[kBgMax] = {};
+constexpr int kBgMax = 12; // RL-NX: two reusable native array helpers.  // RL-NX: room for the texture helper and existing reporters.
+std::atomic<Handle> g_bgHandles[kBgMax]{};  // RL-NX: publish the name with the handle.
 const char* g_bgNames[kBgMax] = {};
 std::atomic<int> g_bgCount{0};
 }  // namespace
+
+// RL-NX: Fixed native job cores/priorities were set at worker creation, without guest execution.
+extern "C" void rlnxNativeThreadStarted(unsigned index) {
+    if(index>=2)return;
+    const Handle handle=threadGetCurHandle();
+    const char* name=index ? "native jobs c2" : "native jobs c0";
+    const int i=g_bgCount.fetch_add(1);
+    if(i<kBgMax){g_bgNames[i]=name;g_bgHandles[i].store(handle,std::memory_order_release);}
+    s32 preferred=-1,priority=0;u64 mask=0;
+    svcGetThreadCoreMask(&preferred,&mask,handle);svcGetThreadPriority(&priority,handle);
+    pc_log_line("THREAD %s: actual 0x%llx preferred %d priority %d",name,(unsigned long long)mask,preferred,priority);
+    rlProfNameRole(7+index,name);melee_nx_prof_register(7+index);
+}
+
+// RL-NX: Core 2 and the priority were set at texture-worker creation.
+extern "C" void rlnxTexThreadStarted() {
+    const Handle handle = threadGetCurHandle();
+    const int i = g_bgCount.fetch_add(1);
+    if (i < kBgMax) {
+        g_bgNames[i] = "tex jobs";
+        g_bgHandles[i].store(handle, std::memory_order_release);
+    }
+    s32 preferred = -1, priority = 0;
+    u64 mask = 0;
+    svcGetThreadCoreMask(&preferred, &mask, handle);
+    svcGetThreadPriority(&priority, handle);
+    pc_log_line("THREAD tex jobs: actual 0x%llx preferred %d priority %d", (unsigned long long)mask, preferred, priority);
+}
 
 extern "C" void melee_nx_perf_background_thread(const char* name) {
     const Handle handle = threadGetCurHandle();
     {
         const int i = g_bgCount.fetch_add(1);  // RL-NX: PERF LOG thread list
         if (i < kBgMax) {
-            g_bgHandles[i] = handle;
             g_bgNames[i] = name;
+            g_bgHandles[i].store(handle, std::memory_order_release);  // RL-NX:
         }
     }
     const Result priority_rc = svcSetThreadPriority(handle, 0x2E);
@@ -321,6 +351,14 @@ extern "C" void melee_nx_perf_background_thread(const char* name) {
                 (unsigned long long)actual, preferred, priority, priority_rc, mask_rc);
 }
 
+// RL-NX (Stage 13): the DSP THREAD worker (hw/musyx_dsp.cpp), from the thread itself: the lowest core like the other
+// background threads (beside the FIFO processor, which waits most of a frame), but at 0x2B like the audio-out thread -
+// a 0.2 ms mix every 5 ms that the game's resume interrupt waits for, so it preempts the FIFO thread rather than queue.
+extern "C" void rlnxDspThreadStarted(void) {
+    melee_nx_perf_background_thread("dsp mix");
+    svcSetThreadPriority(threadGetCurHandle(), 0x2B);
+}
+
 // RL-NX (PERF_HANDOFF 9.53): the GX bridge worker (gx_bridge.cpp), from the thread itself. It takes the highest
 // allowed core - never the game thread's in any policy - beside the render worker, one priority below it (0x2D)
 // so the present path still preempts it, and it is sampled by the profiler as role 5 and listed in [pm-thr].
@@ -329,8 +367,8 @@ extern "C" void rlnxBridgeThreadStarted(void) {
     {
         const int i = g_bgCount.fetch_add(1);
         if (i < kBgMax) {
-            g_bgHandles[i] = handle;
             g_bgNames[i] = "gx bridge";
+            g_bgHandles[i].store(handle, std::memory_order_release);  // RL-NX:
         }
     }
     const Result priority_rc = svcSetThreadPriority(handle, 0x2D);
@@ -339,7 +377,12 @@ extern "C" void rlnxBridgeThreadStarted(void) {
     int hi = -1;
     for (int i = 0; i < 32; ++i)
         if (allowed & (1ull << i)) hi = i;
-    if (R_SUCCEEDED(mask_rc) && hi >= 0 && affinity != Affinity::Baseline)
+    // RL-NX: Stage73 scheduled translation shares core2 with rendering; preparation owns core0.
+    // RL-NX: The unscheduled direct control keeps its original combined owner on core0.
+    if(rlnxGxTranslatorActive()&&!rlnxGxScheduledActive()) {
+        int lo=-1;for(int i=0;i<32;++i)if(allowed&(1ull<<i)){lo=i;break;}
+        if(R_SUCCEEDED(mask_rc)&&lo>=0)mask_rc=svcSetThreadCoreMask(handle,lo,1ull<<lo);
+    } else if (R_SUCCEEDED(mask_rc) && hi >= 0 && affinity != Affinity::Baseline)
         mask_rc = svcSetThreadCoreMask(handle, hi, 1ull << hi);
     s32 preferred = -1, priority = 0;
     u64 actual = 0;
@@ -347,7 +390,8 @@ extern "C" void rlnxBridgeThreadStarted(void) {
     svcGetThreadPriority(&priority, handle);
     pc_log_line("THREAD gx bridge: actual 0x%llx preferred %d priority %d rc %x/%x", (unsigned long long)actual,
                 preferred, priority, priority_rc, mask_rc);
-    rlProfNameRole(5, "GX bridge worker");  // RL-NX (audit 2026-11-27)
+    rlProfNameRole(5,rlnxGxTranslatorActive()?(rlnxGxScheduledActive()?"GX translator":"GX translator/preparation"):"GX bridge worker");  // RL-NX (audit 2026-11-27)
+    if(rlnxGxTranslatorActive())pc_log_line("GX TRANSLATOR owner core mask=0x%llx; typed preparation scheduler=%d; native render worker retained",(unsigned long long)actual,rlnxGxScheduledActive()); // RL-NX: Stage71.
     melee_nx_prof_register(5);
 }
 
@@ -420,8 +464,8 @@ extern "C" int rlnx_perf_threads(Handle* handles, const char** names, int max) {
         }
     const int bg = std::min(g_bgCount.load(), kBgMax);
     for (int i = 0; i < bg && n < max; ++i)
-        if (g_bgHandles[i] != 0) {
-            handles[n] = g_bgHandles[i];
+        if (const Handle handle = g_bgHandles[i].load(std::memory_order_acquire)) {  // RL-NX:
+            handles[n] = handle;
             names[n++] = g_bgNames[i] ? g_bgNames[i] : "bg";
         }
     return n;
