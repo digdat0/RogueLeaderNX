@@ -669,7 +669,7 @@ bool begin_frame() {
   }
 
   auto& frame = g_framePackets[frameSlot];
-  frame = {};
+  frame.reset_for_reuse(); // RL-NX (Stage121): retain vector capacities across frames.
   frame.frameId = g_nextFrameId++;
   frame.frameIndex = g_frameIndex;
   frame.stagingBuffer = *stagingSlot;
@@ -741,7 +741,7 @@ void end_frame(EndFrameCallback callback) {
     }
     webgpu::gpu_prof::frame_end();
     webgpu::gpu_prof::after_submit();
-    packet = {};
+    packet.reset_for_reuse(); // RL-NX (Stage121): retain vector capacities across frames.
     g_frameSlots.release(frameSlot);
     expire_cached_bind_groups();
     map_staging_buffer(stagingSlot, true);

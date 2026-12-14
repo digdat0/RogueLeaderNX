@@ -6,13 +6,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <condition_variable>
 #include <ctime>
 #include <mutex>
 #include <set>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unordered_map>
+#if defined(__SWITCH__)
+extern "C" void melee_nx_perf_background_thread(const char* name);
+#endif
 
 #include "../mods.h"
 #include "../card_image.h"
@@ -265,6 +270,75 @@ struct DiOp {
     u32 cmd0 = 0, off = 0, len = 0, mar = 0;
 } s_diOp;
 
+// RL-NX (Stage119/Lever C): Async DVD read worker on Core 0 eliminates 1.41 ms/f fsFileRead IPC stalls on Core 1.
+// Read begins immediately in diStart() and runs concurrently during latencyTb; onDi() copies from staging buffer.
+struct DiAsyncReader {
+    std::mutex mu;
+    std::condition_variable reqCv, doneCv;
+    std::thread worker;
+    bool started = false;
+    bool pending = false;
+    bool ready = false;
+    bool ok = false;
+    u64 off = 0;
+    u32 len = 0;
+    std::vector<u8> buf;
+
+    void ensureStarted() {
+        if (started) return;
+        started = true;
+        worker = std::thread([this] {
+#if defined(__SWITCH__)
+            melee_nx_perf_background_thread("dvd read");
+#endif
+            for (;;) {
+                u64 reqOff = 0;
+                u32 reqLen = 0;
+                {
+                    std::unique_lock lk(mu);
+                    reqCv.wait(lk, [this] { return pending; });
+                    reqOff = off;
+                    reqLen = len;
+                }
+                if (buf.size() < reqLen) buf.resize(reqLen);
+                const bool res = discRead(reqOff, buf.data(), reqLen);
+                {
+                    std::lock_guard lk(mu);
+                    ok = res;
+                    pending = false;
+                    ready = true;
+                }
+                doneCv.notify_one();
+            }
+        });
+        worker.detach();
+    }
+
+    void submit(u64 reqOff, u32 reqLen) {
+        ensureStarted();
+        std::unique_lock lk(mu);
+        doneCv.wait(lk, [this] { return !pending; });
+        off = reqOff;
+        len = reqLen;
+        ready = false;
+        ok = false;
+        pending = true;
+        lk.unlock();
+        reqCv.notify_one();
+    }
+
+    bool consume(u64 reqOff, u8* dst, u32 reqLen, bool& outOk) {
+        std::unique_lock lk(mu);
+        if (!pending && (!ready || off != reqOff || len != reqLen)) return false;
+        if (off != reqOff || len != reqLen) return false;
+        doneCv.wait(lk, [this] { return !pending; });
+        outOk = ok;
+        if (ok && reqLen) memcpy(dst, buf.data(), reqLen);
+        ready = false;
+        return true;
+    }
+} s_diAsync;
+
 void onDi() {
     if (!s_diOp.active) return;
     const u32 cmd = s_diOp.cmd0 >> 24;
@@ -272,7 +346,10 @@ void onDi() {
         u8* dst = physPtr(s_diOp.mar, s_diOp.len);
         if (!dst) fatal("DVD read to bad address %08X len %X", s_diOp.mar, s_diOp.len);
         const u64 off = (s_diOp.cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
-        if (!discRead(off, dst, s_diOp.len)) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
+        bool readOk = false;
+        if (!s_diAsync.consume(off, dst, s_diOp.len, readOk))
+            readOk = discRead(off, dst, s_diOp.len);
+        if (!readOk) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
         watchHost(s_diOp.mar, s_diOp.len, "DVD read");
         di[DIMAR] = s_diOp.mar + s_diOp.len;
     }
@@ -291,6 +368,11 @@ void diStart() {
     switch (cmd) {
     case 0xA8:
         if ((cmd0 & 0xC0) == 0x40) s_diOp.len = 0x20;  // read disc ID
+        // RL-NX (Stage119/Lever C): Begin SD card read immediately on Core 0 async worker.
+        if (s_diOp.len > 0) {
+            const u64 off = (cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
+            s_diAsync.submit(off, s_diOp.len);
+        }
         {   // transfer time: R2_DVD_SPEED=<MB/s>, else the drive's ~3 MB/s or 200 (fast loading)
             static const double forced = [] {
                 const char* v = getenv("R2_DVD_SPEED");

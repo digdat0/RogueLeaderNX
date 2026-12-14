@@ -150,8 +150,13 @@ std::string s_modifierKey;  // the combinations the modifiers were computed for
 // Modifiers: the buttons of multi-button combinations that play nothing in the game (port 1).
 void refreshModifiers() {
     const auto set = aurora::pad::binding_set(0);
-    std::string key;
-    for (int a = 0; a < settings::HkCount; a++) key += combo(a, 0).size() > 1 ? setting(a, true) + ";" : ";";
+    // RL-NX (Stage120): Reuse static buffer to eliminate per-frame std::string heap allocations on _gm_.
+    static std::string key;
+    key.clear();
+    for (int a = 0; a < settings::HkCount; a++) {
+        if (combo(a, 0).size() > 1) key.append(setting(a, true));
+        key.push_back(';');
+    }
     if (set.get() == s_bindingsSeen && key == s_modifierKey) return;
     s_bindingsSeen = set.get();
     s_modifierKey = key;

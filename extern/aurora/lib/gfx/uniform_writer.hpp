@@ -14,6 +14,13 @@ public:
   UniformWriter(uint8_t* data, size_t capacity) noexcept : m_data(data), m_capacity(capacity) {}
   // RL-NX: Preserve serializer reserve semantics without allocation, clearing, or ownership checks.
   void reserve_extra(size_t bytes) const noexcept { if (bytes > m_capacity - m_length) std::abort(); }
+  // RL-NX (Stage106): Direct-write allocation avoids temporary stack buffers + double memcpy in fill_uniform_state.
+  uint8_t* alloc(size_t bytes) noexcept {
+    reserve_extra(bytes);
+    uint8_t* p = m_data + m_length;
+    m_length += bytes;
+    return p;
+  }
   void append(const void* data, size_t bytes) noexcept {
     reserve_extra(bytes);
     std::memcpy(m_data + m_length, data, bytes);

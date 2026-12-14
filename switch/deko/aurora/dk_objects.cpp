@@ -75,14 +75,17 @@ template <class T> T* find(ShadowMap<T>& map, const void* h) {
     auto it = map.find(h);
     return it == map.end() ? nullptr : it->second;
 }
-// RL-NX (Stage101): Lock-free 64-entry TLS direct-mapped lookup for callers holding a live reference.
+// RL-NX (Stage101/Stage117/Stage118): Lock-free 1024-entry TLS direct-mapped lookup for callers holding a live reference.
+// Heap-allocated lazily per thread so .tbss stays 8B/type (96 KB static .tbss overflowed prof_switch g_stack -> rc 0x559).
 // Safe because caller owns a live ref (so h cannot be freed concurrently) and any erase bumps epoch.
 template <class T> T* find_live(ShadowMap<T>& map, const std::atomic<uint64_t>& eraseEpoch, const void* h) {
     if (!h) return nullptr;
     struct Slot { const void* h = nullptr; T* ptr = nullptr; uint64_t epoch = 0; };
-    thread_local Slot cache[64];
+    thread_local std::unique_ptr<Slot[]> cache;
+    if (!cache) [[unlikely]] cache = std::make_unique<Slot[]>(1024);
     const uint64_t ep = eraseEpoch.load(std::memory_order_acquire);
-    const size_t idx = (reinterpret_cast<uintptr_t>(h) >> 4) & 63u;
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(h);
+    const size_t idx = ((bits >> 5) ^ (bits >> 15)) & 1023u;
     Slot& s = cache[idx];
     if (s.h == h && s.epoch == ep) [[likely]] return s.ptr;
     T* ptr = nullptr;
@@ -93,7 +96,8 @@ template <class T> T* find_live(ShadowMap<T>& map, const std::atomic<uint64_t>& 
         if (it != map.end()) ptr = it->second;
         epNow = eraseEpoch.load(std::memory_order_relaxed);
     }
-    if (ptr) { s.h = h; s.ptr = ptr; s.epoch = epNow; }
+    // RL-NX (Stage119/Lever A2): Cache both positive AND negative hits (non-texture bind groups); epochs bump on insert+erase.
+    s.h = h; s.ptr = ptr; s.epoch = epNow;
     return ptr;
 }
 
@@ -459,6 +463,7 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
         Tex* shadow = make_texture(t, *descriptor);
         std::lock_guard<std::mutex> lock(g_mutex);
         auto [it, inserted] = g_textures.emplace(t, shadow);
+        g_texEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
         if (!inserted) { it->second = shadow; g_texEpoch.fetch_add(1, std::memory_order_release); }  // RL-NX (Stage101)
         g_stats.textures++;
         g_stats.texturesCreated++;
@@ -529,6 +534,7 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureVie
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_views[v] = view;
+    g_viewEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
     g_stats.views++;
     return v;
 }
@@ -585,6 +591,7 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
     samp->key = fnv_bytes(&k, sizeof k);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_samplers[s] = samp;
+    g_sampEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
     g_stats.samplers++;
     return s;
 }
@@ -629,6 +636,7 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupD
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_bindGroups[g] = group;
+    g_bgEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
     g_stats.bindGroups++;
     return g;
 }

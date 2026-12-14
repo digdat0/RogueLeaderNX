@@ -115,6 +115,22 @@ void hle_PSMTXMultVec(Ctx& c) {
         u8* pd = rangePtr(c.r[3], 12, true);
         if (pm && pv && pd) [[likely]] {
             const float v0 = ldf(pv, 0), v1 = ldf(pv, 1), v2 = ldf(pv, 2);
+#if defined(__aarch64__)
+            // RL-NX (Stage112): NEON 3x4 row loads + byte-swap replace 12 scalar ld32be calls.
+            const float32x4_t r0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 0)));
+            const float32x4_t r1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 16)));
+            const float32x4_t r2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 32)));
+            const float32x4_t v = {v0, v1, v2, 1.0f};
+            const float32x4_t p0 = vmulq_f32(r0, v);
+            const float32x4_t p1 = vmulq_f32(r1, v);
+            const float32x4_t p2 = vmulq_f32(r2, v);
+            const float o0 = (vgetq_lane_f32(p0, 0) + vgetq_lane_f32(p0, 2)) + (vgetq_lane_f32(p0, 1) + vgetq_lane_f32(p0, 3));
+            const float o1 = (vgetq_lane_f32(p1, 0) + vgetq_lane_f32(p1, 2)) + (vgetq_lane_f32(p1, 1) + vgetq_lane_f32(p1, 3));
+            const float o2 = (vgetq_lane_f32(p2, 0) + vgetq_lane_f32(p2, 2)) + (vgetq_lane_f32(p2, 1) + vgetq_lane_f32(p2, 3));
+            stf(pd, 0, o0);
+            stf(pd, 1, o1);
+            stf(pd, 2, o2);
+#else
             float o[3];
             for (u32 i = 0; i < 3; i++) {
                 const float t0 = std::fmaf(v2, ldf(pm, 4 * i + 2), ldf(pm, 4 * i) * v0);    // ps_mul + ps_madd, ps0
@@ -122,6 +138,7 @@ void hle_PSMTXMultVec(Ctx& c) {
                 o[i] = t0 + t1;                                                                 // ps_sum0
             }
             for (u32 i = 0; i < 3; i++) stf(pd, i, o[i]);
+#endif
             return;
         }
     }

@@ -81,7 +81,8 @@ private:
     u32 vertexCount = 0;
     u32 indexCount = 0;
     u32 arrayBytes = 0;
-    uint64_t arrayHash = 0;
+    uint64_t arrayHashLo = 0; // RL-NX (Stage118): 128-bit XXH3 fingerprint removes redundant 2nd-pass memcmp.
+    uint64_t arrayHashHi = 0;
     std::array<u32, MaxIndexAttr> arrayOffsets{};
     std::array<u32, MaxIndexAttr> arraySizes{};
     ResourceIdentity id{};
@@ -158,6 +159,7 @@ private:
   std::array<float, 5> m_lastProjScales{};
   FogState m_lastRawFog{};
   uint64_t m_lastMatCompBindGen = 0;
+  uint64_t m_lastLightsGen = 0; // RL-NX (Stage118): O(1) light change check skips 640B memcmp per draw.
   std::array<TexCoordScale, MaxTexCoord> m_lastTexCoordScales{};
   std::array<IndTexMtxInfo, MaxIndTexMtxs> m_lastIndTexMtxs{};
   u8 m_lastDrawLineMode = 0xFF;

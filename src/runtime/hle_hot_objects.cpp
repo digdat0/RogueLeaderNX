@@ -8,8 +8,17 @@ namespace rt {
 bool hotMasterOn();bool hotFunctionDisabled(u32);
 namespace {
 std::atomic<bool> groupOn{true};
-// RL-NX: Stage 45 BE halfword accessor.
-u16 hotHalf(const u8* p) { return u16((u16(p[0])<<8)|p[1]); }
+// RL-NX: Stage 45/115 BE halfword accessor using single rev16.
+inline u16 hotHalf(const u8* p) { u16 v; std::memcpy(&v, p, 2); return __builtin_bswap16(v); }
+// RL-NX (Stage109/115): Inline MEM1 fast read pointer avoids repeated nativeSpan() calls in hot object loops.
+inline const u8* fastReadSpan(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    return nativeSpan(a, n, false);
+}
+inline u8* fastWriteSpan(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    return nativeSpan(a, n, true);
+}
 // RL-NX: Stage 45. Resident handle lookup, preserving r4 on every return.
 bool objectHandle(Ctx& c) {
     if (g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo)) return false;
@@ -17,21 +26,21 @@ bool objectHandle(Ctx& c) {
     u32 arg4=0x7fdf0000u, result=0;
     constexpr u32 state=0x7fde9840u;
     if (index!=0xffffu) {
-        const u8* globals=nativeSpan(state+628,20,false);
+        const u8* globals=fastReadSpan(state+628,20);
         if (!globals) return false;
         arg4=ld32be(globals+16);
-        const u8* serial=nativeSpan(arg4+2*index,2,false);
+        const u8* serial=fastReadSpan(arg4+2*index,2);
         if (!serial) return false;
         if (hotHalf(serial)==handle>>16) {
-            const u8* entry=nativeSpan(ld32be(globals+12)+8*index+4,4,false);
+            const u8* entry=fastReadSpan(ld32be(globals+12)+8*index+4,4);
             if (!entry) return false;
             const u32 objectId=ld32be(entry);
             arg4=objectId;
-            const u8* slot=nativeSpan(ld32be(globals)+4*(objectId&0x3fffu),4,false);
+            const u8* slot=fastReadSpan(ld32be(globals)+4*(objectId&0x3fffu),4);
             if (!slot) return false;
             result=ld32be(slot);
             if (result) {
-                const u8* generation=nativeSpan(ld32be(globals+8)+2*(objectId&0x3fffu),2,false);
+                const u8* generation=fastReadSpan(ld32be(globals+8)+2*(objectId&0x3fffu),2);
                 if (!generation) return false;
                 arg4=rotl(objectId,18)&0x3ffffu;
                 if (arg4!=hotHalf(generation)) result=0;
@@ -46,37 +55,59 @@ bool objectHandle(Ctx& c) {
 // entry or list end is established, so a pending loop IRQ can use the original.
 bool nextLiveObject(Ctx& c) {
     if (g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo)) return false;
-    u8* cursor=nativeSpan(c.r[3],2,true);
-    const u8* input=nativeSpan(c.r[3],2,false);
-    if (!cursor || !input) return false;
-    const u32 index=hotHalf(input);
+    u8* cursor=fastWriteSpan(c.r[3],2);
+    if (!cursor) return false;
+    const u32 index=hotHalf(cursor);
     if (index==0xffffu) { c.r[3]=~0u;return true; }
     constexpr u32 state=0x7fde984cu;
-    const u8* globals=nativeSpan(state+616,16,false);
+    const u8* globals=fastReadSpan(state+616,16);
     if (!globals) return false;
     const u32 links=ld32be(globals+12),objects=ld32be(globals);
-    const u8* first=nativeSpan(links+8*index,2,false);
+    // RL-NX (Stage115): Hoist contiguous MEM1 table base checks out of the linked-list loop.
+    const u8* linksBase = inArenaN(links, 0x80000u) ? arenaPtr(links) : nullptr;
+    const u8* objectsBase = inArenaN(objects, 0x10000u) ? arenaPtr(objects) : nullptr;
+    const u8* first=linksBase ? (linksBase + 8*index) : fastReadSpan(links+8*index,2);
     if (!first) return false;
     u32 next=hotHalf(first),arg4=state,result=~0u;
     unsigned visited=0;
-    while (next!=0xffffu) {
-        if ((g_irqPending && !g_oracleIo) || ++visited>65536) return false;
-        if(g_irqPending && g_oracleIo)oracleSafepoint(); // RL-NX: Stage 45 muted reference edge.
-        const u8* node=nativeSpan(links+8*(next&0xffffu),8,false);
-        if (!node) return false;
-        const u32 handle=ld32be(node+4);
-        if (handle!=0xffffffffu) {
-            arg4=8*(handle&0xffffu);
-            const u8* indirect=nativeSpan(links+arg4+4,4,false);
-            if (!indirect) return false;
-            const u8* pointer=nativeSpan(objects+4*(ld32be(indirect)&0x3fffu),4,false);
-            if (!pointer) return false;
-            arg4=ld32be(pointer);
-            const u8* flag=nativeSpan(arg4+122,2,false);
-            if (!flag) return false;
-            if (hotHalf(flag)==0) { result=handle;break; }
+    const bool oracle = g_oracleIo;
+    // RL-NX (Stage117): Fast MEM1-resident inner loop (hoist oracle & arena checks).
+    if (linksBase && objectsBase && !oracle) [[likely]] {
+        while (next!=0xffffu) {
+            if (g_irqPending || ++visited>65536) [[unlikely]] return false;
+            const u8* node = linksBase + 8u * (next & 0xffffu);
+            const u32 handle = ld32be(node + 4);
+            if (handle != 0xffffffffu) {
+                arg4 = 8u * (handle & 0xffffu);
+                const u32 objOff = 4u * (ld32be(linksBase + arg4 + 4) & 0x3fffu);
+                arg4 = ld32be(objectsBase + objOff);
+                const u8* flag = inArena(arg4 + 122u) ? arenaPtr(arg4 + 122u) : fastReadSpan(arg4 + 122u, 2);
+                if (!flag) [[unlikely]] return false;
+                if (hotHalf(flag) == 0) { result = handle; break; }
+            }
+            next = hotHalf(node);
         }
-        next=hotHalf(node);
+    } else {
+        while (next!=0xffffu) {
+            if ((g_irqPending && !oracle) || ++visited>65536) return false;
+            if(g_irqPending && oracle)oracleSafepoint(); // RL-NX: Stage 45 muted reference edge.
+            const u8* node=linksBase ? (linksBase + 8*(next&0xffffu)) : fastReadSpan(links+8*(next&0xffffu),8);
+            if (!node) return false;
+            const u32 handle=ld32be(node+4);
+            if (handle!=0xffffffffu) {
+                arg4=8*(handle&0xffffu);
+                const u8* indirect=linksBase ? (linksBase + arg4 + 4) : fastReadSpan(links+arg4+4,4);
+                if (!indirect) return false;
+                const u32 objOff = 4*(ld32be(indirect)&0x3fffu);
+                const u8* pointer=objectsBase ? (objectsBase + objOff) : fastReadSpan(objects+objOff,4);
+                if (!pointer) return false;
+                arg4=ld32be(pointer);
+                const u8* flag=fastReadSpan(arg4+122,2);
+                if (!flag) return false;
+                if (hotHalf(flag)==0) { result=handle;break; }
+            }
+            next=hotHalf(node);
+        }
     }
     cursor[0]=u8(next>>8);cursor[1]=u8(next);
     c.r[3]=result;c.r[4]=arg4;

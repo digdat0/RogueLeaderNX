@@ -593,10 +593,10 @@ template<bool OwnerCaches, typename Writer> // RL-NX (Stage78): Immutable inputs
 static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXState& gx, const std::array<Vec4<f32>, MaxTextures>* textureValues = nullptr) noexcept {
   buf.reserve_extra(info.uniformSize);
 
-  buf.template append<f32>(gx.renderViewport.width);
-  buf.template append<f32>(gx.renderViewport.height);
-  buf.template append<f32>(gx.logicalViewport.width);
-  buf.template append<f32>(gx.logicalViewport.height);
+  // RL-NX (Stage117): Batch 4 viewport floats into a single 16B write.
+  const float vp4[4] = {gx.renderViewport.width, gx.renderViewport.height,
+                        gx.logicalViewport.width, gx.logicalViewport.height};
+  buf.append(vp4, sizeof(vp4));
   if (info.lineMode != 0) {
     if (info.lineMode == 3) { // GX_POINTS
       buf.template append<f32>(static_cast<f32>(gx.pointSize) / 6.f);
@@ -620,8 +620,25 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
     buf.append(gx.nbtCache[1]);
   }
 
-  // RL-NX (Stage103): bulk contiguous matrix writes reduce per-element append overhead on ~2,620 draws/frame.
-  {
+  // RL-NX (Stage106/121): Cached contiguous pos/nrm blocks avoid 20 per-element scattered memcpys per draw.
+  if constexpr (OwnerCaches) {
+    static std::array<Mat3x4<float>, MaxPnMtx> s_posBlock{};
+    static u64 s_posBlockGen = 0;
+    if (s_posBlockGen != gx.posMtxGen) {
+      u16 dirty = (s_posBlockGen == 0) ? 0x3FFu : g_gxState.posMtxDirtyMask;
+      while (dirty) {
+        const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
+        dirty &= static_cast<u16>(dirty - 1u);
+        s_posBlock[idx] = gx.pnMtx[idx].pos;
+      }
+      g_gxState.posMtxDirtyMask = 0;
+      s_posBlockGen = gx.posMtxGen;
+    }
+    buf.append(s_posBlock.data(), sizeof(s_posBlock));
+  } else if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+    auto* posDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+    for (int i = 0; i < MaxPnMtx; i++) std::memcpy(posDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].pos, sizeof(Mat3x4<float>));
+  } else {
     std::array<Mat3x4<float>, MaxPnMtx> posBlock;
     for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
     buf.append(posBlock.data(), sizeof(posBlock));
@@ -630,16 +647,32 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
   // XF row 60 (GX_IDENTITY) used as a position matrix
   static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
   buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
-  {
+  if constexpr (OwnerCaches) {
+    static std::array<Mat3x4<float>, MaxPnMtx> s_nrmBlock{};
+    static u64 s_nrmBlockGen = 0;
+    if (s_nrmBlockGen != gx.nrmMtxGen) {
+      u16 dirty = (s_nrmBlockGen == 0) ? 0x3FFu : g_gxState.nrmMtxDirtyMask;
+      while (dirty) {
+        const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
+        dirty &= static_cast<u16>(dirty - 1u);
+        s_nrmBlock[idx] = gx.pnMtx[idx].nrm;
+      }
+      g_gxState.nrmMtxDirtyMask = 0;
+      s_nrmBlockGen = gx.nrmMtxGen;
+    }
+    buf.append(s_nrmBlock.data(), sizeof(s_nrmBlock));
+  } else if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+    auto* nrmDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+    for (int i = 0; i < MaxPnMtx; i++) std::memcpy(nrmDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].nrm, sizeof(Mat3x4<float>));
+  } else {
     std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
     for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
     buf.append(nrmBlock.data(), sizeof(nrmBlock));
   }
 
-  for (int i = 0; i < info.loadsTevReg.size(); ++i) {
-    if (info.loadsTevReg.test(i)) {
-      buf.append(gx.colorRegs[i]);
-    }
+  // RL-NX (Stage117): Iterate only set bits of loadsTevReg.
+  for (unsigned m = static_cast<unsigned>(info.loadsTevReg.to_ulong()); m != 0; m &= m - 1u) {
+    buf.append(gx.colorRegs[__builtin_ctz(m)]);
   }
   if (info.lightingEnabled) {
     // RL-NX: Pure workers do not touch normalization caches, logging, controls, or counters.
@@ -658,7 +691,7 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       const auto& block=s_lightUniformBlock.get(gx.lights,cache,
         [&](const Light& light,std::size_t slot){
           bool hit=false;auto packed=s_lightDirections.get(light,slot,cache,normalize_light_dir,hit);hits+=hit;return packed;
-        },reused);
+        },reused,gx.lightsGen); // RL-NX (Stage118): O(1) lightsGen fast-path.
       if(reused)hits=GX::MaxLights;
       buf.append(block.data(),sizeof(block));
       record_light_block(reused);
@@ -669,17 +702,30 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       hits+=hit;
     }
     }
-    if(cache) { s_lightHits.fetch_add(hits,std::memory_order_relaxed); s_lightMisses.fetch_add(GX::MaxLights-hits,std::memory_order_relaxed); }
+    // RL-NX (Stage117): Batch light hit/miss counters every 256 draws to eliminate 2 atomic RMWs per draw on Core 0.
+    if (cache) {
+      static uint64_t s_batchedHits = 0, s_batchedMisses = 0, s_batchedCount = 0;
+      s_batchedHits += hits;
+      s_batchedMisses += GX::MaxLights - hits;
+      if ((++s_batchedCount & 255u) == 0) {
+        s_lightHits.fetch_add(s_batchedHits, std::memory_order_relaxed);
+        s_lightMisses.fetch_add(s_batchedMisses, std::memory_order_relaxed);
+        s_batchedHits = 0;
+        s_batchedMisses = 0;
+      }
+    }
     }
     // Light state for all channels
-    for (int i = 0; i < 4; ++i) {
-      buf.template append<u32>(gx.colorChannelState[i].lightMask.to_ulong());
-    }
+    const u32 lightMasks[4] = {
+        static_cast<u32>(gx.colorChannelState[0].lightMask.to_ulong()),
+        static_cast<u32>(gx.colorChannelState[1].lightMask.to_ulong()),
+        static_cast<u32>(gx.colorChannelState[2].lightMask.to_ulong()),
+        static_cast<u32>(gx.colorChannelState[3].lightMask.to_ulong()),
+    };
+    buf.append(lightMasks, sizeof(lightMasks));
   }
-  for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
-    if (!info.sampledColorChannels.test(i)) {
-      continue;
-    }
+  for (unsigned m = static_cast<unsigned>(info.sampledColorChannels.to_ulong()); m != 0; m &= m - 1u) {
+    const int i = __builtin_ctz(m);
     const auto& ccc = gx.colorChannelConfig[i];
     const auto& ccs = gx.colorChannelState[i];
     if (ccc.lightingEnabled && ccc.ambSrc == GX_SRC_REG) {
@@ -697,10 +743,8 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       buf.append(ccsa.matColor);
     }
   }
-  for (int i = 0; i < info.sampledKColors.size(); ++i) {
-    if (info.sampledKColors.test(i)) {
-      buf.append(gx.kcolors[i]);
-    }
+  for (unsigned m = static_cast<unsigned>(info.sampledKColors.to_ulong()); m != 0; m &= m - 1u) {
+    buf.append(gx.kcolors[__builtin_ctz(m)]);
   }
   if (info.usesPTTexMtx.any()) {
     // RL-NX (Stage103): single 960B bulk copy instead of 20 append calls.
@@ -709,8 +753,26 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
   if (info.usesFog) {
     buf.append(draw_fog(gx));
   }
-  {
-    // RL-NX (Stage103): single 128B bulk copy for texCoordScales.
+  // RL-NX (Stage106/121): Cached float4 texCoordScales block skips 16 u16->f32 conversions per draw when unchanged.
+  if constexpr (OwnerCaches) {
+    static std::array<Vec4<f32>, MaxTexCoord> s_scaleBlock{};
+    static u64 s_scaleBlockGen = 0;
+    if (s_scaleBlockGen != gx.texScaleGen) {
+      for (size_t i = 0; i < gx.texCoordScales.size(); ++i) {
+        s_scaleBlock[i] = Vec4<f32>{static_cast<f32>(gx.texCoordScales[i].scaleS) + 1.0f,
+                                    static_cast<f32>(gx.texCoordScales[i].scaleT) + 1.0f, 0.0f, 0.0f};
+      }
+      s_scaleBlockGen = gx.texScaleGen;
+    }
+    buf.append(s_scaleBlock.data(), sizeof(s_scaleBlock));
+  } else if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+    auto* dst = buf.alloc(sizeof(Vec4<f32>) * MaxTexCoord);
+    for (size_t i = 0; i < gx.texCoordScales.size(); ++i) {
+      const Vec4<f32> v{static_cast<f32>(gx.texCoordScales[i].scaleS) + 1.0f,
+                        static_cast<f32>(gx.texCoordScales[i].scaleT) + 1.0f, 0.0f, 0.0f};
+      std::memcpy(dst + i * sizeof(Vec4<f32>), &v, sizeof(Vec4<f32>));
+    }
+  } else {
     std::array<Vec4<f32>, MaxTexCoord> scaleBlock;
     for (size_t i = 0; i < gx.texCoordScales.size(); ++i) {
       scaleBlock[i] = Vec4<f32>{static_cast<f32>(gx.texCoordScales[i].scaleS) + 1.0f,
@@ -725,10 +787,9 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       buf.append(Vec4{mtx.mtx.m2.x, mtx.mtx.m2.y, std::exp2f(mtx.scaleExp), 0.0f});
     }
   }
-  for (int i = 0; i < info.sampledTextures.size(); ++i) {
-    if (!info.sampledTextures.test(i)) {
-      continue;
-    }
+  // RL-NX (Stage118): Iterate only set bits of sampledTextures.
+  for (unsigned m = static_cast<unsigned>(info.sampledTextures.to_ulong()); m != 0; m &= m - 1u) {
+    const int i = __builtin_ctz(m);
     buf.append(textureValues ? (*textureValues)[i] : texture_size_bias(gx.textures[i], gx)); // RL-NX: Frozen resource metadata on native workers.
   }
 }

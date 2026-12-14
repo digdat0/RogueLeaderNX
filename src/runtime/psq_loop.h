@@ -12,6 +12,14 @@ template<u32 G,bool Load> constexpr float psqLoopScale() {
 }
 
 // RL-NX: Never page in or change protections on the specialized path; misses use the original accessor.
+// RL-NX (Stage108): Keep only inArenaN inline; out-of-line locked-cache/VM lookup shrinks 7FCC3494/37DC/33C4 I-cache footprint.
+#if defined(__SWITCH__)
+RT_PRESERVE_MOST u8* psqLoopNonArena(u32 a,u32 n,bool write);
+[[clang::always_inline]] inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
+    if(inArenaN(a,n)) [[likely]] return arenaPtrM(M,a);
+    return psqLoopNonArena(a,n,write);
+}
+#else
 [[clang::always_inline]] inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
     if(inArenaN(a,n))return arenaPtrM(M,a);
     if(a-kLockedCacheBase<kLockedCacheLen && (a&(kLockedCacheLen-1))+n<=kLockedCacheLen)
@@ -22,6 +30,7 @@ template<u32 G,bool Load> constexpr float psqLoopScale() {
     }
     return nullptr;
 }
+#endif
 
 // RL-NX: Template values are the formats installed by 7FCC02C0; guards also cover changes at safepoints.
 template<u32 G> [[clang::always_inline]] inline PsPairF psqLoopLdF(Ctx& c,u8* M,u32 a,bool w,u32 current,bool enabled) {
@@ -35,8 +44,13 @@ template<u32 G> [[clang::always_inline]] inline PsPairF psqLoopLdF(Ctx& c,u8* M,
             const auto read=[](const u8* q) {
                 if constexpr(type==4)return float(q[0]);
                 else if constexpr(type==6)return float(s8(q[0]));
-                else if constexpr(type==5)return float((u32(q[0])<<8)|q[1]);
-                else return float(s16(u16((u32(q[0])<<8)|q[1])));
+                else {
+                    u16 raw;
+                    memcpy(&raw,q,2);
+                    const u16 be=__builtin_bswap16(raw);
+                    if constexpr(type==5)return float(be);
+                    else return float(s16(be));
+                }
             };
             return {read(p)*scale,w?1.0f:read(p+one)*scale};
         }
@@ -62,7 +76,7 @@ template<u32 G> [[clang::always_inline]] inline void psqLoopStF(Ctx& c,u8* M,u32
                 float f=value*scale;if(!(f>=lo))f=lo;if(f>hi)f=hi;return s32(f);
             };
             const auto put=[&](u8* q,float value){const u32 v=u32(quant(value));
-                if constexpr(one==2){q[0]=u8(v>>8);q[1]=u8(v);}else q[0]=u8(v);};
+                if constexpr(one==2){const u16 be=__builtin_bswap16(u16(v));memcpy(q,&be,2);}else q[0]=u8(v);};
             put(p,x);if(!w)put(p+one,y);
             if(pipe){g_gpCur=gp+n;if(gp+n>=g_gpLimitP)gxGatherBurst();}
             return;

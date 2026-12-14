@@ -2,6 +2,7 @@
 #include "funcs.h"
 #include "runtime.h"
 #include "native_span.h"
+#include "hw/gx_fifo.h"
 #include <array>
 #include <atomic>
 #include <cmath> // RL-NX: Stage 43 finite guards and absolute projections.
@@ -15,8 +16,21 @@ std::atomic<bool> groupOn{true};
 // RL-NX: Stage 43. Plane tests keep the PPC operation order and the live PS1
 // halves of restored nonvolatile FPRs. Dead leaf frames can be omitted only
 // when they do not alias any operand.
-bool finiteWords(const u8* p,unsigned count) {
-    for(unsigned i=0;i<count;++i)if(!std::isfinite(bflt(ld32be(p+4*i)))) return false;
+// RL-NX (Stage110): NEON 4-wide big-endian exponent mask check (48 floats in 12 vector ops vs 48 scalar branches).
+inline bool finiteWords(const u8* p,unsigned count) {
+    unsigned i=0;
+#if defined(__aarch64__)
+    const uint32x4_t expMask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t bad = vdupq_n_u32(0u);
+    for(; i + 4 <= count; i += 4) {
+        const uint8x16_t raw = vld1q_u8(p + 4 * i);
+        const uint32x4_t be = vreinterpretq_u32_u8(vrev32q_u8(raw));
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(be, expMask), expMask));
+    }
+    if (vmaxvq_u32(bad)) [[unlikely]] return false;
+#endif
+    for(; i < count; ++i)
+        if ((ld32be(p + 4 * i) & 0x7F800000u) == 0x7F800000u) [[unlikely]] return false;
     return true;
 }
 bool sphereCull(Ctx& c) {
@@ -62,10 +76,8 @@ bool boxCull(Ctx& c) {
        nativeOverlap(frame,72,point,12) || nativeOverlap(frame,72,edges,36) ||
        !finiteWords(view+32,20) || !finiteWords(point,3) || !finiteWords(edges,9)) return false;
     const float x=bflt(ld32be(point)),y=bflt(ld32be(point+4)),z=bflt(ld32be(point+8));
-    Ctx output=c;
-    output.f[1]=s2d(fbits(z));output.ps1[1]=1.0;
-    output.ps1[14]=s2d(d2s(output.ps1[14]));output.ps1[15]=s2d(d2s(output.ps1[15]));
-    for(unsigned i=0;i<3;++i) {output.ps1[16+2*i]=s2d(ld32be(edges+12*i+4));output.ps1[17+2*i]=1.0;}
+    // RL-NX (Stage109): Avoid 2 KiB full-Ctx copy per boxCull call; commit modified fields only on completion.
+    double ps1_14=s2d(d2s(c.ps1[14])),ps1_15=s2d(d2s(c.ps1[15]));
     bool accepted=!(z<bflt(ld32be(view+100)));
     unsigned planeIndex=0;
     if(accepted) {
@@ -82,14 +94,16 @@ bool boxCull(Ctx& c) {
             }
             const float radius=(projections[0]+projections[1])+projections[2];
             const float center=(a*x+b*y)+az*z;
-            output.ps1[14]=s2d(fbits(d));output.ps1[15]=s2d(fbits(d-radius));
+            ps1_14=s2d(fbits(d));ps1_15=s2d(fbits(d-radius));
             if(center<d-radius) {accepted=false;++planeIndex;break;}
         }
     }
-    output.f[2]=s2d(ld32be(view+32+16*planeIndex));
-    output.ps1[2]=s2d(ld32be(view+36+16*planeIndex));
-    output.r[3]=accepted;
-    c=output;
+    c.f[1]=s2d(fbits(z));c.ps1[1]=1.0;
+    c.ps1[14]=ps1_14;c.ps1[15]=ps1_15;
+    for(unsigned i=0;i<3;++i) {c.ps1[16+2*i]=s2d(ld32be(edges+12*i+4));c.ps1[17+2*i]=1.0;}
+    c.f[2]=s2d(ld32be(view+32+16*planeIndex));
+    c.ps1[2]=s2d(ld32be(view+36+16*planeIndex));
+    c.r[3]=accepted;
     return true;
 }
 
@@ -111,7 +125,7 @@ bool objectCull(Ctx& c) {
     const u8* bounds=nativeSpan(boundsAddress,64,false);
     const u8* matrix=nativeSpan(c.r[5],48,false);
     const u8* view=nativeSpan(viewAddress,112,false);
-    const u8* coefficient=nativeSpan(0x8009aaD8u,4,false); // r2-16200.
+    const u8* coefficient=arenaPtr(0x8009aaD8u); // RL-NX (Stage110): static SDA constant in MEM1 (r2-16200).
     if(!bounds || !matrix || !view || !coefficient ||
        nativeOverlap(frame,216,bounds,64) || nativeOverlap(frame,216,matrix,48) ||
        nativeOverlap(frame,216,view,112) || nativeOverlap(frame,216,coefficient,4) ||
@@ -219,6 +233,1096 @@ bool hotCullingOn(){return groupOn.load();}
 void hle_SphereCullHot(Ctx& c){run(0,c);}
 void hle_BoxCullHot(Ctx& c){run(1,c);}
 void hle_ObjectCullHot(Ctx& c){run(2,c);}
+
+// RL-NX (Stage111): Four 100%-leaf native HLEs attacking the top Core 1 profile & rd32Vm/rd8Vm/gather-pipe callers.
+#if defined(__SWITCH__)
+namespace {
+inline const u8* fastReadSpanLeaf(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen) {
+        const u32 off = a & 0xFFFu;
+        if (off + n <= 0x1000u) [[likely]] {
+            const u8* p = g_vmRead[o >> 12];
+            if (p) [[likely]] return p + off;
+        }
+    } else if (a - 0xE0000000u <= 0x4000u - n) {
+        return g_lockedCache + (a & 0x3FFFu);
+    }
+    return nullptr;
+}
+inline u8* fastWriteSpanLeaf(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen) {
+        const u32 off = a & 0xFFFu;
+        if (off + n <= 0x1000u) [[likely]] {
+            u8* p = g_vmWrite[o >> 12];
+            if (p) [[likely]] return p + off;
+        }
+    } else if (a - 0xE0000000u <= 0x4000u - n) {
+        return g_lockedCache + (a & 0x3FFFu);
+    }
+    return nullptr;
+}
+inline void stBe16Leaf(u8* p, u16 v) {
+    const u16 be = __builtin_bswap16(v);
+    memcpy(p, &be, 2);
+}
+} // namespace
+
+// 0x8000538C: byte-by-byte memmove(dst=r3, src=r4, len=r5) — 19% of all Core 1 rd8Vm.
+void hle_MemmoveHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x8000538Cu, c);
+#endif
+    const u32 dst = c.r[3], src = c.r[4], len = c.r[5];
+    if (!RT_WATCHING()) [[likely]] {
+        if (len == 0) {
+            c.r[4] = (src >= dst) ? (src - 1u) : src;
+            return;
+        }
+        if (u8* d = fastWriteSpanLeaf(dst, len)) {
+            if (const u8* s = fastReadSpanLeaf(src, len)) {
+                memmove(d, s, len);
+                c.r[4] = (src >= dst) ? (src + len - 1u) : src;
+                return;
+            }
+        }
+        // Multi-page non-overlapping fast path (e.g. VM -> MEM1 or VM -> VM across 4 KiB boundaries).
+        if (len <= 0x100000u && (src + len <= dst || dst + len <= src)) {
+            u32 sA = src, dA = dst, rem = len;
+            bool ok = true;
+            // First validate all pages so fallback has zero partial writes.
+            for (u32 remV = rem, sV = sA, dV = dA; remV;) {
+                const u32 sChunk = inArena(sV) ? std::min(remV, kGuestRamSize - ((sV ^ kGuestRamBase) & 0x1FFFFFFFu)) : std::min(remV, 0x1000u - (sV & 0xFFFu));
+                const u32 dChunk = inArena(dV) ? std::min(remV, kGuestRamSize - ((dV ^ kGuestRamBase) & 0x1FFFFFFFu)) : std::min(remV, 0x1000u - (dV & 0xFFFu));
+                const u32 ch = std::min(sChunk, dChunk);
+                if (!ch || !fastReadSpanLeaf(sV, ch) || !fastWriteSpanLeaf(dV, ch)) { ok = false; break; }
+                sV += ch; dV += ch; remV -= ch;
+            }
+            if (ok) {
+                while (rem) {
+                    const u32 sChunk = inArena(sA) ? std::min(rem, kGuestRamSize - ((sA ^ kGuestRamBase) & 0x1FFFFFFFu)) : std::min(rem, 0x1000u - (sA & 0xFFFu));
+                    const u32 dChunk = inArena(dA) ? std::min(rem, kGuestRamSize - ((dA ^ kGuestRamBase) & 0x1FFFFFFFu)) : std::min(rem, 0x1000u - (dA & 0xFFFu));
+                    const u32 ch = std::min(sChunk, dChunk);
+                    memcpy(fastWriteSpanLeaf(dA, ch), fastReadSpanLeaf(sA, ch), ch);
+                    sA += ch; dA += ch; rem -= ch;
+                }
+                c.r[4] = (src >= dst) ? (src + len - 1u) : src;
+                return;
+            }
+        }
+    }
+    f_8000538C_orig(c);
+}
+
+// 0x7FCC20A4: 8x18 triangle-strip grid index emitter (304 wrP -> single 1,176-byte gxNativeFifoAppend).
+void hle_GridStrip8x18Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC20A4u, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        u32 r3 = (c.r[3] << 16) | (c.r[3] & 0xFFFFu);
+        const u32 r4 = (c.r[4] << 16) | (c.r[4] & 0xFFFFu);
+        constexpr u32 kStep = 0x00010001u;
+        u8 buf[8 * 147];
+        u8* p = buf;
+        for (int strip = 0; strip < 8; ++strip) {
+            u32 r6 = r3;
+            u32 r7 = r3 + r4;
+            p[0] = 0x98u;
+            p[1] = 0x00u;
+            p[2] = 0x12u;
+            p += 3;
+            for (int v = 0; v < 9; ++v) {
+                const u32 b6 = __builtin_bswap32(r6);
+                const u32 b7 = __builtin_bswap32(r7);
+                memcpy(p + 0, &b6, 4);
+                memcpy(p + 4, &b6, 4);
+                memcpy(p + 8, &b7, 4);
+                memcpy(p + 12, &b7, 4);
+                p += 16;
+                r6 += kStep;
+                r7 += kStep;
+            }
+            r3 += r4;
+        }
+        gxNativeFifoAppend(buf, sizeof(buf));
+        c.r[3] = r3;
+        c.r[4] = r4;
+        return;
+    }
+    f_7FCC20A4_orig(c);
+}
+
+// 0x7FCC33C4: QPS terrain strip vertex emitter (0.303 ms/f -> tight loop + single gxNativeFifoAppend).
+void hle_TerrainStrip33C4Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC33C4u, c);
+#endif
+    const u32 count = c.r[5];
+    if (gxNativeFifoReady() && !RT_WATCHING() && c.gqr[6] == 0x10050707u && c.gqr[7] == 0x00060006u &&
+        count > 0 && count <= 256u) [[likely]] {
+        const u32 sp = c.r[1];
+        if (inArenaN(sp + 8u, 16u)) [[likely]] {
+            const u8* st = arenaPtr(sp + 8u);
+            const u32 r11 = ld32be(st + 0);
+            const u32 r12 = ld32be(st + 4);
+            const u32 r31 = ld32be(st + 8);
+            const u32 r30 = ld32be(st + 12);
+            const u8* p11 = fastReadSpanLeaf(r11 + 12u, 4u);
+            const u8* p12 = fastReadSpanLeaf(r12 + 12u, 4u);
+            const u8* p31 = fastReadSpanLeaf(r31 + 12u, 4u);
+            const u8* p30 = fastReadSpanLeaf(r30 + 12u, 4u);
+            if (p11 && p12 && p31 && p30) [[likely]] {
+                u32 r28 = ld32be(p11);
+                const u32 r25 = u32(s32(ld32be(p12)) * 7);
+                u32 r26 = ld32be(p31);
+                u32 r27 = ld32be(p30);
+                u32 r3 = c.r[3], r4 = c.r[4], r6 = c.r[6], r8 = c.r[8], r9 = c.r[9], r10 = c.r[10];
+                const float f5 = bflt(ld32be(arenaPtr(0x80099230u)));
+                u8 buf[256 * 11];
+                u8* out = buf;
+                float lastF2 = 0.0f, lastP2 = 0.0f;
+                bool ok = true;
+                for (u32 i = 0; i < count; ++i) {
+                    const u8* vptr = fastReadSpanLeaf(r28, 4u);
+                    const u8* cptr = fastReadSpanLeaf(r27, 1u);
+                    if (!vptr || !cptr) [[unlikely]] { ok = false; break; }
+                    float f2 = float(s8(vptr[0]));
+                    const float p2 = float(s8(vptr[1]));
+                    if (s32(r8) > 0) {
+                        const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
+                        f2 = fmaf(f5 - f2, t * t, f2);
+                    }
+                    float q = f2 * 128.0f;
+                    if (!(q >= -32768.0f)) q = -32768.0f;
+                    if (q > 32767.0f) q = 32767.0f;
+                    stBe16Leaf(out + 0, u16(r3));
+                    stBe16Leaf(out + 2, u16(s16(s32(q))));
+                    stBe16Leaf(out + 4, u16(r4));
+                    out[6] = *cptr;
+                    out[7] = 0xFFu;
+                    out[8] = vptr[1];
+                    out[9] = vptr[2];
+                    out[10] = vptr[3];
+                    out += 11;
+                    lastF2 = f2;
+                    lastP2 = p2;
+                    r3 += r6;
+                    r8 += r9;
+                    r9 += r10;
+                    r28 += 7u;
+                    r27 += 1u;
+                    if (--r26 == 0u) r28 -= r25;
+                }
+                if (ok) [[likely]] {
+                    gxNativeFifoAppend(buf, count * 11u);
+                    wr32(r11 + 12u, r28);
+                    wr32(r30 + 12u, r27);
+                    wr32(r31 + 12u, r26);
+                    c.r[3] = r3;
+                    c.f[2] = s2d(fbits(lastF2));
+                    c.ps1[2] = s2d(fbits(lastP2));
+                    return;
+                }
+            }
+        }
+    }
+    f_7FCC33C4_orig(c);
+}
+
+// 0x7FD28EEC: 6-plane sphere frustum cull (#1 caller of rd32Vm — replaces 28 VM lookups with 2).
+void hle_SphereFrustum6Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FD28EECu, c);
+#endif
+    const u8* planes = fastReadSpanLeaf(c.r[3], 96u);
+    const u8* center = fastReadSpanLeaf(c.r[4], 12u);
+    if (planes && center && c.gqr[0] == 0u) [[likely]] {
+        const float x = bflt(ld32be(center + 0));
+        const float y = bflt(ld32be(center + 4));
+        const float z = bflt(ld32be(center + 8));
+        const float r = bflt(d2s(c.f[1]));
+        c.f[2] = s2d(fbits(z));
+        c.ps1[2] = 1.0;
+        for (int i = 0; i < 6; ++i) {
+            const u8* pl = planes + i * 16;
+            const float nx = bflt(ld32be(pl + 0));
+            const float ny = bflt(ld32be(pl + 4));
+            const float nz = bflt(ld32be(pl + 8));
+            const float d  = bflt(ld32be(pl + 12));
+            const float dot = (nx * x + ny * y) + nz * z;
+            if (dot < d - r) {
+                c.r[3] = 0u;
+                return;
+            }
+        }
+        c.r[3] = 1u;
+        return;
+    }
+    f_7FD28EEC_orig(c);
+}
+
+// RL-NX (Stage112): 0x7FD27108 — Locked-Cache 3x4 + normal matrix push (41.9% of Core 1 wr32NonArena + 0.208 ms/f self).
+void hle_MatrixCachePushHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FD27108u, c);
+#endif
+    if (!RT_WATCHING() && c.gqr[0] == 0u) [[likely]] {
+        u8* const lc = g_lockedCache;
+        u32 r12 = ld32be(lc + 0x2068u) - 1u;
+        u32 r6 = ld32be(lc + 0x2064u);
+        if (s32(r12) < 0) {
+            u32 r30 = ld32be(lc + 0x2070u);
+            u32 r31 = ld32be(lc + 0x2060u);
+            r12 = ld32be(lc + 0x206Cu);
+            const bool zero = (r30 == 0u);
+            r30 ^= 1u;
+            u32 r7 = zero ? 0xE0000060u : 0xE0001060u;
+            const u32 r10 = r6 - r7;
+            r6 = zero ? 0xE0001060u : 0xE0000060u;
+            const u32 r11 = r10 >> 5;
+            const u32 r8 = (r11 >> 2) & 0x1Fu;
+            r7 = ((r7 | 2u) & 0xFFFFFFF3u) | ((r11 << 2) & 0x0Cu);
+            const u32 r9 = r31 | r8;
+            mtspr(c, 922, r9);
+            mtspr(c, 923, r7);
+            r31 += r10;
+            st32be(lc + 0x2070u, r30);
+            st32be(lc + 0x2060u, r31);
+        }
+        const u32 dstOff = r6 - 0xE0000000u;
+        if (dstOff <= 0x4000u - 0x84u) [[likely]] {
+            u8* const dst = lc + dstOff;
+            st32be(lc + 0x2064u, r6 + c.r[3]);
+            st32be(lc + 0x2068u, r12);
+            const u32 f7bits = ld32be(arenaPtr(0x8009AAC0u));
+#if defined(__aarch64__)
+            const uint8x16_t raw0 = vld1q_u8(lc + 0);
+            const uint8x16_t raw1 = vld1q_u8(lc + 16);
+            const uint8x16_t raw2 = vld1q_u8(lc + 32);
+            vst1q_u8(dst + 0, raw0);
+            vst1q_u8(dst + 16, raw1);
+            vst1q_u8(dst + 32, raw2);
+            const float32x4_t row0 = vreinterpretq_f32_u8(vrev32q_u8(raw0));
+            const float32x4_t row1 = vreinterpretq_f32_u8(vrev32q_u8(raw1));
+            const float32x4_t row2 = vreinterpretq_f32_u8(vrev32q_u8(raw2));
+            const float f0 = vgetq_lane_f32(row0, 0);
+            const float f2 = vgetq_lane_f32(row1, 0);
+            const float f4 = vgetq_lane_f32(row2, 0);
+            const float sq = fmaF(f4, f4, fmaF(f2, f2, f0 * f0));
+            const float inv = frsqrteF(sq);
+            // Store +0x54, +0x64, +0x74: (col0, col1, col2, f7)
+            const u32 f7be = __builtin_bswap32(f7bits);
+            vst1q_u8(dst + 0x54, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw0), 3)));
+            vst1q_u8(dst + 0x64, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw1), 3)));
+            vst1q_u8(dst + 0x74, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw2), 3)));
+            // Scale by inv and store 3x3 normal matrix at +0x30, +0x3C, +0x48
+            const float32x4_t s0 = vmulq_n_f32(row0, inv);
+            const float32x4_t s1 = vmulq_n_f32(row1, inv);
+            const float32x4_t s2 = vmulq_n_f32(row2, inv);
+            const uint8x16_t b0 = vrev32q_u8(vreinterpretq_u8_f32(s0));
+            const uint8x16_t b1 = vrev32q_u8(vreinterpretq_u8_f32(s1));
+            const uint8x16_t b2 = vrev32q_u8(vreinterpretq_u8_f32(s2));
+            vst1_u8(dst + 0x30, vget_low_u8(b0));
+            vst1q_lane_u32(reinterpret_cast<u32*>(dst + 0x38), vreinterpretq_u32_u8(b0), 2);
+            vst1_u8(dst + 0x3C, vget_low_u8(b1));
+            vst1q_lane_u32(reinterpret_cast<u32*>(dst + 0x44), vreinterpretq_u32_u8(b1), 2);
+            vst1_u8(dst + 0x48, vget_low_u8(b2));
+            vst1q_lane_u32(reinterpret_cast<u32*>(dst + 0x50), vreinterpretq_u32_u8(b2), 2);
+            c.f[1] = s2d(fbits(vgetq_lane_f32(s0, 2)));
+            c.ps1[1] = s2d(fbits(vgetq_lane_f32(s0, 3)));
+            c.f[2] = s2d(fbits(vgetq_lane_f32(s1, 0)));
+            c.ps1[2] = s2d(fbits(vgetq_lane_f32(s1, 1)));
+#else
+            memcpy(dst, lc, 48);
+            float m[12];
+            for (int i = 0; i < 12; ++i) m[i] = bflt(ld32be(lc + 4 * i));
+            for (int row = 0; row < 3; ++row) {
+                u8* q = dst + 0x54 + row * 16;
+                st32be(q + 0, fbits(m[row * 4 + 0]));
+                st32be(q + 4, fbits(m[row * 4 + 1]));
+                st32be(q + 8, fbits(m[row * 4 + 2]));
+                st32be(q + 12, f7bits);
+            }
+            const float inv = frsqrteF(fmaF(m[8], m[8], fmaF(m[4], m[4], m[0] * m[0])));
+            for (int i = 0; i < 12; ++i) m[i] *= inv;
+            for (int row = 0; row < 3; ++row) {
+                u8* q = dst + 0x30 + row * 12;
+                st32be(q + 0, fbits(m[row * 4 + 0]));
+                st32be(q + 4, fbits(m[row * 4 + 1]));
+                st32be(q + 8, fbits(m[row * 4 + 2]));
+            }
+            c.f[1] = s2d(fbits(m[2]));
+            c.ps1[1] = s2d(fbits(m[3]));
+            c.f[2] = s2d(fbits(m[4]));
+            c.ps1[2] = s2d(fbits(m[5]));
+#endif
+            return;
+        }
+    }
+    f_7FD27108_orig(c);
+}
+
+// RL-NX (Stage112): 0x7FCEB9EC — 8x8 quad grid emitter (0.374 ms/f self + 1,280 wrP -> single 3,584-byte gxNativeFifoAppend).
+void hle_QuadGrid8x8Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCEB9ECu, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        const u32 savedLr = c.lr;
+        const u32 sp = c.r[1];
+        const u32 obj = c.r[3];
+        const u32 posAddr = c.r[4];
+        const u8* posPtr = fastReadSpanLeaf(posAddr, 12u);
+        const u8* objPtr = fastReadSpanLeaf(obj + 0x20u, 4u);
+        if (posPtr && objPtr && inArenaN(sp - 0x78u, 0x80u)) [[likely]] {
+            const float argF1 = bflt(d2s(c.f[1]));
+            const float argF2 = bflt(d2s(c.f[2]));
+            const u32 texId = ld32be(objPtr);
+            const float baseX = bflt(ld32be(posPtr + 0));
+            const float baseY = bflt(ld32be(posPtr + 4));
+            const float baseZ = bflt(ld32be(posPtr + 8));
+            const float c0 = bflt(ld32be(arenaPtr(0x8009EA20u + 0xFFFFAFACu)));
+            const float c1 = bflt(ld32be(arenaPtr(0x8009EA20u + 0xFFFFAF58u)));
+            const float c2 = bflt(ld32be(arenaPtr(0x8009EA20u + 0xFFFFAF5Cu)));
+            const float stepX = argF1 / c0;
+            const float stepZ = argF2 / c0;
+            const float startX = baseX - c1 * argF1;
+            const float startZ = baseZ - c1 * argF2;
+
+            // Execute the 3 exact GX setup calls with matching stack frame.
+            const u32 frameSp = sp - 0x78u;
+            st32be(arenaPtr(sp + 4u), savedLr);
+            st32be(arenaPtr(frameSp), sp);
+            st32be(arenaPtr(frameSp + 0x38u), texId);
+            c.r[1] = frameSp;
+            c.r[3] = 1u;
+            c.r[4] = frameSp + 0x38u;
+            c.lr = 0x7FCEBA34u;
+            f_800366EC(c);
+            c.r[3] = 0u;
+            c.lr = 0x7FCEBA68u;
+            f_80037BB4(c);
+            c.r[3] = 0x80u;
+            c.r[4] = 0u;
+            c.r[5] = 0x100u;
+            c.lr = 0x7FCEBA78u;
+            f_80033130(c);
+
+            u8 buf[8 * 8 * 56];
+            u8* p = buf;
+            const u32 yBe = __builtin_bswap32(fbits(baseY));
+            float f4 = c2;
+            float lastF1 = 0.0f, lastF2 = 0.0f;
+            for (u32 r6 = 0; r6 < 8u; ++r6) {
+                const float f1 = startX + f4;
+                const float f0 = stepX + f1;
+                const u32 x1Be = __builtin_bswap32(fbits(f1));
+                const u32 x0Be = __builtin_bswap32(fbits(f0));
+                const u8 u0 = u8(r6);
+                const u8 u1 = u8(r6 + 1u);
+                float f5 = c2;
+                for (u32 r7 = 0; r7 < 8u; ++r7) {
+                    const float f2 = startZ + f5;
+                    f5 = f5 + stepZ;
+                    const float f3 = stepZ + f2;
+                    const u32 z2Be = __builtin_bswap32(fbits(f2));
+                    const u32 z3Be = __builtin_bswap32(fbits(f3));
+                    const u8 v0 = u8(r7);
+                    const u8 v1 = u8(r7 + 1u);
+                    // V0: (f1, baseY, f2, u0, v0)
+                    memcpy(p + 0, &x1Be, 4); memcpy(p + 4, &yBe, 4); memcpy(p + 8, &z2Be, 4); p[12] = u0; p[13] = v0;
+                    // V1: (f0, baseY, f2, u1, v0)
+                    memcpy(p + 14, &x0Be, 4); memcpy(p + 18, &yBe, 4); memcpy(p + 22, &z2Be, 4); p[26] = u1; p[27] = v0;
+                    // V2: (f0, baseY, f3, u1, v1)
+                    memcpy(p + 28, &x0Be, 4); memcpy(p + 32, &yBe, 4); memcpy(p + 36, &z3Be, 4); p[40] = u1; p[41] = v1;
+                    // V3: (f1, baseY, f3, u0, v1)
+                    memcpy(p + 42, &x1Be, 4); memcpy(p + 46, &yBe, 4); memcpy(p + 50, &z3Be, 4); p[54] = u0; p[55] = v1;
+                    p += 56;
+                    lastF2 = f2;
+                }
+                lastF1 = f1;
+                f4 = f4 + stepX;
+            }
+            gxNativeFifoAppend(buf, sizeof(buf));
+            c.r[1] = sp;
+            c.lr = savedLr;
+            c.r[3] = 7u;
+            c.r[4] = 8u;
+            c.f[1] = s2d(fbits(lastF1));
+            c.ps1[1] = s2d(fbits(lastF1));
+            c.f[2] = s2d(fbits(lastF2));
+            c.ps1[2] = s2d(fbits(lastF2));
+            return;
+        }
+    }
+    f_7FCEB9EC_orig(c);
+}
+
+// RL-NX (Stage112): 0x7FC8EE04 — 100%-leaf quaternion multiply (8.8% of Core 1 wr32NonArena).
+void hle_QuatMulHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FC8EE04u, c);
+#endif
+    if (!RT_WATCHING() && c.gqr[0] == 0u) [[likely]] {
+        const u8* p1 = fastReadSpanLeaf(c.r[4], 16u);
+        const u8* p2 = fastReadSpanLeaf(c.r[5], 16u);
+        u8* dst = fastWriteSpanLeaf(c.r[3], 16u);
+        if (p1 && p2 && dst) [[likely]] {
+            const float x1 = bflt(ld32be(p1 + 0)), y1 = bflt(ld32be(p1 + 4));
+            const float z1 = bflt(ld32be(p1 + 8)), w1 = bflt(ld32be(p1 + 12));
+            const float x2 = bflt(ld32be(p2 + 0)), y2 = bflt(ld32be(p2 + 4));
+            const float z2 = bflt(ld32be(p2 + 8)), w2 = bflt(ld32be(p2 + 12));
+            const float dot = z1 * z2 + (x1 * x2 + y1 * y2);
+            const float wo = w1 * w2 - dot;
+            const float xo = fmaF(x1, w2, x2 * w1) + (y1 * z2 - z1 * y2);
+            const float yo = fmaF(y1, w2, y2 * w1) + (z1 * x2 - x1 * z2);
+            const float zo = fmaF(z1, w2, z2 * w1) + (x1 * y2 - x2 * y1);
+            st32be(dst + 0, fbits(xo));
+            st32be(dst + 4, fbits(yo));
+            st32be(dst + 8, fbits(zo));
+            st32be(dst + 12, fbits(wo));
+            c.f[1] = s2d(fbits(x1));
+            c.ps1[1] = s2d(fbits(y1));
+            c.f[2] = s2d(fbits(z1));
+            c.ps1[2] = s2d(fbits(w1));
+            return;
+        }
+    }
+    f_7FC8EE04_orig(c);
+}
+
+// RL-NX (Stage113): 0x7FCC21B4 (4x10), 0x7FCC2264 (2x6), 0x7FCC22E4 (1x4) — sibling triangle-strip grid emitters
+// (21.9% of Core 1 gxGatherBurst). Same pattern as hle_GridStrip8x18Hot (17.7x speedup).
+template<int Strips, int Pairs, bool AdvanceR3>
+static inline void emitGridStripHot(Ctx& c) {
+    u32 r3 = (c.r[3] << 16) | (c.r[3] & 0xFFFFu);
+    const u32 r4 = (c.r[4] << 16) | (c.r[4] & 0xFFFFu);
+    constexpr u32 kStep = 0x00010001u;
+    constexpr u8 kVerts = u8(Pairs * 2);
+    u8 buf[Strips * (3 + Pairs * 16)];
+    u8* p = buf;
+    for (int strip = 0; strip < Strips; ++strip) {
+        u32 r6 = r3;
+        u32 r7 = r3 + r4;
+        p[0] = 0x98u;
+        p[1] = 0x00u;
+        p[2] = kVerts;
+        p += 3;
+        for (int v = 0; v < Pairs; ++v) {
+            const u32 b6 = __builtin_bswap32(r6);
+            const u32 b7 = __builtin_bswap32(r7);
+            memcpy(p + 0, &b6, 4);
+            memcpy(p + 4, &b6, 4);
+            memcpy(p + 8, &b7, 4);
+            memcpy(p + 12, &b7, 4);
+            p += 16;
+            r6 += kStep;
+            r7 += kStep;
+        }
+        if constexpr (AdvanceR3) r3 += r4;
+    }
+    gxNativeFifoAppend(buf, sizeof(buf));
+    c.r[3] = r3;
+    c.r[4] = r4;
+}
+
+void hle_GridStrip4x10Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC21B4u, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        emitGridStripHot<4, 5, true>(c);
+        return;
+    }
+    f_7FCC21B4_orig(c);
+}
+
+void hle_GridStrip2x6Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC2264u, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        emitGridStripHot<2, 3, true>(c);
+        return;
+    }
+    f_7FCC2264_orig(c);
+}
+
+void hle_GridStrip1x4Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC22E4u, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        emitGridStripHot<1, 2, false>(c);
+        return;
+    }
+    f_7FCC22E4_orig(c);
+}
+
+// RL-NX (Stage113): Shared quantize/emit helpers for QPS terrain strip emitters 0x7FCC3494 and 0x7FCC37DC.
+static inline void st16beLeaf(u8* p, u16 v) {
+    const u16 be = __builtin_bswap16(v);
+    memcpy(p, &be, 2);
+}
+static inline u16 qS16Leaf(float v, float scale) {
+    float f = v * scale;
+    if (!(f >= -32768.0f)) f = -32768.0f;
+    if (f > 32767.0f) f = 32767.0f;
+    return u16(s16(s32(f)));
+}
+static inline u8 qU8Leaf(float v, float scale) {
+    float f = v * scale;
+    if (!(f >= 0.0f)) f = 0.0f;
+    if (f > 255.0f) f = 255.0f;
+    return u8(s32(f));
+}
+static inline u8 qS8Leaf(float v, float scale) {
+    float f = v * scale;
+    if (!(f >= -128.0f)) f = -128.0f;
+    if (f > 127.0f) f = 127.0f;
+    return u8(s8(s32(f)));
+}
+static inline u8* emitTerrainVertRaw(u8* out, u32 x, u32 z, const u8* v4, const u8* c1, u8 blend) {
+    st16beLeaf(out + 0, u16(x));
+    st16beLeaf(out + 2, u16(s16(s32(s8(v4[0])) << 7)));
+    st16beLeaf(out + 4, u16(z));
+    out[6] = c1[0];
+    out[7] = blend;
+    out[8] = v4[1];
+    out[9] = v4[2];
+    out[10] = v4[3];
+    return out + 11;
+}
+static inline u8* emitTerrainVertFull(u8* out, u32 x, u32 z,
+                                      float a0, float a1, float b0, float b1, float c0, float blend) {
+    st16beLeaf(out + 0, u16(x));
+    st16beLeaf(out + 2, qS16Leaf(a0, 128.0f));
+    st16beLeaf(out + 4, u16(z));
+    out[6] = qU8Leaf(c0, 1.0f);
+    out[7] = qU8Leaf(blend, 256.0f);
+    out[8] = qS8Leaf(a1, 1.0f);
+    out[9] = qS8Leaf(b0, 1.0f);
+    out[10] = qS8Leaf(b1, 1.0f);
+    return out + 11;
+}
+
+// RL-NX (Stage113): 0x7FCC3494 — QPS terrain strip emitter (#1 active Core 1 function: 0.871 ms/f + 7.1% gxGatherBurst).
+void hle_TerrainStrip3494Hot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC3494u, c);
+#endif
+    const s32 ctr = s32(c.r[5]) >> 1;
+    if (gxNativeFifoReady() && !RT_WATCHING() && ctr > 0 && ctr <= 128 &&
+        c.gqr[1] == 0x08070804u && c.gqr[2] == 0x07070807u && c.gqr[3] == 0x01040104u &&
+        c.gqr[4] == 0x01060106u && c.gqr[5] == 0x00040004u && c.gqr[6] == 0x10050707u &&
+        c.gqr[7] == 0x00060006u) [[likely]] {
+        const u32 sp = c.r[1];
+        if (inArenaN(sp + 8u, 16u)) [[likely]] {
+            const u8* st = arenaPtr(sp + 8u);
+            const u32 r11 = ld32be(st + 0);
+            const u32 r12 = ld32be(st + 4);
+            const u32 r31 = ld32be(st + 8);
+            const u32 r30 = ld32be(st + 12);
+            u8* w11 = fastWriteSpanLeaf(r11, 16u);
+            const u8* p12 = fastReadSpanLeaf(r12, 16u);
+            u8* w31 = fastWriteSpanLeaf(r31, 16u);
+            u8* w30 = fastWriteSpanLeaf(r30, 16u);
+            if (w11 && p12 && w31 && w30) [[likely]] {
+                u32 r28 = ld32be(w11 + 0);
+                u32 r27 = ld32be(w11 + 4);
+                u32 r26 = ld32be(w11 + 12);
+                u32 r25 = ld32be(w30 + 0);
+                u32 r24 = ld32be(w30 + 4);
+                u32 r23 = ld32be(w30 + 12);
+                u32 r22 = ld32be(w31 + 4);
+                u32 r21 = ld32be(w31 + 12);
+                const u32 r20 = u32(s32(ld32be(p12 + 4)) * 7);
+                const u32 r19 = u32(s32(ld32be(p12 + 12)) * 7);
+                const float f29 = bflt(ld32be(arenaPtr(0x80099234u)));
+                const float f28 = f29 - f29;
+                const u8 blendFull = qU8Leaf(f29, 256.0f);
+                const u8 blendZero = qU8Leaf(f28, 256.0f);
+                u32 r3 = c.r[3], r4 = c.r[4], r6 = c.r[6], r7 = c.r[7], r8 = c.r[8], r9 = c.r[9], r10 = c.r[10];
+                u8 buf[257 * 11];
+                u8* out = buf;
+                bool ok = true;
+
+                auto emitEven = [&]() __attribute__((always_inline)) -> bool {
+                    if (s32(r8) >= 0x08000000) {
+                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        if (!v28 || !c25) [[unlikely]] return false;
+                        out = emitTerrainVertRaw(out, r3, r4, v28, c25, blendZero);
+                    } else if (s32(r8) <= 0) {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        if (!v26 || !c23) [[unlikely]] return false;
+                        out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
+                    } else {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        if (!v26 || !c23 || !v28 || !c25) [[unlikely]] return false;
+                        const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
+                        const float a0 = fmaF(float(s8(v28[0])) - float(s8(v26[0])), t, float(s8(v26[0])));
+                        const float a1 = fmaF(float(s8(v28[1])) - float(s8(v26[1])), t, float(s8(v26[1])));
+                        const float b0 = fmaF(float(s8(v28[2])) - float(s8(v26[2])), t, float(s8(v26[2])));
+                        const float b1 = fmaF(float(s8(v28[3])) - float(s8(v26[3])), t, float(s8(v26[3])));
+                        const float c0 = fmaF(float(c25[0]) - float(c23[0]), t, float(c23[0]));
+                        out = emitTerrainVertFull(out, r3, r4, a0, a1, b0, b1, c0, f29 - t);
+                    }
+                    return true;
+                };
+
+                for (s32 iter = 0; iter < ctr; ++iter) {
+                    if (!emitEven()) { ok = false; break; }
+                    r3 += r6; r8 += r9; r9 += r10;
+                    r26 += 7u; r23 += 1u; r21 -= 1u;
+
+                    if (s32(r8) <= 0) {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        if (!v26 || !c23) [[unlikely]] { ok = false; break; }
+                        out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
+                    } else if (s32(r8) >= 0x08000000) {
+                        if (s32(r7) == 0) {
+                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            if (!v28 || !c25 || !v27 || !c24) [[unlikely]] { ok = false; break; }
+                            const float a0 = float(s8(v28[0])) * 0.5f + float(s8(v27[0])) * 0.5f;
+                            const float a1 = float(s8(v28[1])) * 0.5f + float(s8(v27[1])) * 0.5f;
+                            const float b0 = float(s8(v28[2])) * 0.5f + float(s8(v27[2])) * 0.5f;
+                            const float b1 = float(s8(v28[3])) * 0.5f + float(s8(v27[3])) * 0.5f;
+                            const float c0 = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
+                            out = emitTerrainVertFull(out, r3, r4, a0, a1, b0, b1, c0, f28);
+                        } else if (s32(r7) > 0) {
+                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            if (!v27 || !c24) [[unlikely]] { ok = false; break; }
+                            out = emitTerrainVertRaw(out, r3 + r7, r4, v27, c24, blendZero);
+                        } else {
+                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            if (!v28 || !c25) [[unlikely]] { ok = false; break; }
+                            out = emitTerrainVertRaw(out, r3 + r7, r4, v28, c25, blendZero);
+                        }
+                    } else {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                        const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                        if (!v26 || !c23 || !v28 || !c25 || !v27 || !c24) [[unlikely]] { ok = false; break; }
+                        const float m0 = float(s8(v28[0])) * 0.5f + float(s8(v27[0])) * 0.5f;
+                        const float m1 = float(s8(v28[1])) * 0.5f + float(s8(v27[1])) * 0.5f;
+                        const float m2 = float(s8(v28[2])) * 0.5f + float(s8(v27[2])) * 0.5f;
+                        const float m3 = float(s8(v28[3])) * 0.5f + float(s8(v27[3])) * 0.5f;
+                        const float mc = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
+                        const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
+                        const float a0 = fmaF(m0 - float(s8(v26[0])), t, float(s8(v26[0])));
+                        const float a1 = fmaF(m1 - float(s8(v26[1])), t, float(s8(v26[1])));
+                        const float b0 = fmaF(m2 - float(s8(v26[2])), t, float(s8(v26[2])));
+                        const float b1 = fmaF(m3 - float(s8(v26[3])), t, float(s8(v26[3])));
+                        const float c0 = fmaF(mc - float(c23[0]), t, float(c23[0]));
+                        out = emitTerrainVertFull(out, r3, r4, a0, a1, b0, b1, c0, f29 - t);
+                    }
+                    r3 += r6; r8 += r9; r9 += r10;
+                    r28 = r27; r27 += 7u; r26 += 7u;
+                    r25 += 1u; r24 += 1u; r23 += 1u;
+                    if (--r22 == 0u) r27 -= r20;
+                    if (--r21 == 0u) r26 -= r19;
+                }
+
+                if (ok && emitEven()) [[likely]] {
+                    r26 += 7u; r23 += 1u; r21 -= 1u;
+                    st32be(w11 + 0, r28);
+                    st32be(w11 + 4, r27);
+                    st32be(w11 + 12, r26);
+                    st32be(w30 + 0, r25);
+                    st32be(w30 + 4, r24);
+                    st32be(w30 + 12, r23);
+                    st32be(w31 + 4, r22);
+                    st32be(w31 + 12, r21);
+                    gxNativeFifoAppend(buf, u32(out - buf));
+                    c.r[3] = r3;
+                    return;
+                }
+            }
+        }
+    }
+    f_7FCC3494_orig(c);
+}
+
+// RL-NX (Stage113): 0x7FCC37DC — QPS terrain strip emitter (#4 active Core 1 function: 0.697 ms/f + 4.5% gxGatherBurst).
+void hle_TerrainStrip37DCHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC37DCu, c);
+#endif
+    const s32 ctr = s32(c.r[5]) >> 1;
+    if (gxNativeFifoReady() && !RT_WATCHING() && ctr > 0 && ctr <= 128 &&
+        c.gqr[1] == 0x08070804u && c.gqr[2] == 0x07070807u && c.gqr[3] == 0x01040104u &&
+        c.gqr[4] == 0x01060106u && c.gqr[5] == 0x00040004u && c.gqr[6] == 0x10050707u &&
+        c.gqr[7] == 0x00060006u) [[likely]] {
+        const u32 sp = c.r[1];
+        if (inArenaN(sp + 8u, 16u)) [[likely]] {
+            const u8* st = arenaPtr(sp + 8u);
+            const u32 r11 = ld32be(st + 0);
+            const u32 r12 = ld32be(st + 4);
+            const u32 r30 = ld32be(st + 8);
+            const u32 r29 = ld32be(st + 12);
+            u8* w11 = fastWriteSpanLeaf(r11, 16u);
+            const u8* p12 = fastReadSpanLeaf(r12, 16u);
+            u8* w30 = fastWriteSpanLeaf(r30, 16u);
+            u8* w29 = fastWriteSpanLeaf(r29, 16u);
+            if (w11 && p12 && w30 && w29) [[likely]] {
+                u32 r28 = ld32be(w11 + 0);
+                u32 r27 = ld32be(w11 + 8);
+                u32 r26 = ld32be(w11 + 12);
+                u32 r25 = ld32be(w29 + 0);
+                u32 r24 = ld32be(w29 + 8);
+                u32 r23 = ld32be(w29 + 12);
+                u32 r22 = ld32be(w30 + 0);
+                u32 r21 = ld32be(w30 + 8);
+                u32 r20 = ld32be(w30 + 12);
+                const u32 r19 = u32(s32(ld32be(p12 + 0)) * 7);
+                const u32 r18 = u32(s32(ld32be(p12 + 12)) * 7);
+                const float f29 = bflt(ld32be(arenaPtr(0x80099234u)));
+                const float f28 = f29 - f29;
+                const u8 blendFull = qU8Leaf(f29, 256.0f);
+                const u8 blendZero = qU8Leaf(f28, 256.0f);
+                u32 r3 = c.r[3], r4 = c.r[4], r6 = c.r[6], r7 = c.r[7], r8 = c.r[8], r9 = c.r[9], r10 = c.r[10];
+                u8 buf[257 * 11];
+                u8* out = buf;
+                bool ok = true;
+
+                // mode: 0 = head (r4-r7, v28/c25), 1 = mid (r4, avg), 2 = tail (r4+r7, v27/c24)
+                auto emitVert = [&](int mode) __attribute__((always_inline)) -> bool {
+                    if (s32(r8) <= 0) {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        if (!v26 || !c23) [[unlikely]] return false;
+                        out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
+                    } else if (s32(r8) >= 0x08000000) {
+                        if (mode == 0) {
+                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            if (!v28 || !c25) [[unlikely]] return false;
+                            out = emitTerrainVertRaw(out, r3, r4 - r7, v28, c25, blendZero);
+                        } else if (mode == 2) {
+                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            if (!v27 || !c24) [[unlikely]] return false;
+                            out = emitTerrainVertRaw(out, r3, r4 + r7, v27, c24, blendZero);
+                        } else {
+                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            if (!v28 || !c25 || !v27 || !c24) [[unlikely]] return false;
+                            const float a0 = float(s8(v28[0])) * 0.5f + float(s8(v27[0])) * 0.5f;
+                            const float a1 = float(s8(v28[1])) * 0.5f + float(s8(v27[1])) * 0.5f;
+                            const float b0 = float(s8(v28[2])) * 0.5f + float(s8(v27[2])) * 0.5f;
+                            const float b1 = float(s8(v28[3])) * 0.5f + float(s8(v27[3])) * 0.5f;
+                            const float c0 = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
+                            out = emitTerrainVertFull(out, r3, r4, a0, a1, b0, b1, c0, f28);
+                        }
+                    } else {
+                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
+                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
+                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        const u8* v27 = fastReadSpanLeaf(r27, 4u);
+                        const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                        if (!v26 || !c23 || !v28 || !c25 || !v27 || !c24) [[unlikely]] return false;
+                        const float m0 = float(s8(v28[0])) * 0.5f + float(s8(v27[0])) * 0.5f;
+                        const float m1 = float(s8(v28[1])) * 0.5f + float(s8(v27[1])) * 0.5f;
+                        const float m2 = float(s8(v28[2])) * 0.5f + float(s8(v27[2])) * 0.5f;
+                        const float m3 = float(s8(v28[3])) * 0.5f + float(s8(v27[3])) * 0.5f;
+                        const float mc = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
+                        const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
+                        const float a0 = fmaF(m0 - float(s8(v26[0])), t, float(s8(v26[0])));
+                        const float a1 = fmaF(m1 - float(s8(v26[1])), t, float(s8(v26[1])));
+                        const float b0 = fmaF(m2 - float(s8(v26[2])), t, float(s8(v26[2])));
+                        const float b1 = fmaF(m3 - float(s8(v26[3])), t, float(s8(v26[3])));
+                        const float c0 = fmaF(mc - float(c23[0]), t, float(c23[0]));
+                        out = emitTerrainVertFull(out, r3, r4, a0, a1, b0, b1, c0, f29 - t);
+                    }
+                    return true;
+                };
+
+                for (s32 iter = 0; iter < ctr; ++iter) {
+                    if (!emitVert(iter == 0 ? 0 : 1)) { ok = false; break; }
+                    r3 += r6; r8 += r9; r9 += r10;
+                    r28 += 7u; r26 += 7u; r25 += 1u; r23 += 1u;
+                    if (--r22 == 0u) r28 -= r19;
+                    --r20;
+
+                    if (!emitVert(1)) { ok = false; break; }
+                    r3 += r6; r8 += r9; r9 += r10;
+                    r27 += 7u; r26 += 7u; r24 += 1u; r23 += 1u;
+                    if (--r21 == 0u) r27 -= r19;
+                    if (--r20 == 0u) r26 -= r18;
+                }
+
+                if (ok && emitVert(2)) [[likely]] {
+                    r26 += 7u; r23 += 1u; r20 -= 1u;
+                    st32be(w11 + 0, r28);
+                    st32be(w11 + 8, r27);
+                    st32be(w11 + 12, r26);
+                    st32be(w29 + 0, r25);
+                    st32be(w29 + 8, r24);
+                    st32be(w29 + 12, r23);
+                    st32be(w30 + 0, r22);
+                    st32be(w30 + 8, r21);
+                    st32be(w30 + 12, r20);
+                    gxNativeFifoAppend(buf, u32(out - buf));
+                    c.r[3] = r3;
+                    return;
+                }
+            }
+        }
+    }
+    f_7FCC37DC_orig(c);
+}
+
+// RL-NX (Stage115): 0x7FCC1B8C — Terrain triangle-strip index emitter (19.4% of wrSlow + 3.4% gxGatherBurst).
+void hle_TerrainGrid1B8CHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCC1B8Cu, c);
+#endif
+    if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
+        const u32 sp = c.r[1];
+        const u8* pObj = fastReadSpanLeaf(c.r[3] + 0x44u, 2u);
+        const u8* pStep = fastReadSpanLeaf(0x7FDF5E60u + 0x20u, 4u);
+        if (pObj && pStep && inArenaN(sp - 0x48u, 0x50u)) [[likely]] {
+            const u32 shift = c.r[4];
+            const u32 objVal = u32((u16(pObj[0]) << 8) | pObj[1]);
+            const u32 r7 = (shift & 0x20u) ? ((s32(objVal) < 0) ? ~0u : 0u) : u32(s32(objVal) >> (shift & 0x1Fu));
+            const u32 r23 = ((r7 + 1u) << 1) & 0xFFFFFFFEu;
+            const u32 stepRaw = ld32be(pStep);
+            const u32 r24 = (shift & 0x20u) ? 0u : (stepRaw << (shift & 0x1Fu));
+            if (s32(r24) > 0 && (0x80u / r24) < 255u) [[likely]] {
+                const u32 savedLr = c.lr;
+                const u32 frameSp = sp - 0x48u;
+                const u32 r28 = (c.r[5] << 7) & 0xFFFFFF80u;
+                const u32 r27 = r28 + 0x80u;
+                u32 r25 = (c.r[6] << 7) & 0xFFFFFF80u;
+                const u32 r26 = r25 + 0x80u;
+                u32 r30 = c.r[7];
+                const u32 r31 = c.r[8];
+                st32be(arenaPtr(sp + 4u), savedLr);
+                st32be(arenaPtr(frameSp), sp);
+                c.r[1] = frameSp;
+                c.r[3] = 0u;
+                c.lr = 0x7FCC1BE0u;
+                f_80037BB4(c);
+                u32 lastR3 = c.r[3], lastR4 = c.r[4];
+                u8 buf[256 * 12];
+                while (s32(r25) < s32(r26)) {
+                    c.r[3] = 0x98u;
+                    c.r[4] = 0u;
+                    c.r[5] = r23 & 0xFFFFu;
+                    c.lr = 0x7FCC1C04u;
+                    f_80033130(c);
+                    u32 r3 = r30 & 0xFFFFu;
+                    u32 r4 = r3 + r31;
+                    u32 r0 = r28;
+                    u8* out = buf;
+                    while (s32(r0) <= s32(r27)) {
+                        const u16 b3 = __builtin_bswap16(u16(r3));
+                        const u16 b4 = __builtin_bswap16(u16(r4));
+                        memcpy(out + 0, &b3, 2);
+                        memcpy(out + 2, &b3, 2);
+                        memcpy(out + 4, &b3, 2);
+                        memcpy(out + 6, &b4, 2);
+                        memcpy(out + 8, &b4, 2);
+                        memcpy(out + 10, &b4, 2);
+                        out += 12;
+                        r0 += r24;
+                        r3 += 1u;
+                        r4 += 1u;
+                    }
+                    if (out != buf) gxNativeFifoAppend(buf, u32(out - buf));
+                    lastR3 = r3;
+                    lastR4 = r4;
+                    r25 += r24;
+                    r30 += r31;
+                }
+                c.r[1] = sp;
+                c.lr = savedLr;
+                c.r[3] = lastR3;
+                c.r[4] = lastR4;
+                return;
+            }
+        }
+    }
+    f_7FCC1B8C_orig(c);
+}
+
+// RL-NX (Stage116): 0x7FCBED90 — 100%-leaf 2D terrain shadow/lightmap RLE decoder + 3x3 filter (0.500 ms/f).
+void hle_TerrainShadowFilterHot(Ctx& c) {
+#if defined(RL_NX_ORACLE)
+    oracleProbe(0x7FCBED90u, c);
+#endif
+    const u32 sp = c.r[1];
+    if (!g_trace && !RT_WATCHING() && inArenaN(sp + 8u, 12u)) [[likely]] {
+        const u8* st = arenaPtr(sp + 8u);
+        const u32 sA0 = ld32be(st + 0);
+        const u32 sA4 = ld32be(st + 4);
+        const u32 sA8 = ld32be(st + 8);
+        const u8* g0 = fastReadSpanLeaf(0x7FDF5E60u + 0x80u, 4u);
+        const u8* g1 = fastReadSpanLeaf(0x7FDF5E60u + 0x368u, 8u);
+        if (g0 && g1) [[likely]] {
+            const u32 tableArr = ld32be(g0);
+            const u32 r5 = ld32be(g1 + 0);
+            const u32 r22 = ld32be(g1 + 4);
+            const u32 r23 = r5 + 1u;
+            const u32 r24 = 0xFFu - r22;
+            u32 r3 = c.r[3];
+            const u32 r4 = c.r[4];
+            u32 s30 = c.r[5] - 1u;
+            const u32 r6 = c.r[6];
+            u32 r7 = c.r[7];
+            const u32 r8 = c.r[8];
+            const u32 r9 = c.r[9];
+            const u32 r10 = c.r[10];
+            const u32 r15 = 1u - r6;
+            const u32 s48 = u32(s32(r15) * s32(r6));
+            const u32 s4C = sA0 - 2u;
+
+            auto rd8Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+                if (const u8* p = fastReadSpanLeaf(a, 1u)) [[likely]] return p[0];
+                return rd8(memBase(), a);
+            };
+            auto rd16Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+                if (const u8* p = fastReadSpanLeaf(a, 2u)) [[likely]] {
+                    u16 v; memcpy(&v, p, 2); return __builtin_bswap16(v);
+                }
+                return rd16(memBase(), a);
+            };
+            auto rd32Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+                if (const u8* p = fastReadSpanLeaf(a, 4u)) [[likely]] return ld32be(p);
+                return rd32(memBase(), a);
+            };
+            auto wr8Fast = [](u32 a, u32 v) __attribute__((always_inline)) {
+                if (u8* p = fastWriteSpanLeaf(a, 1u)) [[likely]] { p[0] = u8(v); return; }
+                wr8(memBase(), a, v);
+            };
+            auto decodeRow = [&](u32 rowPtr, u32 tbl, u32 col) __attribute__((always_inline)) -> u32 {
+                const u8* rp = fastReadSpanLeaf(rowPtr + 4u, 3u);
+                u32 val = rp ? rp[0] : rd8Fast(rowPtr + 4u);
+                const s32 cnt = rp ? s32(s8(rp[1])) : s32(s8(rd8Fast(rowPtr + 5u)));
+                if (cnt > 0) {
+                    const u32 extra = rp ? rp[2] : rd8Fast(rowPtr + 6u);
+                    const u32 off = rd16Fast(tbl + ((col << 1) & 0xFFFFFFFEu)) + extra;
+                    u32 ptr = tbl + off;
+                    const u8* runPtr = fastReadSpanLeaf(ptr, u32(cnt));
+                    if (runPtr) [[likely]] {
+                        for (s32 k = 0; k < cnt; ++k) {
+                            const u32 b = runPtr[k];
+                            if (s32(b) > s32(r5)) {
+                                if (r23 == b) val = (val == 0u) ? r22 : r24;
+                                break;
+                            }
+                            val ^= 0xFFu;
+                        }
+                    } else {
+                        for (s32 k = 0; k < cnt; ++k) {
+                            const u32 b = rd8Fast(ptr++);
+                            if (s32(b) > s32(r5)) {
+                                if (r23 == b) val = (val == 0u) ? r22 : r24;
+                                break;
+                            }
+                            val ^= 0xFFu;
+                        }
+                    }
+                }
+                return val;
+            };
+
+            u32 r18 = rd32Fast(tableArr + u32((s32(sA4 - r8) >> 7) << 2));
+            u32 r19 = rd32Fast(tableArr + u32((s32(sA4) >> 7) << 2));
+            const u32 step0 = (s30 == 0u) ? s48 : r6;
+            u32 s3C = r3 + u32(s32(step0) * 7);
+            s30 -= 1u;
+            const u32 step1 = (s30 == 0u) ? s48 : r6;
+            u32 s38 = s3C + u32(s32(step1) * 7);
+            u32 s40 = sA4;
+            u32 r16 = c.r[16], r20 = c.r[20];
+
+            while (s32(s40) <= s32(sA8)) {
+                const u32 r21 = r18;
+                r18 = r19;
+                r19 = rd32Fast(tableArr + u32((s32(s40 + r8) >> 7) << 2));
+                u32 r28 = s3C, r29 = s38;
+                u32 s44 = 0u, r25 = r4, r14 = r10;
+                while (s32(s44) < s32(sA0)) {
+                    const u32 spanStart = rd32Fast(r14);
+                    const u32 spanEnd = rd32Fast(r14 + 4u) + 1u;
+                    u32 r26 = ((spanStart << 7) & 0xFFFFFF80u) - r8;
+                    const u32 r17 = ((spanEnd << 7) & 0xFFFFFF80u) + r8;
+                    while (s32(r26) <= s32(r17)) {
+                        const s32 v5 = s32(s16(rd16Fast(r3 + 5u)));
+                        u32 r0;
+                        if (v5 < 0) {
+                            r0 = u32(-v5);
+                        } else {
+                            const u32 col = u32(s32(r26) >> 7);
+                            const u32 v0 = decodeRow(r3, r21, col);
+                            const u32 v1 = decodeRow(r28, r18, col);
+                            const u32 v2 = decodeRow(r29, r19, col);
+                            r0 = v0 + ((v1 << 1) & 0xFFFFFFFEu) + v2;
+                        }
+                        const u32 outByte = u32(s32(r16 + ((r20 << 1) & 0xFFFFFFFEu) + r0) >> 4) & 0xFFu;
+                        wr8Fast(r7++, outByte);
+                        r16 = r20;
+                        r20 = r0;
+                        r25 -= 1u;
+                        const u32 adv = (r25 == 0u) ? r15 : 1u;
+                        const u32 adv7 = u32(s32(adv) * 7);
+                        r3 += adv7;
+                        r28 += adv7;
+                        r29 += adv7;
+                        r26 += r8;
+                    }
+                    if (s32(s44) < s32(s4C)) {
+                        if (s32(r25) <= 0) r25 += r6;
+                        const u32 gap = rd32Fast(r14 + 8u) - rd32Fast(r14 + 4u) - 1u;
+                        const u32 gsh = (gap << 7) & 0xFFFFFF80u;
+                        const u32 sh = (r9 & 0x20u) ? ((s32(gsh) < 0) ? ~0u : 0u) : u32(s32(gsh) >> (r9 & 0x1Fu));
+                        u32 skip = sh - 3u;
+                        r25 -= skip;
+                        if (s32(r25) <= 0) skip -= r6;
+                        const u32 skip7 = u32(s32(skip) * 7);
+                        r3 += skip7;
+                        r28 += skip7;
+                        r29 += skip7;
+                    }
+                    r14 += 8u;
+                    s44 += 2u;
+                }
+                s30 -= 1u;
+                r3 = s3C;
+                s3C = s38;
+                const u32 rStep = (s30 == 0u) ? s48 : r6;
+                s38 += u32(s32(rStep) * 7);
+                s40 += r8;
+            }
+            c.r[3] = r3;
+            return;
+        }
+    }
+    f_7FCBED90_orig(c);
+}
+#endif
 
 #if defined(RL_NX_ORACLE)
 bool hotCullingFixtureActive=false;

@@ -87,32 +87,58 @@ void enqueue(QueueItem item) {
 }
 } // namespace
 
-BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity) {}
+BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity), m_ring(capacity) {}
 
 bool BoundedQueue::push(QueueItem item) {
   ZoneScoped;
   std::unique_lock lock{m_mutex};
-  m_notFull.wait(lock, [&] { return m_closed || m_items.size() < m_capacity; });
+  if (!m_closed && m_count >= m_capacity) {
+    m_producerWaiters.fetch_add(1, std::memory_order_relaxed);
+    m_notFull.wait(lock, [&] { return m_closed || m_count < m_capacity; });
+    m_producerWaiters.fetch_sub(1, std::memory_order_relaxed);
+  }
   if (m_closed) {
     return false;
   }
-  m_items.emplace_back(std::move(item));
+  m_ring[m_tail] = std::move(item);
+  if (++m_tail == m_capacity) m_tail = 0;
+  ++m_count;
+  m_sizeAtomic.store(m_count, std::memory_order_release);
+  const bool wakeConsumer = m_consumerWaiting.load(std::memory_order_relaxed);
   lock.unlock();
-  m_notEmpty.notify_one();
+  if (wakeConsumer) {
+    m_notEmpty.notify_one();
+  }
   return true;
 }
 
 std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
-  std::unique_lock lock{m_mutex};
-  m_notEmpty.wait_for(lock, timeout, [&] { return m_closed || !m_items.empty(); });
-  closed = m_closed && m_items.empty();
-  if (m_items.empty()) {
+  // RL-NX (Stage121): Lock-free fast-exit for zero-timeout polls (worker_main helper check).
+  if (timeout.count() == 0 && m_sizeAtomic.load(std::memory_order_acquire) == 0 &&
+      !m_closedAtomic.load(std::memory_order_acquire)) {
+    closed = false;
     return std::nullopt;
   }
-  auto item = std::move(m_items.front());
-  m_items.pop_front();
+  std::unique_lock lock{m_mutex};
+  if (m_count == 0 && !m_closed && timeout.count() > 0) {
+    m_consumerWaiting.store(true, std::memory_order_relaxed);
+    m_notEmpty.wait_for(lock, timeout, [&] { return m_closed || m_count > 0; });
+    m_consumerWaiting.store(false, std::memory_order_relaxed);
+  }
+  closed = m_closed && m_count == 0;
+  if (m_count == 0) {
+    return std::nullopt;
+  }
+  auto item = std::move(m_ring[m_head]);
+  m_ring[m_head] = {};
+  if (++m_head == m_capacity) m_head = 0;
+  --m_count;
+  m_sizeAtomic.store(m_count, std::memory_order_release);
+  const bool wakeProducer = m_producerWaiters.load(std::memory_order_relaxed) != 0;
   lock.unlock();
-  m_notFull.notify_one();
+  if (wakeProducer) {
+    m_notFull.notify_one();
+  }
   return item;
 }
 
@@ -120,6 +146,7 @@ void BoundedQueue::close() {
   {
     std::lock_guard lock{m_mutex};
     m_closed = true;
+    m_closedAtomic.store(true, std::memory_order_release);
   }
   m_notEmpty.notify_all();
   m_notFull.notify_all();
@@ -128,15 +155,19 @@ void BoundedQueue::close() {
 void BoundedQueue::reset() {
   {
     std::lock_guard lock{m_mutex};
-    m_items.clear();
+    for (auto& slot : m_ring) slot = {};
+    m_head = 0;
+    m_tail = 0;
+    m_count = 0;
+    m_sizeAtomic.store(0, std::memory_order_release);
     m_closed = false;
+    m_closedAtomic.store(false, std::memory_order_release);
   }
   m_notFull.notify_all();
 }
 
 size_t BoundedQueue::size() const {
-  std::lock_guard lock{m_mutex};
-  return m_items.size();
+  return m_sizeAtomic.load(std::memory_order_acquire);
 }
 
 FrameSlotPool::FrameSlotPool(size_t slotCount) : m_freeSlots(slotCount, true) {}

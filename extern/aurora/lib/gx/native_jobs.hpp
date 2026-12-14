@@ -8,16 +8,39 @@
 #include <span>
 #include <type_traits>
 namespace aurora::gx::fifo {
+// RL-NX (Stage106): Inline native queue state eliminates ~100k cross-TU calls/frame on Core 2 gx_bridge.
+namespace detail {
+extern uint8_t* sBufferData;
+extern uint32_t sBufferSize;
+extern uint32_t sBufferCapacity;
+extern bool sNativeQueueFast;
+extern uint32_t sNextPublishOffset;
+extern uint64_t sNativeQueued;
+extern thread_local bool sNativeOwner;
+} // namespace detail
+void publish() noexcept;
+uint8_t* reserve_native_slow(uint32_t size);
+
 // RL-NX: Captures are copied values; variable vertex/XF/debug payloads are owned until completion.
 struct NativeJob {
   void (*run)(const uint8_t*,const uint8_t*,const uint8_t*);
   uint32_t bytes, captureBytes, firstBytes, secondBytes;
 };
 static_assert(sizeof(NativeJob)==24);
-bool native_queue_enabled() noexcept;
-bool native_owner() noexcept;
-uint8_t* reserve_native(uint32_t);
-void commit_native() noexcept;
+inline bool native_queue_enabled() noexcept { return detail::sNativeQueueFast && !detail::sNativeOwner; }
+inline bool native_owner() noexcept { return detail::sNativeOwner; }
+inline uint8_t* reserve_native(uint32_t size) {
+  const uint32_t offset = detail::sBufferSize;
+  if (uint64_t(offset) + size <= 8u * 1024u * 1024u && size <= detail::sBufferCapacity - offset) [[likely]] {
+    detail::sBufferSize = offset + size;
+    return detail::sBufferData + offset;
+  }
+  return reserve_native_slow(size);
+}
+inline void commit_native() noexcept {
+  ++detail::sNativeQueued;
+  if (detail::sBufferSize >= detail::sNextPublishOffset) [[unlikely]] publish();
+}
 template<class F> void submit_native(F fn,std::span<const uint8_t> first={},std::span<const uint8_t> second={}) {
   static_assert(std::is_trivially_copyable_v<F>);
   if(!native_queue_enabled()){fn(first.data(),second.data());return;}

@@ -177,6 +177,7 @@ void NativeSceneRuntime::frame_end() noexcept {
   m_lastDraw.reset();
   m_lastViewTargetWidth = 0;
   m_lastMatCompBindGen = 0;
+  m_lastLightsGen = 0;
   m_lastDrawLineMode = 0xFF;
 }
 
@@ -193,6 +194,7 @@ void NativeSceneRuntime::shutdown() noexcept {
   m_lastDraw.reset();
   m_lastViewTargetWidth = 0;
   m_lastMatCompBindGen = 0;
+  m_lastLightsGen = 0;
   m_lastDrawLineMode = 0xFF;
   m_geomCache.clear();
   m_matCache.clear();
@@ -203,12 +205,28 @@ void NativeSceneRuntime::shutdown() noexcept {
 std::shared_ptr<const GeometryVersion> NativeSceneRuntime::acquire_mesh_geometry(
     const rlnx::gxmesh::Mesh& mesh, const GXState& state,
     std::array<u32, MaxIndexAttr>& outArrayOffsets) noexcept {
+  // RL-NX (Stage118): Probe m_geomCache BEFORE XXH3 hashing so known-mutable meshes bail in O(1) with zero hashing.
+  const size_t geomSetBase = ((reinterpret_cast<uintptr_t>(&mesh) * 11400714819323198485ull) >> 56) * 4u;
+  GeomCacheEntry* cachedEntry = nullptr;
+  for (size_t w = 0; w < 4u; ++w) {
+    auto& e = m_geomCache[geomSetBase + w];
+    if (e.meshPtr == &mesh && e.key == mesh.key) {
+      if (e.mutableArrays) {
+        e.lastUsed = ++m_clock;
+        return {};
+      }
+      cachedEntry = &e;
+      break;
+    }
+  }
+
   outArrayOffsets.fill(0);
   std::array<u32, MaxIndexAttr> arraySizes{};
   u32 totalArrayBytes = 0;
-  uint64_t arrayHash = 0x9e3779b97f4a7c15ull;
+  uint64_t arrayHashLo = 0x9e3779b97f4a7c15ull;
+  uint64_t arrayHashHi = 0xc2b2ae3d27d4eb4full;
 
-  // RL-NX (Stage88): Compute packed layout and content fingerprint for all active indexed arrays.
+  // RL-NX (Stage88/Stage118): Compute packed layout and 128-bit XXH3 content fingerprint for active indexed arrays.
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) continue;
     const auto& arr = state.arrays[i];
@@ -221,54 +239,28 @@ std::shared_ptr<const GeometryVersion> NativeSceneRuntime::acquire_mesh_geometry
     outArrayOffsets[slot] = totalArrayBytes;
     arraySizes[slot] = arr.size;
     totalArrayBytes += padded;
-    const uint64_t h = XXH3_64bits(arr.data, arr.size);
-    arrayHash ^= h + 0x9e3779b97f4a7c15ull + (arrayHash << 6) + (arrayHash >> 2) +
-                 (uint64_t(slot) << 40) + (uint64_t(arr.size) << 8) + uint64_t(arr.stride);
+    const XXH128_hash_t h128 = XXH3_128bits(arr.data, arr.size);
+    const uint64_t meta = (uint64_t(slot) << 40) + (uint64_t(arr.size) << 8) + uint64_t(arr.stride);
+    arrayHashLo ^= h128.low64 + 0x9e3779b97f4a7c15ull + (arrayHashLo << 6) + (arrayHashLo >> 2) + meta;
+    arrayHashHi ^= h128.high64 + 0xc2b2ae3d27d4eb4full + (arrayHashHi << 6) + (arrayHashHi >> 2) + meta;
   }
 
-  // RL-NX (Stage91/95): O(1) 4-way set-associative geometry cache probe + mutable-array rejection.
-  const size_t geomSetBase = ((reinterpret_cast<uintptr_t>(&mesh) * 11400714819323198485ull) >> 56) * 4u;
-  for (size_t w = 0; w < 4u; ++w) {
-    auto& e = m_geomCache[geomSetBase + w];
-    if (e.meshPtr == &mesh && e.key == mesh.key) {
-      if (e.mutableArrays) {
-        e.lastUsed = ++m_clock;
-        return {};
-      }
-      if (e.version && e.vertexCount == mesh.vertexCount && e.indexCount == mesh.indexCount &&
-          e.arrayBytes == totalArrayBytes && e.arrayHash == arrayHash &&
-          e.arrayOffsets == outArrayOffsets && e.arraySizes == arraySizes) {
-        // RL-NX (Stage88): Exact byte verification catches mutable/skinned arrays with zero false hits.
-        bool arraysExact = true;
-        if (totalArrayBytes > 0) {
-          const auto& stored = e.version->source().arrays;
-          if (stored.size() < totalArrayBytes) {
-            arraysExact = false;
-          } else {
-            for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-              const u32 slot = u32(i - GX_VA_POS);
-              if (arraySizes[slot] == 0) continue;
-              if (std::memcmp(stored.data() + outArrayOffsets[slot], state.arrays[i].data,
-                              arraySizes[slot]) != 0) {
-                arraysExact = false;
-                break;
-              }
-            }
-          }
-        }
-        if (arraysExact) {
-          e.lastUsed = ++m_clock;
-          sSceneCounters[2].fetch_add(1, std::memory_order_relaxed);
-          return e.version;
-        }
-      }
-      if (totalArrayBytes > 0) {
-        // RL-NX (Stage95): Indexed array data mutated for this mesh; keep it off immutable GeometryStore.
-        e.version.reset();
-        e.mutableArrays = true;
-        e.lastUsed = ++m_clock;
-        return {};
-      }
+  // RL-NX (Stage91/95/118): O(1) 128-bit hash verification replaces redundant 2nd-pass full-buffer memcmp.
+  if (cachedEntry) {
+    auto& e = *cachedEntry;
+    if (e.version && e.vertexCount == mesh.vertexCount && e.indexCount == mesh.indexCount &&
+        e.arrayBytes == totalArrayBytes && e.arrayHashLo == arrayHashLo && e.arrayHashHi == arrayHashHi &&
+        e.arrayOffsets == outArrayOffsets && e.arraySizes == arraySizes) {
+      e.lastUsed = ++m_clock;
+      sSceneCounters[2].fetch_add(1, std::memory_order_relaxed);
+      return e.version;
+    }
+    if (totalArrayBytes > 0) {
+      // RL-NX (Stage95): Indexed array data mutated for this mesh; keep it off immutable GeometryStore.
+      e.version.reset();
+      e.mutableArrays = true;
+      e.lastUsed = ++m_clock;
+      return {};
     }
   }
 
@@ -310,7 +302,7 @@ std::shared_ptr<const GeometryVersion> NativeSceneRuntime::acquire_mesh_geometry
   sSceneCounters[3].fetch_add(1, std::memory_order_relaxed);
 
   GeomCacheEntry entry{&mesh, mesh.key, mesh.vertexCount, mesh.indexCount, totalArrayBytes,
-                       arrayHash, outArrayOffsets, arraySizes,
+                       arrayHashLo, arrayHashHi, outArrayOffsets, arraySizes,
                        res.version->source().identity, res.version, ++m_clock, false};
   size_t victim = geomSetBase;
   for (size_t w = 0; w < 4u; ++w) {
@@ -446,8 +438,10 @@ bool NativeSceneRuntime::freeze_components_dedup(const GXState& state, const Sha
       std::memcmp(&m_lastDraw->value.plane, &state.zFreezePlane, sizeof(state.zFreezePlane)) == 0 &&
       std::memcmp(m_lastDraw->value.nbt.data(), state.nbtCache.data(), sizeof(state.nbtCache)) == 0;
 
+  // RL-NX (Stage118): Fast-path O(1) lightsGen check avoids 640B memcmp on every draw.
   bool lightSame = m_lastLight &&
-                   std::memcmp(m_lastLight->value.lights.data(), state.lights.data(), sizeof(state.lights)) == 0;
+                   ((state.lightsGen != 0 && m_lastLightsGen == state.lightsGen) ||
+                    std::memcmp(m_lastLight->value.lights.data(), state.lights.data(), sizeof(state.lights)) == 0);
   if (lightSame) {
     for (u32 i = 0; i < 4; ++i) {
       if (m_lastLight->value.masks[i] != u32(state.colorChannelState[i].lightMask.to_ulong())) {
@@ -535,6 +529,7 @@ bool NativeSceneRuntime::freeze_components_dedup(const GXState& state, const Sha
     auto v = freeze_component(nextId(), std::move(lc), m_componentBudget);
     if (!v) return false;
     m_lastLight = std::move(v);
+    m_lastLightsGen = state.lightsGen;
   }
 
   if (!drawSame && config.lineMode == 0) {

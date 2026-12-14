@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable> // RL-NX (Stage121): dedicated CVs replace libstdc++ global atomic::wait mutex table.
 #include <cstring>
 #include <deque>       // RL-NX (Stage 7): frame boundaries
 #include <functional>  // RL-NX (Stage 7)
@@ -37,9 +38,18 @@ bool sInDisplayList = false;
 uint8_t* sDlBuffer = nullptr;
 uint32_t sDlSize = 0;
 uint32_t sDlWritePos = 0;
+// RL-NX (Stage106): Exported to native_jobs.hpp for inline native_queue_enabled/reserve_native/commit_native.
+bool sNativeQueueFast = false;
+uint32_t sNextPublishOffset = 16u * 1024u;
+uint64_t sNativeQueued = 0;
+thread_local bool sNativeOwner = false;
 } // namespace detail
 
 namespace {
+using detail::sNativeQueueFast;
+using detail::sNextPublishOffset;
+using detail::sNativeQueued;
+using detail::sNativeOwner;
 constexpr Module Log{"aurora::gx::fifo"};
 ProcessingMode sProcessingMode = ProcessingMode::Thread;
 // Draws handed to the worker at once: waking it is a system call, too costly for every draw
@@ -47,11 +57,7 @@ ProcessingMode sProcessingMode = ProcessingMode::Thread;
 constexpr uint32_t kDrawBatchSize = 16;
 
 bool sFrameActive = false;
-bool sNativeQueueFast = false; // RL-NX (Stage99B): cached rlnxGxScheduledActive() && Thread mode.
-uint32_t sNextPublishOffset = 16u * 1024u; // RL-NX (Stage99B): avoids atomic sPublished load in commit_native().
-uint64_t sNativeQueued=0; // RL-NX: Stage73 sole producer.
 std::atomic<uint64_t> sNativePublished{0},sNativeExecuted{0},sNativeBytes{0},sNativeBackpressure{0};
-thread_local bool sNativeOwner=false; // RL-NX: Stage73 consumer identity, including frame callbacks.
 uint32_t sPendingDraws = 0;
 std::atomic<uint64_t> sPublished{0};
 std::atomic<uint64_t> sProcessed{0};
@@ -94,6 +100,12 @@ const uint8_t* sProcessingData = nullptr; // guarded by sBufferMutex
 uint8_t* sRetiredData = nullptr;          // guarded by sBufferMutex
 std::atomic<uint64_t> sBoundariesQueued{0};
 std::atomic<uint64_t> sBoundariesDone{0};
+// RL-NX (Stage121): Dedicated mutex/CV pairs avoid libstdc++'s small global __waitable_state mutex table.
+std::mutex sWakeMutex;
+std::condition_variable sWakeCv;
+std::mutex sDoneMutex;
+std::condition_variable sDoneCv;
+std::atomic<uint32_t> sBoundaryWaiters{0};
 
 void dispatch_draw_done() noexcept {
   if (const auto callback = sDrawDoneCallback.load(std::memory_order_acquire); callback != nullptr) {
@@ -103,8 +115,9 @@ void dispatch_draw_done() noexcept {
 
 void wake_worker() noexcept {
   sWorkerWake.fetch_add(1, std::memory_order_seq_cst);
-  if (sWorkerSleeping.load(std::memory_order_seq_cst)) { // RL-NX (Stage 7)
-    sWorkerWake.notify_all();
+  if (sWorkerSleeping.load(std::memory_order_seq_cst)) { // RL-NX (Stage 7/121)
+    { std::lock_guard lk{sWakeMutex}; }
+    sWakeCv.notify_all();
   }
 }
 
@@ -176,8 +189,9 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
     if (boundary) {
       boundary();
       sBoundariesDone.fetch_add(1, std::memory_order_seq_cst);
-      if (threaded) {
-        sBoundariesDone.notify_all();
+      if (threaded && sBoundaryWaiters.load(std::memory_order_seq_cst) != 0) { // RL-NX (Stage121)
+        { std::lock_guard lk{sDoneMutex}; }
+        sDoneCv.notify_all();
       }
       continue;
     }
@@ -189,8 +203,9 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
     }
     processed += result.bytesProcessed;
     sProcessed.store(processed, order == std::memory_order_relaxed ? order : std::memory_order_seq_cst);
-    if (threaded && sProcessedWaiters.load(std::memory_order_seq_cst) != 0) { // RL-NX (Stage 7)
-      sProcessed.notify_all();
+    if (threaded && sProcessedWaiters.load(std::memory_order_seq_cst) != 0) { // RL-NX (Stage 7/121)
+      { std::lock_guard lk{sDoneMutex}; }
+      sDoneCv.notify_all();
     }
   }
 }
@@ -200,21 +215,23 @@ bool boundaries_pending() noexcept {
   return sBoundariesDone.load(std::memory_order_acquire) != sBoundariesQueued.load(std::memory_order_relaxed);
 }
 
-// RL-NX (Stage 7): waits until every queued frame boundary has run (the previous frame is recorded and submitted).
+// RL-NX (Stage 7/121): waits until every queued frame boundary has run (the previous frame is recorded and submitted).
 void wait_boundaries() noexcept {
   const uint64_t queued = sBoundariesQueued.load(std::memory_order_relaxed);
-  uint64_t done = sBoundariesDone.load(std::memory_order_acquire);
-  while (done != queued) {
-    sBoundariesDone.wait(done, std::memory_order_acquire);
-    done = sBoundariesDone.load(std::memory_order_acquire);
-  }
+  if (sBoundariesDone.load(std::memory_order_acquire) == queued) return;
+  sBoundaryWaiters.fetch_add(1, std::memory_order_seq_cst);
+  std::unique_lock lk{sDoneMutex};
+  sDoneCv.wait(lk, [queued] { return sBoundariesDone.load(std::memory_order_acquire) == queued; });
+  lk.unlock();
+  sBoundaryWaiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void worker_main(std::stop_token token) noexcept {
   sNativeOwner=rlnxGxScheduledActive(); // RL-NX: Stage73 callback-safe consumer identity.
   std::stop_callback wakeOnStop{token, [] {
                                   sWorkerWake.fetch_add(1, std::memory_order_seq_cst);
-                                  sWorkerWake.notify_all();
+                                  { std::lock_guard lk{sWakeMutex}; }
+                                  sWakeCv.notify_all();
                                 }};
   while (true) {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
@@ -228,11 +245,16 @@ void worker_main(std::stop_token token) noexcept {
     if (token.stop_requested()) {
       break;
     }
-    // RL-NX (Stage 7): announce the sleep, then check once more for work published meanwhile (sWorkerSleeping)
+    // RL-NX (Stage 7/121): announce the sleep, then check once more for work published meanwhile (sWorkerSleeping)
     sWorkerSleeping.store(true, std::memory_order_seq_cst);
     if (sPublished.load(std::memory_order_seq_cst) == sProcessed.load(std::memory_order_relaxed) &&
         !boundaries_pending() && !token.stop_requested()) {
-      sWorkerWake.wait(event, std::memory_order_acquire);
+      std::unique_lock lk{sWakeMutex};
+      sWakeCv.wait(lk, [event, &token] {
+        return sWorkerWake.load(std::memory_order_acquire) != event ||
+               sPublished.load(std::memory_order_acquire) != sProcessed.load(std::memory_order_relaxed) ||
+               boundaries_pending() || token.stop_requested();
+      });
     }
     sWorkerSleeping.store(false, std::memory_order_relaxed);
   }
@@ -460,9 +482,8 @@ static void grow_arena(const void* data, uint32_t length) {
 
 // RL-NX: Stage73 only typed producers can reserve the native preparation arena.
 void write_data_grow(const void* data,uint32_t length){if(native::active())native::violation(false);grow_arena(data,length);}
-bool native_owner() noexcept{return sNativeOwner;}
-bool native_queue_enabled() noexcept{return sNativeQueueFast&&!sNativeOwner;} // RL-NX (Stage99B).
-uint8_t* reserve_native(uint32_t size){
+// RL-NX (Stage106): Slow path for inline reserve_native() in native_jobs.hpp.
+uint8_t* reserve_native_slow(uint32_t size){
   AURORA_ASSERT(native_queue_enabled()&&size<=8u*1024u*1024u,"invalid native reservation");
   // RL-NX: bounded backpressure, including partial frames, before consuming excessive memory.
   if(uint64_t(detail::sBufferSize)+size>8u*1024u*1024u)[[unlikely]]{sNativeBackpressure.fetch_add(1,std::memory_order_relaxed);drain();}
@@ -470,7 +491,6 @@ uint8_t* reserve_native(uint32_t size){
   if(size>detail::sBufferCapacity-offset)[[unlikely]]grow_arena(nullptr,size);else detail::sBufferSize+=size;
   return detail::sBufferData+offset;
 }
-void commit_native() noexcept{++sNativeQueued;if(detail::sBufferSize>=sNextPublishOffset)[[unlikely]]publish();} // RL-NX (Stage99B).
 void publish() noexcept {
   if(rlnxGxScheduledActive()&&!sNativeOwner)native::flush_pending(); // RL-NX: Stage73 immutable BP prefix.
   if(native::active()&&!rlnxGxScheduledActive()){AURORA_ASSERT(detail::sBufferSize==0,"native output FIFO must stay empty");return;} // RL-NX: Stage71 no publication layer.
@@ -568,14 +588,14 @@ void drain() {
     sPublished.store(target, std::memory_order_seq_cst);
     wake_worker();
 
-    // RL-NX (Stage 7): registered as a waiter so the FIFO thread notifies (sProcessedWaiters)
-    sProcessedWaiters.fetch_add(1, std::memory_order_seq_cst);
-    uint64_t processed = sProcessed.load(std::memory_order_seq_cst);
-    while (processed < target) {
-      sProcessed.wait(processed, std::memory_order_acquire);
-      processed = sProcessed.load(std::memory_order_acquire);
+    // RL-NX (Stage 7/121): registered as a waiter so the FIFO thread notifies via dedicated sDoneCv.
+    if (sProcessed.load(std::memory_order_acquire) < target) {
+      sProcessedWaiters.fetch_add(1, std::memory_order_seq_cst);
+      std::unique_lock lk{sDoneMutex};
+      sDoneCv.wait(lk, [target] { return sProcessed.load(std::memory_order_acquire) >= target; });
+      lk.unlock();
+      sProcessedWaiters.fetch_sub(1, std::memory_order_relaxed);
     }
-    sProcessedWaiters.fetch_sub(1, std::memory_order_relaxed);
     wait_boundaries();
     break;
   }

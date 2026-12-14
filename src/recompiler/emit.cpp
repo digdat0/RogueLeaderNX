@@ -317,6 +317,7 @@ std::string withBase(const std::string& s) {
                                                      s.compare(r, 6, "(r1 + ") == 0);
                     o.append(a);
                     if (stk) o += 'S';  // RL-NX (Stage 3)
+                    else if (g_vmSite && g_fnPipe && a[0] == 'w' && L <= 4 && a[2] != '6') o += "PV";  // RL-NX (Stage115): gather pipe + VM fast path
                     else if (g_vmSite && L <= 4) o += 'V';  // RL-NX (Stage 9): rd8-rd64 / wr8-wr64 at a census site
                     else if (g_fnPipe && a[0] == 'w' && L <= 4 && a[2] != '6') o += 'P';  // RL-NX (Stage 4): wr8/wr16/wr32
                     else if (g_fastmem && !g_fmChecked) o += 'F', g_fmCount++;  // RL-NX (Stage 11): FASTMEM
@@ -361,19 +362,41 @@ struct Summary {
     bool indirect = false;  // RL-NX (Stage 8): calls through a pointer (dispatch), taken as an ABI call
 };
 std::map<u32, Summary> g_summ;  // by entry; filled by Emitter::write's first pass
-// RL-NX (Stage102): Full register-passing ABI for non-opaque direct functions (leaf & non-leaf, up to 6 int args + optional r3 return).
+// RL-NX (Stage102/Stage118): Full register-passing ABI for non-opaque direct functions
+// (up to 6 int args r3..r10 + up to 6 fp args f1..f8 + optional r3 or f1 return).
+struct RegCallFpArg {
+    unsigned reg;
+    bool isFloat;
+};
 struct RegCallSpec {
     std::vector<unsigned> args;
+    std::vector<RegCallFpArg> fargs;
     bool retR3 = false;
+    bool retF1 = false;
+    bool retF1Float = false;
+    bool isLeaf = false; // RL-NX (Stage119/Lever B2): Pure leaf callee never inspects Ctx for reg-passed args.
 };
 std::map<u32, RegCallSpec> g_regCalls;
 bool g_regCall = false;
 unsigned long long g_regCallSites = 0;
+unsigned long long g_regCallSpillsErased = 0;
 std::string regCallParams(u32 entry, bool fields) {
     std::string result;
-    for (unsigned reg : g_regCalls.at(entry).args)
+    const auto& spec = g_regCalls.at(entry);
+    for (unsigned reg : spec.args)
         result += fields ? fmt(", c.r[%u]", reg) : fmt(", u32 arg%u", reg);
+    for (const auto& fa : spec.fargs) {
+        if (fields)
+            result += fa.isFloat ? fmt(", bflt(d2s(c.f[%u]))", fa.reg) : fmt(", c.f[%u]", fa.reg);
+        else
+            result += fa.isFloat ? fmt(", float argf%u", fa.reg) : fmt(", double argf%u", fa.reg);
+    }
     return result;
+}
+std::string regCallRetType(const RegCallSpec& spec) {
+    if (spec.retR3) return "u32";
+    if (spec.retF1) return spec.retF1Float ? "float" : "double";
+    return "void";
 }
 bool g_summOn = true;
 bool g_summStrict = false;
@@ -654,7 +677,7 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
             // RL-NX: back edge of a loop. The interrupt branch spills the register locals only when an
             // interrupt is really pending, so a hot iteration pays two instructions, not a full spill.
             // RL-NX (9.55): the spill is the whole written set and the reload the whole touched set (markers).
-            if (t <= pc && g_locals) body = fmt("if (g_irqPending) { %s } goto L_%08X;",
+            if (t <= pc && g_locals) body = fmt("if (g_irqPending) [[unlikely]] { %s } goto L_%08X;",
                                                 callStmt(fmt("safepoint(c, %s);", hex(t).c_str())).c_str(), t);
             else body = (t <= pc ? fmt("poll(c, %s); ", hex(t).c_str()) : std::string()) + fmt("goto L_%08X;", t);
         }
@@ -1758,7 +1781,13 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
             body += fmt("#if defined(RL_NX_ICOUNT)\n    icountAdd(%zu);\n#endif\n", j - i);
         }
         body += fmt("    // %08X: %08X\n", pc, w);
-        g_vmSite = g_vmInline && (cfg_.vmSites.count(pc) || (g_vmFns && cfg_.vmFns.count(f.entry)));  // RL-NX (Stage 9); VMFNS: audit 2026-11-27
+        // RL-NX (Stage120): Inline VM fast-path (rd*V/wr*V) for the top 8 profiled VM/NonArena callers even under fastmem.
+        static const std::set<u32> kHotVmFns = {
+            0x7FD5D6B0u, 0x7FCC0A00u, 0x7FCC068Cu, 0x7FCBE5F0u,
+            0x7FD20118u, 0x7FC6E120u, 0x7FD25E08u, 0x7FD2F26Cu,
+        };
+        g_vmSite = (g_vmInline && (cfg_.vmSites.count(pc) || (g_vmFns && cfg_.vmFns.count(f.entry)))) ||
+                   kHotVmFns.count(f.entry);  // RL-NX (Stage 9/120); VMFNS: audit 2026-11-27
         // RL-NX (Stage 11): only the game's paged modules (0x7E000000-0x7FFFFFFF) take F forms; the DOL holds the SDK, whose
         // GX/OS code reaches the CP/PE/PI registers through pointers kept in globals (__cpReg ...), which no lis shows
         // RL-NX (Stage 16): FMDOL. The census (fmchecked.txt) has the DOL's other accesses too (139 sites, 97 functions),
@@ -1984,7 +2013,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     // RL-NX: Stage 39 rewrites only selected quantized operations after liveness expansion; safepoints remain intact.
     if((f.entry==0x7FCC3494u||f.entry==0x7FCC37DCu||f.entry==0x7FCC33C4u) && g_locals) {
         const char* words[]={"", "0x08070804u", "0x07070807u", "0x01040104u", "0x01060106u", "0x00040004u", "0x10050707u", "0x00060006u"};
-        const unsigned first=f.entry==0x7FCC3494u?5u:1u; // RL-NX: original loop's coverage is unchanged.
+        const unsigned first=1u; // RL-NX (Stage111): 7FCC3494 also uses GQR1-4 (79.6% of psqLoadQF, 58.6% of psqStoreQF); each site checks current==G.
         for(unsigned i=first;i<=7;++i)for(const char* operation:{"Ld","St"}) {
             const std::string old=fmt("psq%sF(c, M, ea, ",operation);
             size_t at=0;
@@ -2202,8 +2231,30 @@ bool Emitter::write(const std::string& outDir, int files) {
             const size_t at = body.find(load, declStart);
             if (at != std::string::npos && at < firstInsn) spec.args.push_back(r);
         }
+        // RL-NX (Stage118): Pass up to 6 FPR arguments (f1..f8) in AArch64 s0..s5 / d0..d5 registers.
+        for (unsigned r = 1; r <= 8 && spec.fargs.size() < 6; ++r) {
+            const std::string fload = fmt("f%u = bflt(d2s(c.f[%u]))", r, r);
+            const size_t fat = body.find(fload, declStart);
+            if (fat != std::string::npos && fat < firstInsn) {
+                spec.fargs.push_back({r, true});
+                continue;
+            }
+            const std::string dload = fmt("f%u = c.f[%u]", r, r);
+            const size_t dat = body.find(dload, declStart);
+            if (dat != std::string::npos && dat < firstInsn) {
+                spec.fargs.push_back({r, false});
+            }
+        }
         spec.retR3 = summary.write.test(3);
-        if (!spec.args.empty() || spec.retR3) g_regCalls.emplace(f->entry, std::move(spec));
+        if (!spec.retR3 && summary.write.test(32 + 1)) {
+            spec.retF1 = true;
+            spec.retF1Float = body.find("c.f[1] = s2d(fbits(f1));") != std::string::npos;
+        }
+        spec.isLeaf = summary.callees.empty() && !summary.indirect && !summary.opaque &&
+                      body.find("safepoint(") == std::string::npos &&
+                      body.find("illegal(") == std::string::npos;
+        if (!spec.args.empty() || !spec.fargs.empty() || spec.retR3 || spec.retF1)
+            g_regCalls.emplace(f->entry, std::move(spec));
     }
     fprintf(stderr, "r2recomp: REGCALL full-ABI candidates: %zu\n", g_regCalls.size());
 
@@ -2217,7 +2268,7 @@ bool Emitter::write(const std::string& outDir, int files) {
             if (cfg_.hooks.count(f->entry)) h += "void " + fn(f->entry) + "_orig(Ctx& __restrict c);\n";
         }
         for (const auto& [entry, spec] : g_regCalls)
-            h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", spec.retR3 ? "u32" : "void",
+            h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", regCallRetType(spec).c_str(),
                      fn(entry).c_str(), regCallParams(entry, false).c_str());
         for (auto& [a, n] : cfg_.hooks) h += "void hle_" + n + "(Ctx& c);\n";
         h += "}  // namespace rt\n";
@@ -2254,15 +2305,54 @@ bool Emitter::write(const std::string& outDir, int files) {
                             for (unsigned r : spec.args) {
                                 const std::string spill = fmt("c.r[%u] = r%u;", r, r);
                                 const size_t sp = line.find(spill);
-                                if (sp != std::string::npos && sp < pos) params += fmt(", r%u", r);
-                                else params += fmt(", c.r[%u]", r);
+                                if (sp != std::string::npos && sp < pos) {
+                                    params += fmt(", r%u", r);
+                                } else {
+                                    params += fmt(", c.r[%u]", r);
+                                }
                             }
-                            const std::string reload = " r3 = c.r[3];";
+                            for (const auto& fa : spec.fargs) {
+                                const std::string fspill = fmt("c.f[%u] = s2d(fbits(f%u));", fa.reg, fa.reg);
+                                const size_t fsp = line.find(fspill);
+                                if (fsp != std::string::npos && fsp < pos) {
+                                    params += fa.isFloat ? fmt(", f%u", fa.reg) : fmt(", s2d(fbits(f%u))", fa.reg);
+                                    continue;
+                                }
+                                const std::string dspill = fmt("c.f[%u] = f%u;", fa.reg, fa.reg);
+                                const size_t dsp = line.find(dspill);
+                                if (dsp != std::string::npos && dsp < pos) {
+                                    params += fa.isFloat ? fmt(", bflt(d2s(f%u))", fa.reg) : fmt(", f%u", fa.reg);
+                                    continue;
+                                }
+                                params += fa.isFloat ? fmt(", bflt(d2s(c.f[%u]))", fa.reg) : fmt(", c.f[%u]", fa.reg);
+                            }
                             const size_t after = pos + 14;
-                            const size_t reloadAt = spec.retR3 ? line.find(reload, after) : std::string::npos;
+                            std::string reload;
+                            size_t reloadAt = std::string::npos;
+                            std::string prefix, suffix;
+                            if (spec.retR3) {
+                                reload = " r3 = c.r[3];";
+                                reloadAt = line.find(reload, after);
+                                prefix = (reloadAt != std::string::npos) ? "r3 = " : "(void)";
+                            } else if (spec.retF1) {
+                                const std::string freload = " f1 = bflt(d2s(c.f[1]));";
+                                const std::string dreload = " f1 = c.f[1];";
+                                if (size_t at = line.find(freload, after); at != std::string::npos) {
+                                    reload = freload;
+                                    reloadAt = at;
+                                    prefix = spec.retF1Float ? "f1 = " : "f1 = bflt(d2s(";
+                                    suffix = spec.retF1Float ? "" : "))";
+                                } else if (size_t at = line.find(dreload, after); at != std::string::npos) {
+                                    reload = dreload;
+                                    reloadAt = at;
+                                    prefix = spec.retF1Float ? "f1 = s2d(fbits(" : "f1 = ";
+                                    suffix = spec.retF1Float ? "))" : "";
+                                } else {
+                                    prefix = "(void)";
+                                }
+                            }
                             const std::string callExpr =
-                                (reloadAt != std::string::npos ? "r3 = " : (spec.retR3 ? "(void)" : "")) +
-                                fmt("%s_reg(c%s);", line.substr(pos, 10).c_str(), params.c_str());
+                                prefix + fmt("%s_reg(c%s)", line.substr(pos, 10).c_str(), params.c_str()) + suffix + ";";
                             line.replace(pos, 14, callExpr);
                             if (reloadAt != std::string::npos) {
                                 const size_t newReloadAt = reloadAt + (callExpr.size() - 14);
@@ -2295,14 +2385,58 @@ bool Emitter::write(const std::string& outDir, int files) {
         o.clear();
         return writeFile(outDir + fmt("/code_%03d.cpp", file++), full);
     };
+    // RL-NX (Stage120/121): 2-tier profile-guided .text.hot clustering.
+    // Tier 1 (.text.hot.1): top 20 Core 1 hot functions (~48 KB contiguous L1I block).
+    // Tier 2 (.text.hot.2): ranks 21..225 (~1.18 MB contiguous L2 block).
+    static const std::set<u32> kHotTextL1Fns = {
+        0x7FCC068Cu, 0x7FD5D6B0u, 0x7FD25E08u, 0x7FCC0A00u, 0x7FCACB4Cu, 0x7FCBE5F0u, 0x7FD34F94u, 0x7FC8E070u,
+        0x7FD28AB0u, 0x80009FF8u, 0x7FC6E120u, 0x7FD24D1Cu, 0x7FCAC880u, 0x7FD34C3Cu, 0x7FCACD0Cu, 0x7FD2F26Cu,
+        0x8001D9ECu, 0x7FCA8EACu, 0x7FD24EF4u, 0x7FC836DCu,
+    };
+    static const std::set<u32> kHotTextFns = {
+        0x7FCA91FCu, 0x7FCB34ECu, 0x7FCAD488u, 0x7FD5B84Cu,
+        0x7FCBF5B4u, 0x8000F5A0u, 0x7FCF87B8u, 0x80035A40u, 0x7FCAF724u, 0x7FCBC054u, 0x7FC0F094u, 0x7FCF16E4u,
+        0x7FC0AB38u, 0x7FC0CC64u, 0x7FC0E374u, 0x7FC8E954u, 0x7FC84E6Cu, 0x7FD2EC74u, 0x7FD26994u, 0x7FC09B68u,
+        0x7FC8FA44u, 0x7FCAA094u, 0x7FC1D144u, 0x7FCAF1D4u, 0x7FCF3BECu, 0x7FC0ECE0u, 0x7FC8E518u, 0x80036468u,
+        0x7FC11DDCu, 0x7FD40B78u, 0x7FC6E774u, 0x7FCBB2B4u, 0x8003218Cu, 0x80023524u, 0x7FCBB73Cu, 0x80053884u,
+        0x7FCF34C8u, 0x80053A18u, 0x7FD28640u, 0x800364E8u, 0x7FCAFCECu, 0x7FC0C994u, 0x8003506Cu, 0x7FC12B74u,
+        0x7FCA8114u, 0x7FD24B74u, 0x7FD24970u, 0x7FCDEB50u, 0x7FC0C8E8u, 0x7FC8DCF4u, 0x7FD249C4u, 0x7FC8332Cu,
+        0x7FCE59D0u, 0x7FCAD288u, 0x7FC8FBECu, 0x8003662Cu, 0x800368B4u, 0x8003656Cu, 0x7FCAC1D0u, 0x7FD1FDF4u,
+        0x7FCA7980u, 0x7FD2F5C4u, 0x7FC852F8u, 0x7FC8FAD4u, 0x8004DDF8u, 0x7FC091F0u, 0x80021668u, 0x7FCB0E40u,
+        0x7FD2A2A8u, 0x7FD27BA8u, 0x8004F5DCu, 0x7FC0CD94u, 0x7FD357E8u, 0x7FC08AF8u, 0x7FCD4A2Cu, 0x800375ACu,
+        0x7FD2CBA4u, 0x7FC8E9E0u, 0x7FCC6E48u, 0x7FC8FC40u, 0x7FD20118u, 0x80033130u, 0x7FC8F94Cu, 0x80032AA4u,
+        0x800347C8u, 0x7FD27240u, 0x8000EDD4u, 0x80031CFCu, 0x800330A4u, 0x8001BB34u, 0x8001D8F0u, 0x7FCAB3F0u,
+        0x7FD2A4A0u, 0x7FCB4280u, 0x7FC09C7Cu, 0x7FD2CA50u, 0x80010030u, 0x7FD3D15Cu, 0x80053BECu, 0x7FC09960u,
+        0x7FC0CECCu, 0x7FC134DCu, 0x8005348Cu, 0x7FC0E194u, 0x8000D9C0u, 0x80036F74u, 0x8003785Cu, 0x80035284u,
+        0x80010018u, 0x7FC12734u, 0x80029324u, 0x80033438u, 0x8000A3A4u, 0x7FD1FB00u, 0x7FCE4774u, 0x7FD289D0u,
+        0x7FCBE108u, 0x7FCA8E24u, 0x7FCDE398u, 0x80053680u, 0x80036920u, 0x80020854u, 0x7FC0D8C8u, 0x8003761Cu,
+        0x7FC8F8B4u, 0x8000AB40u, 0x7FD3F54Cu, 0x7FCBDBD8u, 0x7FCDCAA0u, 0x7FCE0550u, 0x7FCAC4ECu, 0x7FC809A8u,
+        0x80034614u, 0x7FC75C98u, 0x7FCC71ACu, 0x7FD0875Cu, 0x7FCB6460u, 0x7FD276CCu, 0x7FCC7390u, 0x7FD5E528u,
+        0x7FC14CECu, 0x7FCF4398u, 0x8001A1F8u, 0x800242F4u, 0x7FC766ECu, 0x7FCABC78u, 0x7FC9025Cu, 0x7FC6EA40u,
+        0x800370F8u, 0x7FCD4E34u, 0x80022BFCu, 0x800367D4u, 0x7FD34A78u, 0x7FC140C8u, 0x7FD214F4u, 0x7FCB6840u,
+        0x7FC8EAD4u, 0x7FCB59C0u, 0x7FD2A9E8u, 0x8002F0FCu, 0x7FD2731Cu, 0x7FC0BBE4u, 0x7FCC8E64u, 0x7FD2F168u,
+        0x7FD1F248u, 0x80028AC0u, 0x8002C554u, 0x7FCC5B88u, 0x7FC23008u, 0x8002C0A4u, 0x7FC12CA4u, 0x80037980u,
+        0x800322F4u, 0x80024854u, 0x7FCBC910u, 0x7FCB2BE8u, 0x7FC9116Cu, 0x7FC141D8u, 0x7FCE54F8u, 0x8002522Cu,
+        0x80036C8Cu, 0x8000FDC8u, 0x7FC7F74Cu, 0x7FCB30BCu, 0x7FC6E094u, 0x7FD4E278u, 0x7FC142E8u, 0x7FC7BDACu,
+        0x7FC3B358u, 0x7FD2E924u, 0x7FD4F0B8u, 0x7FCBF1A8u, 0x80035DA8u, 0x7FC8DAFCu, 0x80037170u, 0x7FCC13E4u,
+        0x8003320Cu, 0x7FCBAD28u, 0x8001D560u, 0x80021DDCu, 0x8002C48Cu, 0x7FCCA630u, 0x8003477Cu, 0x7FD34F20u,
+        0x80035C48u,
+    };
     for (size_t idx = 0; idx < list.size(); ++idx) {
         auto* f = list[idx];
         std::string body = rewriteCalls(bodies[idx]);
+        // RL-NX (Stage116): Shrink oversized (>= ~30 KB) functions back into Cortex-A57's 48 KB L1I cache.
+        const bool l1iMinSize = f->insns.size() >= 550;
+        const bool hotTextL1 = kHotTextL1Fns.count(f->entry) != 0;
+        const bool hotTextL2 = !hotTextL1 && kHotTextFns.count(f->entry) != 0;
+        const std::string fnAttrs = std::string(hotTextL1 ? "RT_HOT_TEXT_L1 " : (hotTextL2 ? "RT_HOT_TEXT " : "")) +
+                                    (l1iMinSize ? "RT_MINSIZE " : "");
         if (auto it = g_regCalls.find(f->entry); it != g_regCalls.end()) {
             const auto& spec = it->second;
             const std::string signature = "void " + fn(f->entry) + "(Ctx& __restrict c)";
             body.replace(0, signature.size(),
-                         std::string(spec.retR3 ? "u32 " : "void ") + fn(f->entry) + "_reg(Ctx& __restrict c" +
+                         fnAttrs +
+                         regCallRetType(spec) + " " + fn(f->entry) + "_reg(Ctx& __restrict c" +
                          regCallParams(f->entry, false) + ")");
             const size_t declStart = body.find("    u8* const M");
             for (unsigned r : spec.args) {
@@ -2314,16 +2448,35 @@ bool Emitter::write(const std::string& outDir, int files) {
                 }
                 body.replace(at, load.size(), fmt("r%u = arg%u", r, r));
             }
+            for (const auto& fa : spec.fargs) {
+                const std::string load = fa.isFloat ? fmt("f%u = bflt(d2s(c.f[%u]))", fa.reg, fa.reg)
+                                                    : fmt("f%u = c.f[%u]", fa.reg, fa.reg);
+                const size_t at = body.find(load, declStart);
+                if (at == std::string::npos) {
+                    fprintf(stderr, "REGCALL missing fp argument load in %08X\n", f->entry);
+                    return false;
+                }
+                body.replace(at, load.size(), fmt("f%u = argf%u", fa.reg, fa.reg));
+            }
             if (spec.retR3) {
                 for (size_t at = body.find("return;"); at != std::string::npos; at = body.find("return;", at + 15))
                     body.replace(at, 7, "return c.r[3];");
                 body.insert(body.rfind("}\n"), "    return c.r[3];\n");
+            } else if (spec.retF1) {
+                const std::string retStmt = spec.retF1Float ? "return bflt(d2s(c.f[1]));" : "return c.f[1];";
+                for (size_t at = body.find("return;"); at != std::string::npos; at = body.find("return;", at + retStmt.size()))
+                    body.replace(at, 7, retStmt);
+                body.insert(body.rfind("}\n"), "    " + retStmt + "\n");
             }
             o += body;
             o += fmt("void %s(Ctx& __restrict c) { %s%s_reg(c%s); }\n\n",
-                     fn(f->entry).c_str(), spec.retR3 ? "(void)" : "",
+                     fn(f->entry).c_str(), (spec.retR3 || spec.retF1) ? "(void)" : "",
                      fn(f->entry).c_str(), regCallParams(f->entry, true).c_str());
         } else {
+            if (!fnAttrs.empty()) {
+                const size_t fnPos = body.rfind("void f_");
+                if (fnPos != std::string::npos) body.insert(fnPos, fnAttrs);
+            }
             o += body;
         }
         acc += f->insns.size();
@@ -2333,7 +2486,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         }
     }
     if (!flush()) return false;
-    fprintf(stderr, "r2recomp: REGCALL direct sites: %llu\n", g_regCallSites); // RL-NX: generation evidence.
+    fprintf(stderr, "r2recomp: REGCALL direct sites: %llu, leaf caller spills erased: %llu\n",
+            g_regCallSites, g_regCallSpillsErased); // RL-NX: generation evidence.
     if (g_vmInline)  // RL-NX (Stage 9)
         fprintf(stderr, "r2recomp: VM sites: %zu instructions + %zu functions listed, %llu instructions given the V forms (both passes)\n", cfg_.vmSites.size(), cfg_.vmFns.size(), g_vmSiteCount);
     if (g_floatOn && g_locals)  // RL-NX (9.58)

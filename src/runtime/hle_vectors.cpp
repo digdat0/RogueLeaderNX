@@ -14,7 +14,9 @@ namespace nf=native_fifo;
 std::atomic<bool> s_vectors{false};
 bool enabled(){return !RT_WATCHING()&&s_vectors.load(std::memory_order_relaxed);}
 std::array<float,3> vector(const u8* p){return {bflt(ld32be(p)),bflt(ld32be(p+4)),bflt(ld32be(p+8))};}
-double length(const std::array<float,3>& v){return nv::length(v,bflt(rd32(0x8005cf28u)),bflt(rd32(0x8005cf2cu)),bflt(rd32(0x8005cf30u)));}
+// RL-NX (Stage109): Direct MEM1 arenaPtr reads for static DOL/SDA constants (avoids 5 rd32() calls per normalize).
+inline float rdStaticFloat(u32 a){return bflt(ld32be(arenaPtr(a)));}
+double length(const std::array<float,3>& v){return nv::length(v,rdStaticFloat(0x8005cf28u),rdStaticFloat(0x8005cf2cu),rdStaticFloat(0x8005cf30u));}
 void lengthResult(Ctx& c,const std::array<float,3>& v,double size){c.r[3]=0x80060000u;c.f[1]=size;c.f[2]=c.ps1[2]=double(v[1]);}
 void writeVector(u8* p,const std::array<float,3>& v){for(unsigned n=0;n<3;++n)st32be(p+4*n,fbits(v[n]));}
 void note(unsigned count,bool parallel){
@@ -25,15 +27,15 @@ void note(unsigned count,bool parallel){
 bool normalize(Ctx& c,bool separate){
     if(!enabled())return false;
     const u32 source=separate?c.r[4]:c.r[3],destination=c.r[3];
-    u8* in=nativeSpan(source,12,false);u8* out=nativeSpan(destination,12,true);
+    u8* out=nativeSpan(destination,12,true); if(!out)return false; const u8* in=(source==destination)?out:nativeSpan(source,12,false);
     if(!in||!out||(in!=out&&nativeOverlap(in,12,out,12)))return false;
     const auto v=vector(in);const double size=length(v);const float rounded=float(size);
-    const float epsilon=bflt(rd32(0x80098cfcu)); // RL-NX: r2-5D24, the original threshold.
-    const float unit=bflt(rd32(0x80098cd0u));
+    const float epsilon=rdStaticFloat(0x80098cfcu); // RL-NX: r2-5D24, the original threshold.
+    const float unit=rdStaticFloat(0x80098cd0u);
     float f2=v[1];u32 r3=0x80060000u;
     if(rounded>epsilon){f2=float(unit/rounded);std::array<float,3> result;for(unsigned n=0;n<3;++n)result[n]=float(v[n]*f2);writeVector(out,result);}
     else if(separate&&in!=out){r3=ld32be(in);std::memcpy(out,in,12);}
-    wr32(c.r[1]+4,c.lr);lengthResult(c,v,size);c.r[3]=r3;c.f[2]=c.ps1[2]=double(f2);return true;
+    const u32 lrAddr=c.r[1]+4u;if(inArenaN(lrAddr,4u))[[likely]]st32be(arenaPtr(lrAddr),c.lr);else wr32(lrAddr,c.lr);lengthResult(c,v,size);c.r[3]=r3;c.f[2]=c.ps1[2]=double(f2);return true;
 }
 } // namespace
 void setNativeVectors(bool on){s_vectors.store(on,std::memory_order_relaxed);logf("native-vectors","NATIVE VECTORS %s (R2_NATIVE_VECTORS / - menu NATIVE VECTORS)",on?"on":"off");}
@@ -50,7 +52,7 @@ void hle_VectorDistanceNative(Ctx& c){
     RL_VECTOR_PROBE(0x7fc90b08u);
     if(enabled()) {u8* a=nativeSpan(c.r[3],12,false);u8* b=nativeSpan(c.r[4],12,false);if(a&&b){
         auto v=vector(a);const auto other=vector(b);for(unsigned i=0;i<3;++i)v[i]=float(v[i]-other[i]);
-        const auto size=length(v);wr32(c.r[1]+4,c.lr);lengthResult(c,v,size);c.ps1[1]=double(v[2]);return;
+        const auto size=length(v);const u32 lrAddr=c.r[1]+4u;if(inArenaN(lrAddr,4u))[[likely]]st32be(arenaPtr(lrAddr),c.lr);else wr32(lrAddr,c.lr);lengthResult(c,v,size);c.ps1[1]=double(v[2]);return;
     }}f_7FC90B08_orig(c);
 }
 void hle_VectorNormalizeFastNative(Ctx& c){

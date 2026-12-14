@@ -1,5 +1,6 @@
 // RL-NX: Stage71 direct GX translator. Original spans in, prepared native render packets out.
 #pragma once
+#include <atomic> // RL-NX (Stage106): Inline source_command() counter.
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -28,7 +29,15 @@ inline bool active(){return rlnxGxTranslatorActive()!=0;}
 void install_sync(void(*)());
 void synchronize();
 void flush_pending(); // RL-NX: Stage73 close a compact BP state run before publishing/fencing.
-void source_command();
+// RL-NX (Stage106): Inline source_command() eliminates ~50k cross-TU calls/frame on Core 2.
+namespace detail {
+extern uint64_t sSourceCommands;
+extern std::atomic<uint64_t> sSourceCommandsPub;
+}
+inline void source_command() noexcept {
+  const uint64_t n = ++detail::sSourceCommands;
+  if ((n & 255u) == 0) [[unlikely]] detail::sSourceCommandsPub.store(n, std::memory_order_relaxed);
+}
 void source_commands(uint32_t); // RL-NX: Stage75 account original commands replaced by a mesh.
 void mesh(rlnx::gxmesh::Mesh*);
 void scene_pass(const aurora::gx::scene::NativePassPayload* payload); // RL-NX (Stage87): takes ownership.

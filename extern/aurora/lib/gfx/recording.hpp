@@ -96,6 +96,8 @@ Range push_verts(ArrayRef<T> data, size_t alignment) {
   return push_verts(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
 }
 Range push_indices(const uint8_t* data, size_t length, size_t alignment);
+// RL-NX (Stage106): Reserve aligned index staging bytes directly for zero-copy index generation.
+uint8_t* reserve_indices(size_t length, size_t alignment, Range& outRange);
 template <typename T>
 Range push_indices(ArrayRef<T> data, size_t alignment) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);

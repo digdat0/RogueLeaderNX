@@ -33,6 +33,10 @@ struct Region {
 };
 std::vector<Region> s_regions;
 std::vector<std::pair<u32, GuestFn>> s_orig;
+// RL-NX (Stage109): Flat 2-region fast lookup (0x7FC* VM text checked first, 0x800* DOL text second) eliminates vector loop in dispatch().
+u32 s_fastBase0 = 0, s_fastLen0 = 0, s_fastBase1 = 0, s_fastLen1 = 0;
+const GuestFn* s_fastFns0 = nullptr;
+const GuestFn* s_fastFns1 = nullptr;
 }  // namespace
 
 void tableInit() {
@@ -49,12 +53,27 @@ void tableInit() {
         s_regions.push_back(std::move(r));
         i = j;
     }
+    if (s_regions.size() >= 1) {
+        s_fastBase0 = s_regions[0].base;
+        s_fastLen0 = s_regions[0].end - s_regions[0].base;
+        s_fastFns0 = s_regions[0].fns.data();
+    }
+    if (s_regions.size() >= 2) {
+        s_fastBase1 = s_regions[1].base;
+        s_fastLen1 = s_regions[1].end - s_regions[1].base;
+        s_fastFns1 = s_regions[1].fns.data();
+    }
     for (const FuncEntry* e = g_origTable; e->fn; e++) s_orig.push_back({e->addr, e->fn});
 }
 
 GuestFn lookupFn(u32 addr) {
-    for (auto& r : s_regions)
-        if (addr >= r.base && addr < r.end && !(addr & 3)) return r.fns[(addr - r.base) / 4];
+    if (addr & 3) [[unlikely]] return nullptr;
+    const u32 o0 = addr - s_fastBase0;
+    if (o0 < s_fastLen0) [[likely]] return s_fastFns0[o0 >> 2];
+    const u32 o1 = addr - s_fastBase1;
+    if (o1 < s_fastLen1) [[likely]] return s_fastFns1[o1 >> 2];
+    for (size_t i = 2; i < s_regions.size(); ++i)
+        if (addr >= s_regions[i].base && addr < s_regions[i].end) return s_regions[i].fns[(addr - s_regions[i].base) >> 2];
     return nullptr;
 }
 
@@ -66,7 +85,7 @@ GuestFn lookupOrig(u32 addr) {
 
 // RL-NX (Stage 1): ctx.h gqr0Check - the generated code treats GQR0 as plain floats; a write that says otherwise
 // means a psq op somewhere was compiled wrongly. Logged once (regenerate with R2RECOMP_GQR0=0 if it ever fires).
-void gqr0Bad(u32 v) {
+RT_COLD RT_PRESERVE_MOST void gqr0Bad(u32 v) {
     static bool said = false;
     if (said) return;
     said = true;
@@ -74,7 +93,7 @@ void gqr0Bad(u32 v) {
 }
 
 // RL-NX (Stage 11): ctx.h soCheck - the generated compares assume XER[SO] = 0 (emit.cpp g_so0). Logged once.
-void soBad(u32 v) {
+RT_COLD RT_PRESERVE_MOST void soBad(u32 v) {
     static bool said = false;
     if (said) return;
     said = true;
@@ -211,7 +230,7 @@ void watchHost(u32 phys, u32 len, const char* who) {
          p ? u32(p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]) : 0, describeAddr(curCtx().curFn).c_str());
 }
 
-void traceEnter(Ctx& c, u32 addr) {
+RT_COLD RT_PRESERVE_MOST void traceEnter(Ctx& c, u32 addr) {
     c.curFn = addr;
     s_ring[s_ringPos & 63] = addr;
     s_ringPos = s_ringPos + 1;
@@ -364,7 +383,7 @@ void sc(Ctx&, u32) {}
 
 void trap(Ctx& c, u32 pc) { logf("cpu", "trap at %08X (lr=%08X)", pc, c.lr); }
 
-void illegal(Ctx& c, u32 pc, u32 word) {
+RT_COLD void illegal(Ctx& c, u32 pc, u32 word) {
     fatal("illegal instruction %08X at %08X (fn %s)", word, pc, describeAddr(c.curFn).c_str());
 }
 
@@ -546,10 +565,14 @@ inline u32 psqBytes(u32 type, bool w) {
     const u32 one = type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4;
     return w ? one : one * 2;
 }
-inline u16 ldBe16(const u8* p) { return u16((u16(p[0]) << 8) | p[1]); }
+inline u16 ldBe16(const u8* p) {
+    u16 v;
+    memcpy(&v, p, 2);
+    return __builtin_bswap16(v);
+}
 inline void stBe16(u8* p, u16 v) {
-    p[0] = u8(v >> 8);
-    p[1] = u8(v);
+    const u16 be = __builtin_bswap16(v);
+    memcpy(p, &be, 2);
 }
 }  // namespace
 
@@ -648,11 +671,146 @@ void psqStoreQv(Ctx& c, u32 a, bool w, u32 gqr, double p0, double p1) {
     c.ps1[0] = s1;
 }
 
-// RL-NX (Stage103): register-native float quantized load/store for psqLdF/psqStF (121k/frame on Hoth).
-PsPairF psqLoadQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr) {
-    (void)M;
+// RL-NX (Stage107/108/109): Compact preserve_most out-of-line VM/LC/slow helpers + dedicated VM-only fast helpers.
+#if defined(__SWITCH__)
+static inline u8* nonArenaPtr(u32 a, u32 n, bool write) noexcept {
+    if (write && RT_WATCH_HIT(a, n)) return nullptr;
+    const u32 o = a - kVmStart;
+    if (o < kVmLen) {
+        u8* p = (write ? g_vmWrite : g_vmRead)[o >> 12];
+        if (p && (a & 0xFFFu) <= 0x1000u - n) [[likely]] return p + (a & 0xFFFu);
+    } else if (a - 0xE0000000u <= 0x4000u - n) {
+        return g_lockedCache + (a & 0x3FFFu);
+    }
+    return nullptr;
+}
+RT_PRESERVE_MOST u8* psqLoopNonArena(u32 a, u32 n, bool write) { return nonArenaPtr(a, n, write); }
+RT_PRESERVE_MOST u32 rd8NonArena(u32 a) {
+    if (u8* p = nonArenaPtr(a, 1, false)) [[likely]] return *p;
+    return rdSlow(a, 1);
+}
+RT_PRESERVE_MOST u32 rd16NonArena(u32 a) {
+    if (u8* p = nonArenaPtr(a, 2, false)) [[likely]] {
+        u16 v;
+        memcpy(&v, p, 2);
+        return __builtin_bswap16(v);
+    }
+    return rdSlow(a, 2);
+}
+RT_PRESERVE_MOST u32 rd32NonArena(u32 a) {
+    if (u8* p = nonArenaPtr(a, 4, false)) [[likely]] return ld32be(p);
+    return rdSlow(a, 4);
+}
+RT_PRESERVE_MOST u64 rd64NonArena(u32 a) {
+    if (u8* p = nonArenaPtr(a, 8, false)) [[likely]] {
+        u64 v;
+        memcpy(&v, p, 8);
+        return __builtin_bswap64(v);
+    }
+    return (u64(rd32(a)) << 32) | rd32(a + 4);
+}
+RT_PRESERVE_MOST void wr8NonArena(u32 a, u32 v) {
+    if (u8* p = nonArenaPtr(a, 1, true)) [[likely]] { *p = u8(v); return; }
+    wrSlow(a, v, 1);
+}
+RT_PRESERVE_MOST void wr16NonArena(u32 a, u32 v) {
+    if (u8* p = nonArenaPtr(a, 2, true)) [[likely]] {
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(p, &s, 2);
+        return;
+    }
+    wrSlow(a, v, 2);
+}
+RT_PRESERVE_MOST void wr32NonArena(u32 a, u32 v) {
+    if (u8* p = nonArenaPtr(a, 4, true)) [[likely]] { st32be(p, v); return; }
+    wrSlow(a, v, 4);
+}
+RT_PRESERVE_MOST void wr64NonArena(u32 a, u64 v) {
+    if (u8* p = nonArenaPtr(a, 8, true)) [[likely]] {
+        v = __builtin_bswap64(v);
+        memcpy(p, &v, 8);
+        return;
+    }
+    wr32(a, u32(v >> 32));
+    wr32(a + 4, u32(v));
+}
+// RL-NX (Stage109): Dedicated VM-only helpers for rd*F/wr*F (caller already verified a - kVmStart < kVmLen).
+RT_PRESERVE_MOST u32 rd8Vm(u32 a) {
+    const u8* p = g_vmRead[(a - kVmStart) >> 12];
+    if (p) [[likely]] return p[a & 0xFFFu];
+    return rdSlow(a, 1);
+}
+RT_PRESERVE_MOST u32 rd16Vm(u32 a) {
+    const u8* p = g_vmRead[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFFEu) [[likely]] {
+        u16 v;
+        memcpy(&v, p + off, 2);
+        return __builtin_bswap16(v);
+    }
+    return rdSlow(a, 2);
+}
+RT_PRESERVE_MOST u32 rd32Vm(u32 a) {
+    const u8* p = g_vmRead[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFFCu) [[likely]] return ld32be(p + off);
+    return rdSlow(a, 4);
+}
+RT_PRESERVE_MOST u64 rd64Vm(u32 a) {
+    const u8* p = g_vmRead[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFF8u) [[likely]] {
+        u64 v;
+        memcpy(&v, p + off, 8);
+        return __builtin_bswap64(v);
+    }
+    return (u64(rd32(a)) << 32) | rd32(a + 4);
+}
+RT_PRESERVE_MOST void wr8Vm(u32 a, u32 v) {
+    u8* p = g_vmWrite[(a - kVmStart) >> 12];
+    if (p && !RT_WATCH_HIT(a, 1)) [[likely]] { p[a & 0xFFFu] = u8(v); return; }
+    wrSlow(a, v, 1);
+}
+RT_PRESERVE_MOST void wr16Vm(u32 a, u32 v) {
+    u8* p = g_vmWrite[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFFEu && !RT_WATCH_HIT(a, 2)) [[likely]] {
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(p + off, &s, 2);
+        return;
+    }
+    wrSlow(a, v, 2);
+}
+RT_PRESERVE_MOST void wr32Vm(u32 a, u32 v) {
+    u8* p = g_vmWrite[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFFCu && !RT_WATCH_HIT(a, 4)) [[likely]] { st32be(p + off, v); return; }
+    wrSlow(a, v, 4);
+}
+RT_PRESERVE_MOST void wr64Vm(u32 a, u64 v) {
+    u8* p = g_vmWrite[(a - kVmStart) >> 12];
+    const u32 off = a & 0xFFFu;
+    if (p && off <= 0xFF8u && !RT_WATCH_HIT(a, 8)) [[likely]] {
+        v = __builtin_bswap64(v);
+        memcpy(p + off, &v, 8);
+        return;
+    }
+    wr32(a, u32(v >> 32));
+    wr32(a + 4, u32(v));
+}
+#endif
+
+// RL-NX (Stage103/107/109): register-native float quantized load/store for psqLdF/psqStF (L1-resident, preserve_most).
+RT_PRESERVE_MOST PsPairF psqLoadQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr) {
     const u32 type = (gqr >> 16) & 7;
-    if (u8* p = psqHostPtr(a, psqBytes(type, w), false)) [[likely]] {
+    const u32 n = psqBytes(type, w);
+#if defined(__SWITCH__)
+    u8* p = fastPtrM(M, a, n, false);
+#else
+    (void)M;
+    u8* p = psqHostPtr(a, n, false);
+#endif
+    if (p) [[likely]] {
         rl_pm.psqLdQ++;
         const float scale = s_quant.load[(gqr >> 24) & 0x3F];
         float p0, p1 = 1.0f;
@@ -669,12 +827,16 @@ PsPairF psqLoadQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr) {
     psqLoadQv(c, a, w, gqr, t);
     return {float(t[0]), float(t[1])};
 }
-void psqStoreQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr, float p0, float p1) {
-    (void)M;
+RT_PRESERVE_MOST void psqStoreQF(Ctx& c, u8* M, u32 a, bool w, u32 gqr, float p0, float p1) {
     const u32 type = gqr & 7, n = psqBytes(type, w);
     u8* const gp = g_gpCur;
     const bool pipe = (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+#if defined(__SWITCH__)
+    u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : fastPtrM(M, a, n, true);
+#else
+    (void)M;
     u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
+#endif
     if (p) [[likely]] {
         rl_pm.psqStQ++;
         const float scale = s_quant.store[(gqr >> 8) & 0x3F];

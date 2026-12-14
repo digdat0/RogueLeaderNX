@@ -18,7 +18,7 @@ bool movingBoxSlab(Ctx& c) {
     const u32 sp=c.r[1];
     if(sp<0x800000f0u || sp>0x8ffffff8u)return false;
     u8* stack=nativeSpan(sp-240,248,true);
-    const u8* constants=nativeSpan(0x80098fe4u,16,false);
+    const u8* constants=arenaPtr(0x80098fe4u); // RL-NX (Stage110): static SDA constants in MEM1.
     const std::array<u32,4> addresses={c.r[3],c.r[4],c.r[5],c.r[6]};
     std::array<const u8*,4> operands{};
     if(!stack || !constants || nativeOverlap(stack,248,constants,16))return false;

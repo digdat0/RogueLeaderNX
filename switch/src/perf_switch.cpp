@@ -236,11 +236,13 @@ void place_thread(int role, Handle handle, const char* name, bool live) {
             if (role == 0) {
                 target = mid;
                 mask = 1ull << mid;
+            } else if (role == 2) {
+                // RL-NX (Stage119/120): Stage 119 showed Core 2 gx_bridge is only 11.5 ms/f active (16.1 ms/f idle)
+                // while Core 0 fifo is 24.6 ms/f active. Give render (0x2C) ideal=hi (Core 2) with dual-core mask
+                // (lo|hi) so render uses Core 2's 16 ms idle window first and spills to Core 0 only when Core 2 is busy.
+                target = hi;
+                mask = (1ull << lo) | (1ull << hi);
             } else {
-                // RL-NX (9.35): one core each rather than a shared mask. With `allowed & ~mid` the FIFO
-                // processor (role 1) and the render worker (role 2) could both land on either of the two other
-                // cores, and Horizon does not time-slice threads of equal priority: whichever got there first
-                // keeps the core and the other waits, for a whole frame at a time (both run at 0x2C).
                 target = role == 1 ? lo : hi;
                 mask = 1ull << target;
             }
@@ -371,7 +373,9 @@ extern "C" void rlnxBridgeThreadStarted(void) {
             g_bgHandles[i].store(handle, std::memory_order_release);  // RL-NX:
         }
     }
-    const Result priority_rc = svcSetThreadPriority(handle, 0x2D);
+    // RL-NX (Stage119/Lever C): Match fifo/render priority (0x2C) on Core 2 so render (ideal=Core 0, mask=0|2)
+    // runs in Core 0's idle gaps instead of preempting gx_bridge on Core 2.
+    const Result priority_rc = svcSetThreadPriority(handle, 0x2C);
     u64 allowed = 0;
     Result mask_rc = svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
     int hi = -1;

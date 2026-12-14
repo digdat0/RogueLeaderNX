@@ -363,6 +363,12 @@ struct GXState {
   std::array<ColorChannelConfig, MaxColorChannels> colorChannelConfig;
   std::array<ColorChannelState, MaxColorChannels> colorChannelState;
   std::array<Light, GX::MaxLights> lights;
+  u64 lightsGen = 1; // RL-NX (Stage118): Monotonic light-mutation counter skips 640B memcmp per draw.
+  u64 posMtxGen = 1; // RL-NX (Stage121): Monotonic posMtx mutation counter for cached contiguous pack.
+  u64 nrmMtxGen = 1; // RL-NX (Stage121): Monotonic nrmMtx mutation counter for cached contiguous pack.
+  u64 texScaleGen = 1; // RL-NX (Stage121): Monotonic texCoordScales mutation counter for cached float4 pack.
+  u16 posMtxDirtyMask = 0x3FFu; // RL-NX (Stage121): Dirty bitmask of pnMtx[0..9].pos slots.
+  u16 nrmMtxDirtyMask = 0x3FFu; // RL-NX (Stage121): Dirty bitmask of pnMtx[0..9].nrm slots.
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;

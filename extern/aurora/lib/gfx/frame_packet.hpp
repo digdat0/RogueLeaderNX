@@ -236,6 +236,40 @@ struct FramePacket {
   size_t stagingBuffer = 0;
   StagingHighWater copied;
   AuroraStats stats{};
+
+  // RL-NX (Stage121): Clear per-frame state while preserving vector heap capacities (eliminates per-frame _gm_ churn).
+  void reset_for_reuse() noexcept {
+    efb = {};
+    renderPasses.clear();
+    textureCopies.clear();
+    encoderTasks.clear();
+    readbackTasks.clear();
+    resampleTasks.clear();
+    presents.clear();
+#ifdef AURORA_GFX_DEKO3D
+    dekoPresent = {};
+    dekoPresentWidth = 0;
+    dekoPresentHeight = 0;
+#endif
+    ops.clear();
+    textureUploads.clear();
+#ifdef AURORA_GFX_DEBUG_GROUPS
+    debugMarkers.clear();
+#endif
+    verts = {};
+    uniforms = {};
+    indices = {};
+    storage = {};
+    textureUpload = {};
+    encoder = {};
+    afterSubmitCallbacks.clear();
+    sceneLeases.clear();
+    frameId = 0;
+    frameIndex = 0;
+    stagingBuffer = 0;
+    copied = {};
+    stats = {};
+  }
 };
 
 } // namespace aurora::gfx::detail

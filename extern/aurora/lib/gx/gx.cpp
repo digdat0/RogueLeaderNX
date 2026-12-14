@@ -8,6 +8,7 @@
 #include "../internal.hpp"
 #include "../window.hpp"
 #include "../gfx/resources.hpp"
+#include "../gfx/frame.hpp" // RL-NX (Stage106): current_frame() for once-per-frame bind group touch.
 #include "../gfx/recording.hpp"
 #include "../gfx/resource_cache.hpp"
 #include "../gfx/texture.hpp"
@@ -536,8 +537,13 @@ struct PreparedBindingKey {
   std::array<uintptr_t,MaxTextures> views{},samplers{};
   bool operator==(const PreparedBindingKey&) const=default;
 };
-rlnx::gxprep::ExactCache<PreparedSamplerKey,wgpu::Sampler,128> sPreparedSamplers;
-rlnx::gxprep::ExactCache<PreparedBindingKey,GXBindGroups,256> sPreparedBindings;
+struct PreparedBindingEntry {
+  GXBindGroups groups{};
+  uint32_t touchedFrame = UINT32_MAX;
+  uint32_t cacheEpoch = 0;
+};
+rlnx::gxprep::ExactCache<PreparedSamplerKey,wgpu::Sampler,256> sPreparedSamplers; // RL-NX (Stage107): 256-slot 4-way exact cache.
+rlnx::gxprep::ExactCache<PreparedBindingKey,PreparedBindingEntry,1024> sPreparedBindings; // RL-NX (Stage107): 1024-slot 4-way exact cache + once-per-frame touch.
 WGPUSampler prepared_sampler(const gfx::TextureBind& tex) {
   const PreparedSamplerKey key{tex.texObj.mode0,tex.texObj.mode1,
     u32(tex.ref->isReplacement)|(u32(tex.ref->hasArbitraryMips)<<1),
@@ -548,33 +554,120 @@ WGPUSampler prepared_sampler(const gfx::TextureBind& tex) {
   rlnx::gxprep::note(5);return sampler.Get();
 }
 }
+// RL-NX (Stage117/121): 4-entry fast MRU (checks only active usedMask slots, skips 144B key fill on hit)
+// for build_bind_groups() on Core 0.
+struct FastBindMruEntry {
+  uint64_t keyHash = 0;
+  uint64_t generation = 0;
+  uintptr_t layout = 0;
+  uint32_t touchedFrame = UINT32_MAX;
+  uint32_t cacheEpoch = 0;
+  uint32_t usedMask = 0;
+  std::array<uintptr_t, MaxTextures> views{};
+  std::array<uintptr_t, MaxTextures> samplers{};
+  GXBindGroups groups{};
+};
+FastBindMruEntry sBindMru[4]{};
+uint32_t sBindMruNext = 0;
 void clear_prepared_resources() noexcept {
   // RL-NX: Frame-local keys cannot survive device/layout/texture teardown or retain old resources.
   sPreparedBindings.clear();sPreparedSamplers.clear();
+  for (auto& e : sBindMru) { e.touchedFrame = UINT32_MAX; e.groups = {}; }
 }
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   ZoneScoped;
 
-  if (!info.sampledTextures.any() && !info.sampledIndTextures.any()) {
+  const unsigned usedMask = static_cast<unsigned>((info.sampledTextures | info.sampledIndTextures).to_ulong());
+  if (usedMask == 0) {
     // Don't bother re-binding anything
     return {};
   }
 
-  const bool prepared=rlnxGxPreparedOn()!=0; // RL-NX: Stage69 one mode snapshot.
-  PreparedBindingKey key{};uint64_t keyHash=0;
-  if(prepared) {
-    key.generation=texture::current_bind_generation();key.layout=reinterpret_cast<uintptr_t>(sTextureBindGroupLayout.Get());
-    keyHash=rlnx::gxprep::mix(key.generation,key.layout);
-    for(u32 i=0;i<MaxTextures;++i) {
-      const auto& tex=g_gxState.textures[i];
-      const bool used=tex && (info.sampledTextures[i]||info.sampledIndTextures[i]);
-      key.views[i]=reinterpret_cast<uintptr_t>(used?tex.ref->sampleTextureView.Get():sEmptyTextureView.Get());
-      key.samplers[i]=reinterpret_cast<uintptr_t>(used?prepared_sampler(tex):sEmptySampler.Get());
-      keyHash=rlnx::gxprep::mix(rlnx::gxprep::mix(keyHash,key.views[i]),key.samplers[i]);
+  // RL-NX (Stage106/117/121): Collect only active texture slots first and probe 4-entry MRU before building full key.
+  const bool prepared = true;
+  const bool recordStats = rlnxGxPreparedOn() != 0;
+  const uintptr_t emptyView = reinterpret_cast<uintptr_t>(sEmptyTextureView.Get());
+  const uintptr_t emptySampler = reinterpret_cast<uintptr_t>(sEmptySampler.Get());
+  const uint32_t curFrame = gfx::current_frame();
+  const uint32_t curEpoch = gfx::bind_group_cache_epoch();
+  const uint64_t curGen = texture::current_bind_generation();
+  const uintptr_t curLayout = reinterpret_cast<uintptr_t>(sTextureBindGroupLayout.Get());
+  std::array<uintptr_t, MaxTextures> activeViews;
+  std::array<uintptr_t, MaxTextures> activeSamplers;
+  uint64_t keyHash = rlnx::gxprep::mix(curGen ^ (uint64_t(usedMask) << 48), curLayout);
+  unsigned m = usedMask;
+  while (m != 0) {
+    const u32 i = static_cast<u32>(__builtin_ctz(m));
+    m &= m - 1u;
+    const auto& tex = g_gxState.textures[i];
+    if (tex) {
+      activeViews[i] = reinterpret_cast<uintptr_t>(tex.ref->sampleTextureView.Get());
+      activeSamplers[i] = reinterpret_cast<uintptr_t>(prepared_sampler(tex));
+    } else {
+      activeViews[i] = emptyView;
+      activeSamplers[i] = emptySampler;
     }
-    if(auto* cached=sPreparedBindings.find(key,keyHash))if(gfx::touch_bind_group(cached->textureBindGroup)) {
-      static bool reported=false;if(!reported){reported=true;Log.info("GX PREPARED resources reused: exact binding plan");}
-      rlnx::gxprep::note(2);return *cached;
+    keyHash = rlnx::gxprep::mix(rlnx::gxprep::mix(keyHash, activeViews[i]), activeSamplers[i]);
+  }
+  for (int k = 0; k < 4; ++k) {
+    const auto& e = sBindMru[k];
+    if (e.keyHash == keyHash && e.touchedFrame == curFrame && e.cacheEpoch == curEpoch &&
+        e.usedMask == usedMask && e.generation == curGen && e.layout == curLayout) {
+      bool match = true;
+      for (unsigned cm = usedMask; cm != 0; cm &= cm - 1u) {
+        const u32 i = static_cast<u32>(__builtin_ctz(cm));
+        if (e.views[i] != activeViews[i] || e.samplers[i] != activeSamplers[i]) { match = false; break; }
+      }
+      if (match) [[likely]] {
+        if (recordStats) rlnx::gxprep::note(2);
+        return e.groups;
+      }
+    }
+  }
+  auto storeMru = [&](const GXBindGroups& groups) {
+    auto& dst = sBindMru[sBindMruNext];
+    sBindMruNext = (sBindMruNext + 1u) & 3u;
+    dst.keyHash = keyHash;
+    dst.generation = curGen;
+    dst.layout = curLayout;
+    dst.touchedFrame = curFrame;
+    dst.cacheEpoch = curEpoch;
+    dst.usedMask = usedMask;
+    for (unsigned cm = usedMask; cm != 0; cm &= cm - 1u) {
+      const u32 i = static_cast<u32>(__builtin_ctz(cm));
+      dst.views[i] = activeViews[i];
+      dst.samplers[i] = activeSamplers[i];
+    }
+    dst.groups = groups;
+  };
+  PreparedBindingKey key{};
+  key.generation = curGen;
+  key.layout = curLayout;
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    if (usedMask & (1u << i)) {
+      key.views[i] = activeViews[i];
+      key.samplers[i] = activeSamplers[i];
+    } else {
+      key.views[i] = emptyView;
+      key.samplers[i] = emptySampler;
+    }
+  }
+  if (auto* cached = sPreparedBindings.find(key, keyHash)) {
+    if (cached->cacheEpoch == curEpoch && cached->touchedFrame == curFrame) {
+      if (recordStats) rlnx::gxprep::note(2);
+      storeMru(cached->groups);
+      return cached->groups;
+    }
+    if (gfx::touch_bind_group(cached->groups.textureBindGroup)) {
+      cached->touchedFrame = curFrame;
+      cached->cacheEpoch = curEpoch;
+      if (recordStats) {
+        static bool reported = false;
+        if (!reported) { reported = true; Log.info("GX PREPARED resources reused: exact binding plan"); }
+        rlnx::gxprep::note(2);
+      }
+      storeMru(cached->groups);
+      return cached->groups;
     }
   }
   // RL-NX: Stage69 a prepared hit returns above: no full descriptor construction or hashing.
@@ -582,15 +675,8 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   for(u32 i=0;i<MaxTextures;++i) {
     auto& view=textureEntries[i*2];auto& sampler=textureEntries[i*2+1];
     view.binding=i*2;sampler.binding=i*2+1;
-    if(prepared) {
-      view.textureView=reinterpret_cast<WGPUTextureView>(key.views[i]);
-      sampler.sampler=reinterpret_cast<WGPUSampler>(key.samplers[i]);
-    } else {
-      const auto& tex=g_gxState.textures[i];
-      const bool used=tex && (info.sampledTextures[i]||info.sampledIndTextures[i]);
-      view.textureView=used?tex.ref->sampleTextureView.Get():sEmptyTextureView.Get();
-      sampler.sampler=used?gfx::sampler_ref(tex.get_descriptor()).Get():sEmptySampler.Get();
-    }
+    view.textureView=reinterpret_cast<WGPUTextureView>(key.views[i]);
+    sampler.sampler=reinterpret_cast<WGPUSampler>(key.samplers[i]);
   }
   const WGPUBindGroupDescriptor textureBindGroupDescriptor{
       .label = {"GX Texture Bind Group", WGPU_STRLEN},
@@ -599,7 +685,8 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entries = textureEntries.data(),
   };
   const GXBindGroups result{.textureBindGroup=gfx::bind_group_ref(textureBindGroupDescriptor)};
-  if(prepared){sPreparedBindings.put(key,keyHash,result);rlnx::gxprep::note(3);}
+  if(prepared){sPreparedBindings.put(key,keyHash,PreparedBindingEntry{result, curFrame, curEpoch});if(recordStats)rlnx::gxprep::note(3);}
+  storeMru(result);
   return result; // RL-NX: Stage69 misses keep original descriptor/creation path.
 }
 

@@ -1,6 +1,8 @@
 #include "../../../extern/aurora/lib/gx/decoded_stream.hpp" // RL-NX: Stage 67.
 extern "C" int rlnxGxTranslatorActive(); // RL-NX: Stage71 retains producer snapshot lengths.
 extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67 independent control.
+extern "C" uint64_t rlnxBridgeAppendRaw32(const uint8_t* p); // RL-NX (Stage109): direct 32B raw FIFO append.
+extern "C" uint64_t rlnxBridgeAppendRaw(const uint8_t* p, uint32_t n); // RL-NX (Stage109): direct bulk raw FIFO append.
 // GX FIFOs: write-gather pipe -> PI FIFO in memory -> command processor.
 //
 // As on the console, everything the CPU writes to the gather pipe (0xCC008000) lands in the
@@ -238,19 +240,20 @@ void cpLagClear() {
     s_cpRpVis = s_cpRp;
 }
 // the chunk just handed over ends at the current write position, with the read pointer at rp
-void cpLagPush(u32 rp) {
-    const u64 pos = s_gpWritePos();
-    if (s_lagCount && s_lag[(s_lagHead + s_lagCount - 1) % kLagCap].pos == pos) {  // it joined the open record
-        s_lag[(s_lagHead + s_lagCount - 1) % kLagCap].rp = rp;
+inline void cpLagPushPos(u32 rp, u64 pos) {
+    constexpr u32 kLagMask = kLagCap - 1;
+    if (s_lagCount && s_lag[(s_lagHead + s_lagCount - 1) & kLagMask].pos == pos) [[likely]] {
+        s_lag[(s_lagHead + s_lagCount - 1) & kLagMask].rp = rp;
         return;
     }
-    if (s_lagCount == kLagCap) {  // full: the newest entry stands for both (the pointer then lags a little more)
-        s_lag[(s_lagHead + s_lagCount - 1) % kLagCap] = {pos, rp};
+    if (s_lagCount == kLagCap) [[unlikely]] {
+        s_lag[(s_lagHead + s_lagCount - 1) & kLagMask] = {pos, rp};
         return;
     }
-    s_lag[(s_lagHead + s_lagCount) % kLagCap] = {pos, rp};
+    s_lag[(s_lagHead + s_lagCount) & kLagMask] = {pos, rp};
     s_lagCount++;
 }
+void cpLagPush(u32 rp) { cpLagPushPos(rp, s_gpWritePos()); }
 // the read pointer the game may see now
 u32 cpLagRp() {
     const u64 done = s_gpReadPos();
@@ -291,12 +294,18 @@ inline void flushDecodedLocal() {
     s_decPayLen = 0;
     s_decLens.resize(1);
 }
-// RL-NX (Stage102B): Immediate raw FIFO push (no local buffering that could trap BP 0x45 GXSetDrawDone).
+// RL-NX (Stage102B/109): Immediate raw FIFO push with direct bridge append (avoids indirect s_chunkSink + s_gpWritePos).
 inline void flushRawLocal() {}
+inline void pushRawLocal32(const u8* p, u32 rpAfter) {
+    if (s_chunkSink) [[likely]] {
+        const u64 pos = rlnxBridgeAppendRaw32(p);
+        if (cpLagActive()) cpLagPushPos(rpAfter, pos);
+    }
+}
 inline void pushRawLocal(const u8* p, size_t n, u32 rpAfter) {
-    if (s_chunkSink) {
-        s_chunkSink(p, u32(n));
-        if (cpLagActive()) cpLagPush(rpAfter);
+    if (s_chunkSink) [[likely]] {
+        const u64 pos = rlnxBridgeAppendRaw(p, u32(n));
+        if (cpLagActive()) cpLagPushPos(rpAfter, pos);
     }
 }
 void (*s_gpKickHook)() = nullptr;
@@ -710,7 +719,12 @@ void cpRun() {
         u32 stop = s_cpWp > s_cpRp ? s_cpWp : s_cpEnd + 32;
         if ((s_cpCr & CR_BP) && s_cpBp > s_cpRp && s_cpBp < stop) stop = s_cpBp;
         const u32 n = stop - s_cpRp;
+#if defined(__SWITCH__)
+        // RL-NX (Stage110): Direct MEM1 pointer fast path in cpRun() avoids physPtr() call per chunk.
+        const u8* src = (s_cpRp + n <= kGuestRamSize) ? (g_ram + s_cpRp) : physPtr(s_cpRp, n);
+#else
         const u8* src = physPtr(s_cpRp, n);
+#endif
         if (!src) {
             logf("gx", "CP FIFO outside memory: rp %08X wp %08X", s_cpRp, s_cpWp);
             s_cpRp = s_cpWp;
@@ -722,13 +736,13 @@ void cpRun() {
         // read pointer has moved already, as it has for parseChunk.
         if (s_gpAsync) {
             if (s_gpRaw) {
-                pushRawLocal(src, n, s_cpRp);  // RL-NX (Stage102): 4 KiB coalesced raw FIFO push
+                pushRawLocal(src, n, s_cpRp);  // RL-NX (Stage102/109): direct raw FIFO push
             } else gpWalk(src, n);
             continue;
         }
         parseChunk(src, n);
     }
-    cpUpdateIrq();
+    if ((s_cpCr & (CR_OVFINT | CR_UNFINT)) || s_bpHit) cpUpdateIrq();
 }
 
 u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cpReg[lo / 2]; }
@@ -953,16 +967,21 @@ void burst32(const u8* src32) {
         const u32 prevWp = s_cpWp;
         s_cpWp += 32;
         if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
-        // RL-NX (Stage100/102): fast path for linked active GP FIFO without breakpoint (~99% of bursts).
-        if ((s_cpCr & (CR_READ | CR_BP)) == CR_READ && s_cpEnd > s_cpBase && s_cpRp == prevWp && prevWp == wp && s_gpAsync) [[likely]] {
+        // RL-NX (Stage100/102/106/111): fast path for linked active GP FIFO. Distance is 0 before & after
+        // (s_cpRp == prevWp -> s_cpRp = s_cpWp), so overflow/underflow IRQ state cannot change; read src32 (L1 hot).
+        if ((s_cpCr & CR_READ) && (!(s_cpCr & CR_BP) || prevWp != s_cpBp) && s_cpEnd > s_cpBase && s_cpRp == prevWp && prevWp == wp && s_gpAsync) [[likely]] {
             s_cpRp = s_cpWp;
-            if (s_gpRaw) pushRawLocal(dst, 32, s_cpRp);
-            else gpWalk(dst, 32);
-            if (s_cpCr & (CR_OVFINT | CR_UNFINT | CR_BPINT)) cpUpdateIrq();
+            if (s_gpRaw) pushRawLocal32(src32, s_cpRp);
+            else gpWalk(src32, 32);
+            return;
+        }
+        // RL-NX (Stage117): When already halted at breakpoint (or CR_READ off), cpRun() cannot advance s_cpRp;
+        // avoid entering cpRun() on every 32B burst and only evaluate watermarks if OVF/UNF IRQ is enabled.
+        if (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp)) {
+            if (s_cpCr & (CR_OVFINT | CR_UNFINT)) cpUpdateIrq();
             return;
         }
         cpRun();
-        if (!(s_cpCr & CR_READ)) cpUpdateIrq();  // watermarks (cpRun already updated when CR_READ is set)
     }
 }
 void burst() { burst32(s_gp); }
@@ -978,13 +997,18 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         memcpy(g_gpCur, bytes, count); g_gpCur += count; bytes += count; length -= count;
         if (gpLen() == 32) gxGatherBurst();
     }
-    // RL-NX (Stage105): bulk contiguous copy + single raw FIFO push when linked active GP FIFO matches.
-    while (length >= 32 && (s_cpCr & (CR_LINK | CR_READ | CR_BP | CR_OVFINT | CR_UNFINT | CR_BPINT)) == (CR_LINK | CR_READ) &&
+    // RL-NX (Stage105/106/111): bulk contiguous copy + single raw FIFO push when linked active GP FIFO matches.
+    // Allow CR_OVFINT/CR_UNFINT (distance is 0 before & after); push L1-hot `bytes` instead of reading back `dst`.
+    while (length >= 32 && (s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) &&
            s_piEnd && s_cpEnd == s_piEnd && s_cpBase == s_piBase && s_cpEnd > s_cpBase && s_gpAsync && s_gpRaw) {
         const u32 wp = s_piWp & 0x03FFFFE0u;
         if (s_cpRp != s_cpWp || s_cpWp != wp) break;
-        const u32 avail = (s_piEnd + 32u) - wp;
+        if ((s_cpCr & CR_BP) && wp == s_cpBp) break;
+        u32 stop = s_piEnd + 32u;
+        if ((s_cpCr & CR_BP) && s_cpBp > wp && s_cpBp < stop) stop = s_cpBp;
+        const u32 avail = stop - wp;
         const u32 run = std::min(length & ~31u, avail);
+        if (run < 32) break;
 #if defined(__SWITCH__)
         u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
 #else
@@ -1002,9 +1026,43 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         s_cpWp = nwp;
         s_cpRp = nwp;
         s_stats.bytes += run;
-        pushRawLocal(dst, run, s_cpRp);
+        // RL-NX (Stage121): Use 32B inline NEON fast-path when run == 32 (most common burst size).
+        if (run == 32) pushRawLocal32(bytes, s_cpRp);
+        else pushRawLocal(bytes, run, s_cpRp);
         bytes += run;
         length -= run;
+    }
+    // RL-NX (Stage117): bulk MEM1 copy when halted at breakpoint (or CR_READ off) — avoids 32B burst32/cpRun loop.
+    if (length >= 32 && (s_cpCr & CR_LINK) && s_piEnd && s_cpEnd == s_piEnd && s_cpBase == s_piBase &&
+        s_cpEnd > s_cpBase && (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp))) {
+        bool wrote = false;
+        while (length >= 32) {
+            const u32 wp = s_piWp & 0x03FFFFE0u;
+            if (s_cpWp != wp) break;
+            const u32 avail = (s_piEnd + 32u) - wp;
+            const u32 run = std::min(length & ~31u, avail);
+            if (run < 32) break;
+#if defined(__SWITCH__)
+            u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
+#else
+            u8* dst = physPtr(wp, run);
+#endif
+            if (!dst) break;
+            memcpy(dst, bytes, run);
+            u32 nwp = wp + run;
+            u32 wrap = s_piWp & 0x20000000u;
+            if (nwp >= s_piEnd + 32u) {
+                nwp = s_piBase;
+                wrap ^= 0x20000000u;
+            }
+            s_piWp = nwp | wrap;
+            s_cpWp = nwp;
+            s_stats.bytes += run;
+            bytes += run;
+            length -= run;
+            wrote = true;
+        }
+        if (wrote && (s_cpCr & (CR_OVFINT | CR_UNFINT))) cpUpdateIrq();
     }
     while (length >= 32) {
         s_stats.bytes += 32;
@@ -1055,7 +1113,12 @@ void gxGatherBurst() {
     s_stats.bytes += 32;
     burst();
     const u32 rest = gpLen() - 32;
-    if (rest) memcpy(s_gp, s_gp + 32, rest);
+    if (rest) {
+        // RL-NX (Stage108): rest is always 1..7 bytes and s_gp is 64 bytes; fixed 8-byte copy avoids PLT memcpy call.
+        u64 tail;
+        memcpy(&tail, s_gp + 32, 8);
+        memcpy(s_gp, &tail, 8);
+    }
     gpSetLen(rest);
 }
 

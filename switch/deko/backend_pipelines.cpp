@@ -9,7 +9,7 @@ namespace kd {
 // pipelines: the native pipelines, keyed by their own address used as the WebGPU handle.
 // modules: WGSL source and reference count for each shader module handle the adapter gave out.
 std::unordered_map<std::string, Stage> stageCache;
-std::unordered_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
+absl::flat_hash_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
 std::unordered_map<WGPUShaderModule, std::pair<std::string, int>> modules;
 // A shader Tint or uam refuses is the first thing to look at: keep its text and the reason beside the
 // log (logs/deko-fail-<hash>-<stage>.<ext> and .txt), so it can be run through the translator offline.

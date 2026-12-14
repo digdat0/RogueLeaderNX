@@ -216,6 +216,7 @@ void bp_su_scale(u8 reg, u32 value) noexcept {
     tcs.lineOffset = reg_get(value, 1, 18) != 0;
     tcs.pointOffset = reg_get(value, 1, 19) != 0;
   }
+  ++g_gxState.texScaleGen; // RL-NX (Stage121)
 }
 
 // Z mode (0x40)
@@ -1027,6 +1028,8 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
+      g_gxState.posMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
+      ++g_gxState.posMtxGen;
     }
     return true;
   }
@@ -1095,6 +1098,8 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
+      g_gxState.nrmMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
+      ++g_gxState.nrmMtxGen;
     }
     return true;
   }
@@ -1202,6 +1207,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
       }
     }
     if (changed) {
+      ++g_gxState.lightsGen; // RL-NX (Stage118): Invalidate cached light uniform/component blocks.
       g_gxState.dirty |= DirtyUniform;
     }
     return true;

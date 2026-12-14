@@ -52,7 +52,7 @@ std::shared_ptr<Allocation> upload_allocation(uint32_t bytes) {
   }
   return a;
 }
-std::unordered_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
+absl::flat_hash_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
 // A read map in flight: the buffer, the fence after the GPU writes it, and Aurora's callback, which is
 // called from ProcessEvents once Dawn and the fence are both done.
 struct PendingMap {
@@ -70,7 +70,7 @@ struct Layout {
   int refs = 1;
 };
 std::unordered_map<WGPUBindGroupLayout, Layout> layouts;
-std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
+absl::flat_hash_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
 } // namespace kd
 
 // Object creation, external references and native queue operations share an

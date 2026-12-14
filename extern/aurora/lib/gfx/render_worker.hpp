@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +54,15 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_notEmpty;
   std::condition_variable m_notFull;
-  std::deque<QueueItem> m_items;
+  // RL-NX (Stage121): Fixed-capacity ring + waiter flags eliminate deque allocs, empty-poll locks, and spurious notify_one().
+  std::vector<QueueItem> m_ring;
+  size_t m_head = 0;
+  size_t m_tail = 0;
+  size_t m_count = 0;
+  std::atomic<size_t> m_sizeAtomic{0};
+  std::atomic<bool> m_closedAtomic{false};
+  std::atomic<bool> m_consumerWaiting{false};
+  std::atomic<uint32_t> m_producerWaiters{0};
   bool m_closed = false;
 };
 

@@ -36,6 +36,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <absl/container/flat_hash_map.h> // RL-NX (Stage119/Lever A2): Open-addressed flat maps for hot object registries.
 #include <webgpu/webgpu_cpp.h>
 #include <xxhash.h>
 
@@ -224,7 +225,7 @@ struct Buffer {
     mem = active->mem;
   }
 };
-extern std::unordered_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
+extern absl::flat_hash_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
 
 // Bind groups (backend_objects.cpp).
 // One bind group entry: a buffer range (with its dynamic offset slot, if any), a texture view or a
@@ -245,7 +246,7 @@ struct Group {
   uint32_t cachedTexMask = 0;
   int refs = 1;
 };
-extern std::unordered_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
+extern absl::flat_hash_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
 
 // Native shader stages and pipelines (backend_pipelines.cpp).
 // A compiled native shader stage and the binding slots it reads.
@@ -269,7 +270,7 @@ struct Pipeline {
   std::vector<DkVtxBufferState> vertexStates;
   int refs = 1;
 };
-extern std::unordered_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
+extern absl::flat_hash_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
 
 // Recorded commands and the draw state they replay into (backend_commands.cpp).
 using Commands = CommandArena;
@@ -306,6 +307,15 @@ struct State {
   std::shared_ptr<Buffer> index;
   uint64_t indexOffset = 0;
   DkIdxFormat indexFormat = DkIdxFormat_Uint16;
+  // RL-NX (Stage118): Non-owning raw pointers used during direct::flush_gx_batch() replay
+  // to eliminate all per-draw std::shared_ptr atomic refcount traffic.
+  bool fastReplay = false;
+  Pipeline *fastPipeline = nullptr;
+  std::array<Group *, 4> fastGroups{};
+  Buffer *fastIndex = nullptr;
+  inline Pipeline *active_pipeline() const noexcept { return fastReplay ? fastPipeline : pipeline.get(); }
+  inline Group *active_group(size_t i) const noexcept { return fastReplay ? fastGroups[i] : groups[i].group.get(); }
+  inline Buffer *active_index() const noexcept { return fastReplay ? fastIndex : index.get(); }
   uint64_t draws = 0;
   wgpu::TextureView target, depthTarget;
   DkViewport viewport{};

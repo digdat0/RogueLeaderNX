@@ -1669,6 +1669,36 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
+// RL-NX (Stage106): Reserve aligned index staging bytes directly for zero-copy index generation.
+uint8_t* reserve_indices(size_t length, size_t alignment, Range& outRange) {
+  ZoneScoped;
+  if (!check_recording("reserve_indices")) {
+    outRange = {};
+    return nullptr;
+  }
+  auto& target = current_frame_packet().indices;
+  if (!target.owned() && target.size() + length + alignment > target.capacity()) {
+    auto& f = current_frame_packet();
+    Log.fatal("frame buffer overflow reserving {} index bytes: verts {}/{} indices {}/{} uniforms {}/{} storage {}/{}",
+              length, f.verts.size(), f.verts.capacity(), f.indices.size(), f.indices.capacity(), f.uniforms.size(),
+              f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
+  }
+  if (alignment != 0) {
+    const size_t begin = target.size();
+    const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
+    if (alignedBegin > begin) {
+      target.append_zeroes(alignedBegin - begin);
+    }
+  }
+  const size_t begin = target.size();
+  if (length > 0) {
+    target.reserve_extra(length);
+    target.commit_written(length);
+  }
+  outRange = {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+  return target.data() + begin;
+}
+
 Range push_uniform(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_uniform")) {

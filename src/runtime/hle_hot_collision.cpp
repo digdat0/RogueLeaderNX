@@ -15,7 +15,7 @@ bool enabled(){return hotMasterOn() && collisionOn.load(std::memory_order_relaxe
 // a segment. Ordered comparisons reproduce the PPC packed-CR test for NaNs.
 bool segmentBoundsQuick(Ctx& c) {
     if (g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo)) return false;
-    const u8* threshold = nativeSpan(0x80096b80u,4,false);
+    const u8* threshold = arenaPtr(0x80096b80u); // RL-NX (Stage110): static SDA constant in MEM1.
     if (!threshold || c.f[1]!=s2d(ld32be(threshold))) return false;
     const u8* box=nativeSpan(c.r[3]+20,24,false);
     const u8* start=nativeSpan(c.r[4],12,false);

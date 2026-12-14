@@ -119,17 +119,10 @@ void hle_ReverbHIBatch(Ctx& c) {
                 c.f[1]=s2d(d2s(c.f[1]));c.ps1[1]=s2d(d2s(c.ps1[1]));
             }
             wr32(c.r[1]+4,c.lr); // RL-NX: Parent saves LR above its entry stack pointer.
-            // RL-NX: Only disjoint native channels cross threads, after caller-side cross-talk.
-            // A live DSP transaction keeps the serial path, as does every oracle probe.
-            bool parallel=false;
-#if defined(__SWITCH__)
-            if(!g_oracleIo && !musyxDspPending())
-                parallel=rlnxNativeArray([](void* p,uint32_t begin,uint32_t end) {
-                    auto* channels=static_cast<nr::Channel*>(p);
-                    for(uint32_t i=begin;i<end;++i)nr::process(channels[i]);
-                },b.channels,3,1);
-#endif
-            if(!parallel)for(auto& j:b.channels)nr::process(j);
+            // RL-NX (Stage113): Run all 3 reverb channels serially on Core 1 (~0.46 ms/f total).
+            // Offloading via rlnxNativeArray to priority-0x2D native_jobs_c0/c2 behind 0x2C fifo/render
+            // caused a +20.2 ms/f svcWaitSynchronization priority-inversion stall on Switch hardware.
+            for(auto& j:b.channels)nr::process(j);
             finishContext(c,b.channels[2],samples[2],state);
             c.ps1[29]=double(zero);c.ps1[30]=double(half);c.ps1[31]=double(one);
             note(true);return;

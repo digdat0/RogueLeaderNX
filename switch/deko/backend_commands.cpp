@@ -74,7 +74,8 @@ uint64_t breadcrumb_value(uint64_t serial) {
   return reinterpret_cast<volatile const uint64_t *>(gpuReports.cpu)[(serial % kGpuBreadcrumbs) * 2];
 }
 void breadcrumb_context(Breadcrumb &record) {
-  const auto &p = state.pipeline;
+  const Pipeline *p = state.active_pipeline();
+  const Buffer *idx = state.active_index();
   const auto *v = state.target ? find_view(state.target.Get()) : nullptr;
   const auto *d = state.depthTarget ? find_view(state.depthTarget.Get()) : nullptr;
   const auto *t = v ? v->tex : nullptr;
@@ -83,8 +84,8 @@ void breadcrumb_context(Breadcrumb &record) {
   record.targetAddress = t ? dkImageGetGpuAddr(&t->image) : 0;
   record.depthAddress = d ? dkImageGetGpuAddr(&d->tex->image) : 0;
   record.width = t ? t->width : 0; record.height = t ? t->height : 0;
-  record.indexAddress = state.index ? state.index->mem.gpu + state.indexOffset : 0;
-  record.indexBytes = state.index ? state.index->size - state.indexOffset : 0;
+  record.indexAddress = idx ? idx->mem.gpu + state.indexOffset : 0;
+  record.indexBytes = idx ? idx->size - state.indexOffset : 0;
   copy_label(record.pipeline, p ? p->label.c_str() : "<none>");
   copy_label(record.target, t ? t->label.c_str() : "<none>");
 }
@@ -236,9 +237,11 @@ void gpu_operation_begin(const char *name, uint64_t a, uint64_t b, uint64_t c) {
   // SFA-NX (2026-11-18): every operation but single draws leaves a GPU-written marker in steady state
   // too, without v9's flushes (a report per pass, copy, upload and present: a few dozen per frame), so a
   // 2348-0006 names the operation the GPU stopped in. Draws are covered by their pass's begin/end.
-  gpuOperationTracked = steady_v9() || synchronous_operation() ||
-                        (std::strcmp(name, "draw") != 0 && std::strcmp(name, "indexed draw") != 0);
-  if (gpuOperationTracked) breadcrumb_begin();
+  // RL-NX (Stage106): Fast-path draw checkpoint names without 2x strcmp per draw.
+  const bool isDraw = (name[0] == 'd' && name[1] == 'r' && name[2] == 'a') ||
+                      (name[0] == 'i' && name[1] == 'n' && name[2] == 'd');
+  gpuOperationTracked = !isDraw || steady_v9() || synchronous_operation();
+  if (gpuOperationTracked) [[unlikely]] breadcrumb_begin();
 #endif
 }
 void gpu_operation_end(bool flushBoundary) {
@@ -362,16 +365,19 @@ void log_gpu_operation_context() {
   }
 }
 #endif
-// RL-NX (Stage103): O(1) direct binding lookup (replaces linear scan on ~31k slots/frame).
-inline Binding *binding(BoundGroup &g, uint32_t b) {
-  if (!g.group)
+// RL-NX (Stage103/Stage118): O(1) direct binding lookup via raw Group* (zero shared_ptr traffic during fastReplay).
+inline Binding *binding_raw(Group *grp, uint32_t b) {
+  if (!grp)
     return nullptr;
-  if (b < g.group->byBinding.size()) [[likely]]
-    return g.group->byBinding[b];
-  for (auto &e : g.group->entries)
+  if (b < grp->byBinding.size()) [[likely]]
+    return grp->byBinding[b];
+  for (auto &e : grp->entries)
     if (e.binding == b)
       return &e;
   return nullptr;
+}
+inline Binding *binding(BoundGroup &g, uint32_t b) {
+  return binding_raw(g.group.get(), b);
 }
 // A buffer binding's offset plus its dynamic offset, if it has one.
 uint64_t offset(BoundGroup &g, Binding &b) {
@@ -418,22 +424,23 @@ void bind_stage(Stage &s, DkStage stage) {
     if (slot.group >= state.groups.size())
       fatal("Invalid bind group");
     auto &g = state.groups[slot.group];
-    auto *b = binding(g, slot.binding);
+    Group *grp = state.active_group(slot.group);
+    auto *b = binding_raw(grp, slot.binding);
     if (slot.kind == SlotBinding::Kind::Sampler) {
-      // RL-NX (Stage103): cache resolved DkResHandle on immutable Group when texture & sampler share the group.
+      // RL-NX (Stage103/Stage118): cache resolved DkResHandle on immutable Group when texture & sampler share the group.
       DkResHandle h;
-      if (g.group && slot.group == slot.samplerGroup && slot.binding < 16 &&
-          (g.group->cachedTexMask & (1u << slot.binding))) [[likely]] {
-        h = g.group->cachedTexHandles[slot.binding];
+      if (grp && slot.group == slot.samplerGroup && slot.binding < 16 &&
+          (grp->cachedTexMask & (1u << slot.binding))) [[likely]] {
+        h = grp->cachedTexHandles[slot.binding];
       } else {
         auto *sampler = slot.samplerGroup < state.groups.size()
-                            ? binding(state.groups[slot.samplerGroup], slot.samplerBinding)
+                            ? binding_raw(state.active_group(slot.samplerGroup), slot.samplerBinding)
                             : nullptr;
         h = texture_handle(b ? find_view(b->view.Get()) : nullptr,
                            sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
-        if (g.group && slot.group == slot.samplerGroup && slot.binding < 16) {
-          g.group->cachedTexHandles[slot.binding] = h;
-          g.group->cachedTexMask |= (1u << slot.binding);
+        if (grp && slot.group == slot.samplerGroup && slot.binding < 16) {
+          grp->cachedTexHandles[slot.binding] = h;
+          grp->cachedTexMask |= (1u << slot.binding);
         }
       }
       if (state.bindings.texture(cacheStage, slot.slot, h))
@@ -456,7 +463,8 @@ void bind_stage(Stage &s, DkStage stage) {
 // Applies the current pipeline's shaders and fixed-function state when it changed, then binds both
 // stages' resources. Returns false when a shader is not compiled yet (the draw is then skipped).
 bool bind_pipeline() {
-  auto p = state.pipeline;
+  // RL-NX (Stage106/Stage118): Borrow raw Pipeline* (zero shared_ptr traffic during fastReplay).
+  Pipeline *p = state.active_pipeline();
   if (!p)
     fatal("Draw without pipeline");
   // SFA-NX: a stage still in uam's queue (or one uam refused) skips the draw, as the async compile
@@ -466,10 +474,13 @@ bool bind_pipeline() {
   const bool fsReady = shader_usable(p->fs.shader);
   if (!vsReady || !fsReady)
     return false;
-  p->vs.shader->usedDraws.fetch_add(1, std::memory_order_relaxed);
-  p->fs.shader->usedDraws.fetch_add(1, std::memory_order_relaxed);
+  // RL-NX (Stage117): Avoid 2 atomic RMWs per draw once shader is already marked used.
+  if (p->vs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
+    p->vs.shader->usedDraws.store(1, std::memory_order_relaxed);
+  if (p->fs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
+    p->fs.shader->usedDraws.store(1, std::memory_order_relaxed);
   code_make_visible();
-  if (state.boundPipeline != p.get()) {
+  if (state.boundPipeline != p) {
     // Pipeline binds and any fixed/native helper may change driver-side state.
     // A pass reset clears these too; never carry bindings across render passes.
     state.bindings.invalidate();
@@ -487,7 +498,7 @@ bool bind_pipeline() {
                                p->attributes.size());
     dkCmdBufBindVtxBufferState(R.cmd, p->vertexStates.empty() ? nullptr : p->vertexStates.data(),
                                p->vertexStates.size());
-    state.boundPipeline = p.get();
+    state.boundPipeline = p;
   }
   bind_stage(p->vs, DkStage_Vertex);
   bind_stage(p->fs, DkStage_Fragment);
@@ -508,58 +519,59 @@ static float s_viewportDepthNear = 0.f, s_viewportDepthFar = 1.f;
 void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base,
           uint32_t firstInstance) {
   GpuCheckpoint checkpoint(indexed ? "indexed draw" : "draw", count, instances, first);
-  // RL-NX (R2_SKIP_DRAW_RANGE=a:b): drop draws a..b of every pass - a bisection tool for "which draw leaves the
-  // depth buffer holding one value". The readback names a frame, not a draw, and run 3 (9.30) showed the writer
-  // is one draw inside the biggest pass that puts every pixel of the 640x450 picture at 1.0. Halving the range
-  // over a few launches names it with no rebuild, because boot.cfg is read at launch. Diagnostic only.
-  {
-    static const char *range = getenv("R2_SKIP_DRAW_RANGE");
-    if (range) {
-      static const unsigned long long from = std::strtoull(range, nullptr, 10);
-      static const char *colon = std::strchr(range, ':');
-      static const unsigned long long to = colon ? std::strtoull(colon + 1, nullptr, 10) : ~0ull;
-      const unsigned long long index = kd::state.draws;
-      if (index >= from && index < to) {
-        diag_draw(false, 0, false, 0);
-        return;
-      }
+  // RL-NX (Stage117/Stage118): Single hoisted diagnostic gate replaces per-draw static-guard getenv checks (incl. R2_DRAW_REPEAT).
+  struct DrawDiagEnv {
+    const char *range;
+    unsigned long long from, to;
+    bool skipClearDraw, poisonAfterClear, clearAfterClear, clearLog, anyClear;
+    uint64_t poisonStride;
+    uint64_t repeat;
+  };
+  static const DrawDiagEnv s_diag = []() {
+    DrawDiagEnv e{};
+    e.range = getenv("R2_SKIP_DRAW_RANGE");
+    if (e.range) {
+      e.from = std::strtoull(e.range, nullptr, 10);
+      const char *colon = std::strchr(e.range, ':');
+      e.to = colon ? std::strtoull(colon + 1, nullptr, 10) : ~0ull;
+    }
+    e.skipClearDraw = getenv("R2_SKIP_CLEAR_DRAW") != nullptr;
+    const char *poisonEnv = getenv("R2_DEPTH_POISON_AFTER_CLEAR");
+    e.poisonStride = poisonEnv ? std::strtoull(poisonEnv, nullptr, 10) : 0;
+    e.poisonAfterClear = poisonEnv != nullptr;
+    e.clearAfterClear = getenv("R2_DEPTH_CLEAR_AFTER_CLEAR") != nullptr;
+    e.clearLog = getenv("R2_CLEAR_LOG") != nullptr;
+    e.anyClear = e.skipClearDraw || e.poisonAfterClear || e.clearAfterClear || e.clearLog;
+    const char *repeatEnv = getenv("R2_DRAW_REPEAT");
+    e.repeat = repeatEnv ? std::max<uint64_t>(1, std::strtoull(repeatEnv, nullptr, 10)) : 1;
+    return e;
+  }();
+  if (s_diag.range) [[unlikely]] {
+    const unsigned long long index = kd::state.draws;
+    if (index >= s_diag.from && index < s_diag.to) {
+      diag_draw(false, 0, false, 0);
+      return;
     }
   }
   if (!bind_pipeline()) {
     diag_draw(false, 0, false, 0);  // RL-NX: a draw the conversion skipped, not one the game failed to send
     return;
   }
-  // RL-NX (R2_SKIP_CLEAR_DRAW=1): the game clears the EFB with a *quad drawn by the "EFB Clear Pipeline (...)"*
-  // rather than with a pass-level clear, so this draw is the only place a frame's depth clear can be dropped.
-  // Dropping it leaves the previous frame's depth, which in this port's reversed depth (GreaterEqual, 0 =
-  // nearest) rejects everything the camera has moved past - the flicker's recorded picture. It models the
-  // hardware fault so a deliberate frame can be matched against the videos and a fix tested against it.
-  // Diagnostic only: the colour clear the same draw may carry is dropped with it, which costs the frame its
-  // previous colour but not the geometry that matters.
   {
-    static const bool skipClearDraw = getenv("R2_SKIP_CLEAR_DRAW") != nullptr;
-    // RL-NX (R2_DEPTH_POISON_AFTER_CLEAR=1): the game's depth clear is a quad drawn inside the pass, so a
-    // poison written at pass begin is overwritten by it - which is why the first poison attempt changed
-    // nothing. This writes far depth (1.0) at the first draw *after* the clear quad, which is what a stale
-    // buffer looks like to the world's draws, and should remove exactly what the depth test rejects while the
-    // undepth-tested HUD, sprites and starfield stay. Diagnostic only.
-    // The value is a stride: 1 (or any non-number) poisons every frame, n poisons every n-th frame. A stride of
-    // 2 alternates broken and good frames *inside one run*, which is the only comparison that survives the demo
-    // advancing between runs - and the break trigger then dumps exactly such a pair.
-    static const char *poisonEnv = getenv("R2_DEPTH_POISON_AFTER_CLEAR");
-    static const uint64_t poisonStride = poisonEnv ? std::strtoull(poisonEnv, nullptr, 10) : 0;
-    static const bool poisonAfterClear = poisonEnv != nullptr;
-    // RL-NX (R2_DEPTH_CLEAR_AFTER_CLEAR=1): the same point, the other way - clear the depth buffer right after
-    // the game's own depth clear quad instead of trusting it. If that quad is the step a frame loses (a draw
-    // that never rasterises, a state it inherits wrong), the buffer stays stale and the world's depth-tested
-    // geometry is rejected; this re-establishes the empty buffer at exactly the moment the world needs it.
-    static const bool clearAfterClear = getenv("R2_DEPTH_CLEAR_AFTER_CLEAR") != nullptr;
+    const bool skipClearDraw = s_diag.skipClearDraw;
+    const uint64_t poisonStride = s_diag.poisonStride;
+    const bool poisonAfterClear = s_diag.poisonAfterClear;
+    const bool clearAfterClear = s_diag.clearAfterClear;
+    const bool clearLog = s_diag.clearLog;
+    // RL-NX (Stage106/Stage117): Skip per-draw std::string::find("EFB Clear Pipeline") when all clear diagnostics are off.
+    if (s_diag.anyClear) [[unlikely]] {
     static bool pendingPoison = false;
     static bool fullTargetClear = false;  // did the game's clear quad cover the whole target?
     static DkScissor scissor{};  // and the rect it used, for the log
-    const bool isDepthClear = state.pipeline &&
-                              state.pipeline->label.find("EFB Clear Pipeline") != std::string::npos &&
-                              state.pipeline->label.find("depth true") != std::string::npos;
+    const Pipeline *cp = state.active_pipeline();
+    const bool isDepthClear = cp &&
+                              cp->label.find("EFB Clear Pipeline") != std::string::npos &&
+                              cp->label.find("depth true") != std::string::npos;
     const uint64_t poisonFrame = swdk::R.frame + 1;
     const bool poisonThis = poisonAfterClear && (poisonStride <= 1 || poisonFrame % poisonStride == 0);
     if (isDepthClear) {
@@ -569,7 +581,6 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
       // the quad is not its source: the quad writes 0.0 and the repair re-clears the image to 0.0 after it. The
       // line stays because it is the only record of what the game asks a clear to write, and a run where the
       // quad starts writing 1.0 would be a different fault with the same picture.
-      static const bool clearLog = getenv("R2_CLEAR_LOG") != nullptr;
       if (clearLog) {
         // RL-NX: every quad of the frame, not only the first one. Run 4 (9.31) showed a level frame carrying
         // several depth-clear quads - the one that got logged was `0,32 256x256`, a shadow target's - so the
@@ -638,6 +649,7 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
       }
       return;
     }
+    } // end if (skipClearDraw || poisonAfterClear || clearAfterClear || clearLog)
   }
   // RL-NX diagnostic (R2_DRAW_LOG): the uniform data the GPU is given for a few draws, after the game
   // has been running long enough to be past the fade-in. What a 3D draw's model-view and projection
@@ -696,47 +708,39 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
   // RL-NX (R2_DEKO_FRAME_LOG): the two states that decide whether a fragment can paint anything at all - the
   // depth test, and target 0's blend mode as a tag. A pass whose tag changes between frames is a leaked blend
   // mode, and subtract-with-zero-alpha (op 2, factors 01/01) paints nothing while still writing depth.
+  // RL-NX (Stage118): Borrow raw Pipeline* and Buffer* (eliminates per-draw std::shared_ptr atomic refcount copy).
+  Pipeline *p = state.active_pipeline();
   unsigned blendTag = 0;
-  if (state.pipeline && (state.pipeline->color.blendEnableMask & 1)) {
-    const DkBlendState &bs = state.pipeline->blend;
+  if (p && (p->color.blendEnableMask & 1)) {
+    const DkBlendState &bs = p->blend;
     blendTag = ((unsigned(bs.colorBlendOp) & 7u) << 12) | ((unsigned(bs.srcColorBlendFactor) & 0x3fu) << 6) |
                (unsigned(bs.dstColorBlendFactor) & 0x3fu);
     if (!blendTag)
       blendTag = 1;  // blending on, all-zero code: still distinct from off
     // The colour write mask of target 0, in the tag's top nibble: a "blended" draw that writes no colour is a
     // depth or alpha-only pass and cannot paint anything either way, so the mask decides how to read the mode.
-    blendTag |= (unsigned(state.pipeline->write.masks) & 0xFu) << 16;
+    blendTag |= (unsigned(p->write.masks) & 0xFu) << 16;
   }
-  diag_draw(true, blendTag, state.pipeline ? bool(state.pipeline->depth.depthTestEnable) : false,
-            state.pipeline ? unsigned(state.pipeline->depth.depthCompareOp) : 0u);
-  auto p = state.pipeline;
+  diag_draw(true, blendTag, p ? bool(p->depth.depthTestEnable) : false,
+            p ? unsigned(p->depth.depthCompareOp) : 0u);
   // SFA-NX: per-draw GPU cost probe (gpu_timing.cpp): on a probe frame, a stamp before the draw (after its
   // binds, so state changes are not counted) and one after it below
   const bool probe = gpu_timing_draw_sampling();
   if (probe)
     gpu_timing_draw_begin();
+  Buffer *idxBuf = state.active_index();
   auto issue = [&] {
     if (indexed) {
-      if (!state.index)
+      if (!idxBuf)
         fatal("Missing index buffer");
-      if (state.bindings.index(state.index->mem.gpu + state.indexOffset, state.indexFormat))
-        dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, state.index->mem.gpu + state.indexOffset);
+      if (state.bindings.index(idxBuf->mem.gpu + state.indexOffset, state.indexFormat))
+        dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, idxBuf->mem.gpu + state.indexOffset);
       dkCmdBufDrawIndexed(R.cmd, p->topology, count, instances, first, base, firstInstance);
     } else
       dkCmdBufDraw(R.cmd, p->topology, count, instances, first, firstInstance);
   };
-  // RL-NX (R2_DRAW_REPEAT=<n>): issues every draw n times, which makes the GPU - not the CPU - the bottleneck
-  // in the emulator. The console runs this level at 13.7 fps with the GPU behind, and every timing theory here
-  // (a frame's depth or colour still in use while the next frame writes it, a fence taken too early) is
-  // invisible while the emulator's GPU is idle: this is the only way to put the port in the console's
-  // condition without a console. The picture must be identical at any repeat factor (the same draw, same
-  // state, overwritten), so a frame that changes with it is a frame that depends on GPU timing.
-  {
-    static const char *repeatEnv = getenv("R2_DRAW_REPEAT");
-    static const uint64_t repeat = repeatEnv ? std::max<uint64_t>(1, std::strtoull(repeatEnv, nullptr, 10)) : 1;
-    for (uint64_t i = 0; i < repeat; ++i)
-      issue();
-  }
+  for (uint64_t i = 0; i < s_diag.repeat; ++i)
+    issue();
   // SFA-NX: the probe's second stamp, with what identifies the draw: shaders, size, blend and depth state,
   // viewport, and the first texture the fragment stage samples
   if (probe) {
@@ -754,7 +758,7 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
     for (auto &slot : p->fs.slots) {
       if (slot.kind != SlotBinding::Kind::Sampler || slot.group >= state.groups.size())
         continue;
-      auto *b = binding(state.groups[slot.group], slot.binding);
+      auto *b = binding_raw(state.active_group(slot.group), slot.binding);
       auto *v = b ? find_view(b->view.Get()) : nullptr;
       info.tex = v ? v->tex : nullptr;
       break;

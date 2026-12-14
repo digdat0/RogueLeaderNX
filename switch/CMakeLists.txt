@@ -5,7 +5,7 @@
 # Dawn Null backend with no picture. The deko3d renderer is then switched on with -DRL_NX_DEKO=ON,
 # which needs switch/deko ported to this Aurora's gfx::present/window seams (see §D.3).
 cmake_minimum_required(VERSION 3.25)
-project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.0)
+project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.1)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -123,7 +123,8 @@ separate_arguments(RL_NX_GAME_WRAP_ARG UNIX_COMMAND "${RL_NX_GAME_WRAP}")
 separate_arguments(RL_NX_GAME_PIC_ARG UNIX_COMMAND "${RL_NX_GAME_PIC}")
 add_library(game STATIC ${RL_GEN_SOURCES})
 target_include_directories(game PRIVATE "${RL_ROOT}/src/runtime" "${RL_ROOT}/build-switch/gen")
-target_compile_options(game PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
+# RL-NX (Stage108): -fno-math-errno lets Clang emit single-instruction fmadd/fsqrt instead of libm bl <fma>/<fmaf>/<sqrt> calls + register spills.
+target_compile_options(game PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
 
 # RL-NX: guest instruction metering (docs/PERF_PLAN.md phase 0). Off in shipped builds, where the
 # generated code then carries neither the counter nor its branch; RL_NX_ICOUNT=1 switch/build.sh 8 builds
@@ -173,7 +174,8 @@ target_include_directories(runtime PUBLIC
 # so every Aurora struct a runtime TU sees would disagree with the Aurora we compiled. (The desktop
 # build gets it from Aurora's own targets.)
 target_compile_definitions(runtime PRIVATE TARGET_PC)
-target_compile_options(runtime PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
+# RL-NX (Stage108): -fno-math-errno eliminates 135+ libm bl <fma>/<fmaf>/<sqrt> calls in native HLEs (incl. 11/sample in native_reverb::process).
+target_compile_options(runtime PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
 # RL-NX (Stage 10): + rl_turbojpeg
 target_link_libraries(runtime PUBLIC ZLIB::ZLIB rl_zstd rl_turbojpeg PNG::PNG nlohmann_json::nlohmann_json
   aurora::core aurora::gx aurora::vi aurora::pad xxHash::xxhash)
