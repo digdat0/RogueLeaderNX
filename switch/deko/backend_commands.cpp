@@ -4,6 +4,7 @@
 // backend_internal.h for the whole adapter.
 #include "backend_internal.h"
 #include "copy_fsh_dksh.h"
+#include "direct.h"
 #include "present_vsh_dksh.h"
 #ifdef COS_DK_DEBUG_LIB
 #include "probe_fsh_dksh.h"
@@ -183,9 +184,15 @@ uint32_t gpuOperationsPending = 0;
 // complete; v9's policy in steady state cost ~80 submits
 // and +3-6 ms of recording per present, and the game thread's GX wait rose from 6 to 45-230 ms/s.
 // It did not prevent the timeout either (test 6). perf.cfg `gpu_steady_v9 1` restores it everywhere.
-bool steady_v9() {
-  static const bool on = kartpad_opt && kartpad_opt("gpu_steady_v9", 0) != 0;
-  return on;
+// RL-NX (Stage129): Plain cached bool avoids per-draw __cxa_guard_acquire overhead in steady_v9().
+bool g_steadyV9Init = false;
+bool g_steadyV9Val = false;
+inline bool steady_v9() {
+  if (!g_steadyV9Init) [[unlikely]] {
+    g_steadyV9Val = kartpad_opt && kartpad_opt("gpu_steady_v9", 0) != 0;
+    g_steadyV9Init = true;
+  }
+  return g_steadyV9Val;
 }
 #ifdef COS_DK_GPU_BREADCRUMBS
 bool gpuOperationTracked = false;  // this operation's breadcrumb was begun (gpu_operation_begin)
@@ -414,38 +421,101 @@ DkGpuAddr current_immediates() {
 // immediates) to its native slots. BindingCache skips binds whose value did not change since the last draw.
 void bind_stage(Stage &s, DkStage stage) {
   const uint32_t cacheStage = stage == DkStage_Vertex ? 0 : 1;
-  for (auto &slot : s.slots) {
+  // RL-NX (Stage125/127/132): Skip unchanged group 0 (storage) & group 2 (texture) slots even across
+  // pipeline switches when G0/G2 slot layout hashes match; coalesce contiguous changed textures.
+  const bool hadPrev = (state.lastBoundStage[cacheStage] != nullptr);
+  const bool sameStage = (state.lastBoundStage[cacheStage] == &s);
+  auto &prevGroups = state.lastBoundGroups[cacheStage];
+  Group *const curGrps[4] = {state.active_group(0), state.active_group(1), state.active_group(2),
+                             state.active_group(3)};
+  Group *const curG0 = curGrps[0];
+  Group *const curG2 = curGrps[2];
+  const bool skipG0 = (sameStage || (hadPrev && state.lastBoundG0Hash[cacheStage] == s.g0LayoutHash)) &&
+                      curG0 == prevGroups[0];
+  // RL-NX (Stage133): DirectTexSet fast path bypasses wgpu::BindGroup / kd::Group completely on Group 2.
+  const bool useDirectTex = (state.fastReplay && state.fastTexSetId != 0 &&
+                             state.fastTexSetId <= state.fastTexSetCount && state.fastResolvedTexSets != nullptr);
+  const bool skipG2 = useDirectTex
+                          ? ((sameStage || (hadPrev && state.lastBoundG2Hash[cacheStage] == s.g2LayoutHash)) &&
+                             state.fastTexSetId == state.lastBoundDirectTexSetId[cacheStage] && prevGroups[2] == nullptr)
+                          : ((sameStage || (hadPrev && state.lastBoundG2Hash[cacheStage] == s.g2LayoutHash)) &&
+                             state.lastBoundDirectTexSetId[cacheStage] == 0 && curG2 == prevGroups[2]);
+  DkResHandle texBatch[16];
+  uint32_t texBatchStart = 0;
+  uint32_t texBatchCount = 0;
+  auto flushTexBatch = [&] {
+    if (texBatchCount) {
+      dkCmdBufBindTextures(R.cmd, stage, texBatchStart, texBatch, texBatchCount);
+      texBatchCount = 0;
+    }
+  };
+  // RL-NX (Stage129): When G0 & G2 are unchanged and all remaining slots are G0 storage / G2 samplers,
+  // iterate only the leading dynamicSlotCount (Immediates/Uniform) slots.
+  const size_t slotEnd = (skipG0 && skipG2 && s.onlyG0G2Static) ? s.dynamicSlotCount : s.slots.size();
+  for (size_t si = 0; si < slotEnd; ++si) {
+    auto &slot = s.slots[si];
     if (slot.kind == SlotBinding::Kind::Immediates) {
       const DkGpuAddr address = current_immediates();
       if (state.bindings.uniform(cacheStage, slot.slot, address, kImmediateSlotBytes))
         dkCmdBufBindUniformBuffer(R.cmd, stage, slot.slot, address, kImmediateSlotBytes);
       continue;
     }
+    if (slot.kind == SlotBinding::Kind::Sampler) {
+      if (slot.group == 2 && slot.samplerGroup == 2 && skipG2) [[likely]]
+        continue;
+      DkResHandle h;
+      if (useDirectTex && slot.group == 2 && slot.samplerGroup == 2) [[likely]] {
+        const uint32_t idx = (slot.binding >> 1) & 7u;
+        auto &r = state.fastResolvedTexSets[state.fastTexSetId];
+        if (r.resolvedMask & (1u << idx)) [[likely]] {
+          h = r.handles[idx];
+        } else {
+          const auto &ts = state.fastTexSets[state.fastTexSetId - 1];
+          h = texture_handle(find_view(ts.views[idx]), find_sampler(ts.samplers[idx]));
+          r.handles[idx] = h;
+          r.resolvedMask |= static_cast<uint8_t>(1u << idx);
+        }
+      } else {
+        if (slot.group >= state.groups.size())
+          fatal("Invalid bind group");
+        Group *grp = curGrps[slot.group];
+        // RL-NX (Stage103/Stage118): cache resolved DkResHandle on immutable Group when texture & sampler share the group.
+        if (grp && slot.group == slot.samplerGroup && slot.binding < 16 &&
+            (grp->cachedTexMask & (1u << slot.binding))) [[likely]] {
+          h = grp->cachedTexHandles[slot.binding];
+        } else {
+          auto *b = binding_raw(grp, slot.binding);
+          auto *sampler = slot.samplerGroup < state.groups.size()
+                              ? binding_raw(curGrps[slot.samplerGroup], slot.samplerBinding)
+                              : nullptr;
+          h = texture_handle(b ? find_view(b->view.Get()) : nullptr,
+                             sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
+          if (grp && slot.group == slot.samplerGroup && slot.binding < 16) {
+            grp->cachedTexHandles[slot.binding] = h;
+            grp->cachedTexMask |= (1u << slot.binding);
+          }
+        }
+      }
+      if (state.bindings.texture(cacheStage, slot.slot, h)) {
+        if (texBatchCount > 0 && slot.slot == texBatchStart + texBatchCount && texBatchCount < 16) {
+          texBatch[texBatchCount++] = h;
+        } else {
+          flushTexBatch();
+          texBatchStart = slot.slot;
+          texBatch[0] = h;
+          texBatchCount = 1;
+        }
+      }
+      continue;
+    }
+    if (slot.kind == SlotBinding::Kind::Storage && slot.group == 0 && skipG0) [[likely]]
+      continue;
     if (slot.group >= state.groups.size())
       fatal("Invalid bind group");
     auto &g = state.groups[slot.group];
-    Group *grp = state.active_group(slot.group);
+    Group *grp = curGrps[slot.group];
     auto *b = binding_raw(grp, slot.binding);
-    if (slot.kind == SlotBinding::Kind::Sampler) {
-      // RL-NX (Stage103/Stage118): cache resolved DkResHandle on immutable Group when texture & sampler share the group.
-      DkResHandle h;
-      if (grp && slot.group == slot.samplerGroup && slot.binding < 16 &&
-          (grp->cachedTexMask & (1u << slot.binding))) [[likely]] {
-        h = grp->cachedTexHandles[slot.binding];
-      } else {
-        auto *sampler = slot.samplerGroup < state.groups.size()
-                            ? binding_raw(state.active_group(slot.samplerGroup), slot.samplerBinding)
-                            : nullptr;
-        h = texture_handle(b ? find_view(b->view.Get()) : nullptr,
-                           sampler ? find_sampler(sampler->sampler.Get()) : nullptr);
-        if (grp && slot.group == slot.samplerGroup && slot.binding < 16) {
-          grp->cachedTexHandles[slot.binding] = h;
-          grp->cachedTexMask |= (1u << slot.binding);
-        }
-      }
-      if (state.bindings.texture(cacheStage, slot.slot, h))
-        dkCmdBufBindTextures(R.cmd, stage, slot.slot, &h, 1);
-    } else if (b && b->buffer) {
+    if (b && b->buffer) {
       uint64_t off = offset(g, *b);
       if (off > b->buffer->size)
         fatal("Buffer binding offset out of bounds");
@@ -456,9 +526,16 @@ void bind_stage(Stage &s, DkStage stage) {
       else if (slot.kind == SlotBinding::Kind::Storage &&
                state.bindings.storage(cacheStage, slot.slot, b->buffer->mem.gpu + off, n))
         dkCmdBufBindStorageBuffer(R.cmd, stage, slot.slot, b->buffer->mem.gpu + off, n);
-    } else if (slot.kind != SlotBinding::Kind::Immediates)
+    } else
       fatal("Missing buffer binding %u:%u", slot.group, slot.binding);
   }
+  flushTexBatch();
+  state.lastBoundStage[cacheStage] = &s;
+  state.lastBoundG0Hash[cacheStage] = s.g0LayoutHash;
+  state.lastBoundG2Hash[cacheStage] = s.g2LayoutHash;
+  prevGroups[0] = curG0;
+  prevGroups[2] = useDirectTex ? nullptr : curG2;
+  state.lastBoundDirectTexSetId[cacheStage] = useDirectTex ? state.fastTexSetId : 0;
 }
 // Applies the current pipeline's shaders and fixed-function state when it changed, then binds both
 // stages' resources. Returns false when a shader is not compiled yet (the draw is then skipped).
@@ -467,23 +544,25 @@ bool bind_pipeline() {
   Pipeline *p = state.active_pipeline();
   if (!p)
     fatal("Draw without pipeline");
-  // SFA-NX: a stage still in uam's queue (or one uam refused) skips the draw, as the async compile
-  // in backend_pipelines.cpp expects. Both stages are asked so each loads as soon as it is ready and
-  // counts its skipped draws for the worker's queue order.
-  const bool vsReady = shader_usable(p->vs.shader);
-  const bool fsReady = shader_usable(p->fs.shader);
-  if (!vsReady || !fsReady)
-    return false;
-  // RL-NX (Stage117): Avoid 2 atomic RMWs per draw once shader is already marked used.
-  if (p->vs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
-    p->vs.shader->usedDraws.store(1, std::memory_order_relaxed);
-  if (p->fs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
-    p->fs.shader->usedDraws.store(1, std::memory_order_relaxed);
+  if (!p->bothReady) [[unlikely]] {
+    // SFA-NX: a stage still in uam's queue (or one uam refused) skips the draw, as the async compile
+    // in backend_pipelines.cpp expects. Both stages are asked so each loads as soon as it is ready and
+    // counts its skipped draws for the worker's queue order.
+    const bool vsReady = shader_usable(p->vs.shader);
+    const bool fsReady = shader_usable(p->fs.shader);
+    if (!vsReady || !fsReady)
+      return false;
+    // RL-NX (Stage117/125): Mark used once and cache bothReady on Pipeline (skips 2 cross-TU calls + 2 atomics per draw).
+    if (p->vs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
+      p->vs.shader->usedDraws.store(1, std::memory_order_relaxed);
+    if (p->fs.shader->usedDraws.load(std::memory_order_relaxed) == 0) [[unlikely]]
+      p->fs.shader->usedDraws.store(1, std::memory_order_relaxed);
+    p->bothReady = true;
+  }
   code_make_visible();
   if (state.boundPipeline != p) {
-    // Pipeline binds and any fixed/native helper may change driver-side state.
-    // A pass reset clears these too; never carry bindings across render passes.
-    state.bindings.invalidate();
+    // RL-NX (Stage124): Maxwell/deko3d preserves UBO/SSBO/texture bindings across dkCmdBufBindShaders;
+    // pass start and fixed/native helpers still invalidate state.bindings.
     const DkShader *shaders[] = {&p->vs.shader->shader, &p->fs.shader->shader};
     dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindRasterizerState(R.cmd, &p->raster);
@@ -518,7 +597,22 @@ static float s_viewportDepthNear = 0.f, s_viewportDepthFar = 1.f;
 // Issues one draw during replay: binds the pipeline (or skips the draw), then draws once.
 void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base,
           uint32_t firstInstance) {
+  // RL-NX (Stage129): Skip per-draw GpuCheckpoint / steady_v9 / gpuRecent overhead in steady state
+  // when neither GPU checkpoints, gpu_steady_v9, nor a course transition guard is active.
+#if defined(COS_DK_GPU_CHECKPOINTS)
   GpuCheckpoint checkpoint(indexed ? "indexed draw" : "draw", count, instances, first);
+#else
+  struct OptDrawCheckpoint {
+    bool active;
+    OptDrawCheckpoint(bool on, const char *name, uint64_t a, uint64_t b, uint64_t c) : active(on) {
+      if (active) [[unlikely]] gpu_operation_begin(name, a, b, c);
+    }
+    void finish(bool flushBoundary = false) {
+      if (active) [[unlikely]] gpu_operation_end(flushBoundary);
+    }
+  } checkpoint(steady_v9() || kartpad_gpu_transition_guard != nullptr, indexed ? "indexed draw" : "draw", count,
+               instances, first);
+#endif
   // RL-NX (Stage117/Stage118): Single hoisted diagnostic gate replaces per-draw static-guard getenv checks (incl. R2_DRAW_REPEAT).
   struct DrawDiagEnv {
     const char *range;
@@ -1211,6 +1305,15 @@ void __wrap_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t c
                                              uint32_t firstInstance) {
   kd::record_pass(p, [=] { kd::draw(true, count, instances, first, base, firstInstance); });
 }
+// RL-NX (Stage131): Allow aurora.cpp end_frame to defer dkQueueFlush on the main frame submit
+// when kartpad_deko_present follows immediately (which flushes via dkQueuePresentImage).
+static thread_local bool g_deferSubmitFlush = false;
+extern "C" void kartpad_deko_defer_submit_flush(bool defer) { g_deferSubmitFlush = defer; }
+extern "C" void kartpad_deko_flush_if_deferred() {
+  kd::QueueLock queueLock;
+  swdk::flush_if_unflushed();
+}
+
 // Replays every submitted command list into the frame's command buffer, submits it to the GPU, and
 // recycles upload memory whose fences have passed. Dawn's own submit is then called for bookkeeping only.
 void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
@@ -1228,12 +1331,13 @@ void __wrap_wgpuQueueSubmit(WGPUQueue q, size_t n, const WGPUCommandBuffer *b) {
     kd::open();
     for (auto &list : lists)
       list->run();
-    swdk::submit("Aurora queue submit");
+    swdk::submit("Aurora queue submit", !g_deferSubmitFlush);
 #ifdef COS_DK_GPU_FLUSHES
     kd::gpu_operation_queue_submitted();
 #endif
     kd::retire_uploads();
   }
+  kd::direct::end_frame(); // RL-NX (Stage132): Release per-frame direct cache handles outside kd::mutex.
   kd::Lock l(kd::mutex);
   __real_wgpuQueueSubmit(q, n, b);
 }
@@ -1485,15 +1589,21 @@ void __wrap_wgpuCommandEncoderClearBuffer(WGPUCommandEncoder e, WGPUBuffer b, ui
 }
 
 // Queue writes execute before subsequent command buffers, under the same lock.
+// RL-NX (Stage133): Release kd::mutex before kd::open() / memcpy / dkCmdBufCopy* (QueueLock already serializes
+// queue operations) so R1 never stalls in svcArbitrateLock while R2 uploads buffers/textures or waits on fences.
 void __wrap_wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer h, uint64_t off, const void *data,
                                  size_t n) {
   kd::QueueLock queueLock;
-  kd::Lock l(kd::mutex);
-  auto b = kd::required(kd::buffers, h, __func__);
+  std::shared_ptr<kd::Buffer> b;
+  std::shared_ptr<kd::Allocation> temp;
+  {
+    kd::Lock l(kd::mutex);
+    b = kd::required(kd::buffers, h, __func__);
+    temp = kd::upload_allocation(n);
+  }
   kd::GpuCheckpoint checkpoint("buffer upload", off, n);
   kd::open();
   kd::barrier();
-  auto temp = kd::upload_allocation(n);
   memcpy(temp->mem.cpu, data, n);
   dkCmdBufCopyBuffer(swdk::R.cmd, temp->mem.gpu, b->mem.gpu + off, n);
   temp->used();
@@ -1506,18 +1616,21 @@ void __wrap_wgpuQueueWriteTexture(WGPUQueue q, const WGPUTexelCopyTextureInfo *d
                                   const WGPUTexelCopyBufferLayout *layout,
                                   const WGPUExtent3D *size) {
   kd::QueueLock queueLock;
-  kd::Lock l(kd::mutex);
-  kd::open();
-  kd::barrier();
   auto *t = kd::find_texture(dst->texture);
-  kd::GpuCheckpoint checkpoint("texture upload", size->width, size->height, size->depthOrArrayLayers);
   auto v = kd::level_view(t, dst->mipLevel);
   uint32_t row = ((size->width + t->blockW - 1) / t->blockW) * t->blockBytes,
            rows = (size->height + t->blockH - 1) / t->blockH, pitch = (row + 255) & ~255u;
   uint32_t inPitch = layout->bytesPerRow == WGPU_COPY_STRIDE_UNDEFINED ? row : layout->bytesPerRow;
   uint32_t inRows =
       layout->rowsPerImage == WGPU_COPY_STRIDE_UNDEFINED ? rows : layout->rowsPerImage;
-  auto temp = kd::upload_allocation(uint64_t(pitch) * rows * size->depthOrArrayLayers);
+  std::shared_ptr<kd::Allocation> temp;
+  {
+    kd::Lock l(kd::mutex);
+    temp = kd::upload_allocation(uint64_t(pitch) * rows * size->depthOrArrayLayers);
+  }
+  kd::open();
+  kd::barrier();
+  kd::GpuCheckpoint checkpoint("texture upload", size->width, size->height, size->depthOrArrayLayers);
   for (uint32_t z = 0; z < size->depthOrArrayLayers; ++z)
     for (uint32_t y = 0; y < rows; ++y)
       memcpy(temp->mem.cpu + (z * rows + y) * pitch,

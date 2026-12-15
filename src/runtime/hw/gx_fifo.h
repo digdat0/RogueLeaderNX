@@ -73,6 +73,7 @@ void gxGpKick();                  // game thread: about to wait for the GP (idle
 // PE events raised by the stream
 void peToken(u16 token, bool irq);
 void peFinish();
+bool peFinishPending();  // RL-NX (Stage134): true while PE_CTRL finish latch (bit 3) is unacknowledged.
 
 }  // namespace rt
 

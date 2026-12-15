@@ -80,9 +80,9 @@ std::recursive_mutex &kartpad_deko_object_mutex() { return kd::mutex; }
 
 extern "C" {
 // Every buffer gets CPU-visible GPU memory (at least 256 bytes, zero-filled), so mapping is just a pointer.
+// RL-NX (Stage133): Perform allocation + memset outside kd::mutex to eliminate R1/R2 svcArbitrateLock stalls.
 WGPUBuffer __wrap_wgpuDeviceCreateBuffer(WGPUDevice d, const WGPUBufferDescriptor *desc) {
   auto h = __real_wgpuDeviceCreateBuffer(d, desc);
-  kd::Lock l(kd::mutex);
   auto b = std::make_shared<kd::Buffer>();
   b->size = desc->size;
   b->usage = desc->usage;
@@ -92,7 +92,8 @@ WGPUBuffer __wrap_wgpuDeviceCreateBuffer(WGPUDevice d, const WGPUBufferDescripto
   if (!b->mem)
     swdk::fatal("Buffer allocation failed: %llu", (unsigned long long)desc->size);
   memset(b->mem.cpu, 0, desc->size);
-  kd::buffers[h] = b;
+  kd::Lock l(kd::mutex);
+  kd::buffers[h] = std::move(b);
   return h;
 }
 void __wrap_wgpuBufferAddRef(WGPUBuffer h) {

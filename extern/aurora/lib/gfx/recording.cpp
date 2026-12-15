@@ -124,6 +124,7 @@ void set_efb_targets(RenderPass& pass) {
   pass.msaaSamples = layout.sampleCount;
   pass.hasDepth = true;
   pass.hasStencil = false;
+  pass.targetLayoutValid = false; // RL-NX (Stage122)
 }
 
 void set_single_color_target(RenderPass& pass, wgpu::TextureFormat format, const wgpu::Extent3D size,
@@ -135,6 +136,7 @@ void set_single_color_target(RenderPass& pass, wgpu::TextureFormat format, const
   color.view = std::move(view);
   color.resolveView = std::move(resolveView);
   pass.colorAttachmentCount = 1;
+  pass.targetLayoutValid = false; // RL-NX (Stage122)
 }
 
 struct OffscreenCacheKey {
@@ -297,12 +299,21 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
 }
 
 Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
-  // The frame's buffers are fixed-size mapped ranges: say which one ran out, not just abort
-  if (!target.owned() && target.size() + length + alignment > target.capacity()) {
-    auto& f = current_frame_packet();
-    Log.fatal("frame buffer overflow pushing {} bytes: verts {}/{} indices {}/{} uniforms {}/{} storage {}/{}", length,
-              f.verts.size(), f.verts.capacity(), f.indices.size(), f.indices.capacity(), f.uniforms.size(),
-              f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
+  // RL-NX (Stage124/126): Single-check fast path for non-owned mapped GPU frame buffers (reverted push_copy_fast; libc memcpy is faster on A57).
+  if (!target.owned()) [[likely]] {
+    const size_t begin = target.size();
+    const size_t alignedBegin = alignment != 0 ? AURORA_ALIGN(begin, alignment) : begin;
+    if (alignedBegin + length > target.capacity()) [[unlikely]] {
+      auto& f = current_frame_packet();
+      Log.fatal("frame buffer overflow pushing {} bytes: verts {}/{} indices {}/{} uniforms {}/{} storage {}/{}", length,
+                f.verts.size(), f.verts.capacity(), f.indices.size(), f.indices.capacity(), f.uniforms.size(),
+                f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
+    }
+    if (length > 0) {
+      memcpy(target.data() + alignedBegin, data, length);
+    }
+    target.commit_written((alignedBegin - begin) + length);
+    return {static_cast<uint32_t>(alignedBegin), static_cast<uint32_t>(length)};
   }
   if (alignment != 0) {
     const size_t begin = target.size();
@@ -401,6 +412,34 @@ void push_draw_command(DrawCommand data) {
   ++g_recorder.drawCallCount;
 }
 
+// RL-NX (Stage127): Emplace draw command directly into renderPass.commands with a single sizeof(T) memcpy
+// (eliminates 6 redundant struct copies & memmove per draw in push_draw_command -> push_command).
+template <auto Renderer, InlinePayload T>
+void push_draw_command_direct(const T& data) {
+  static_assert(sizeof(T) <= InlineDrawPayloadSize);
+  static_assert(alignof(T) <= alignof(std::max_align_t));
+  gx::scene::native_scene_barrier();
+  if (g_recorder.currentRenderPass == UINT32_MAX)
+    UNLIKELY {
+      Log.warn("Dropping command Draw");
+      return;
+    }
+  auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
+  AURORA_ASSERT(!renderPass.sealed, "Attempted to append command Draw to sealed render pass {}",
+                g_recorder.currentRenderPass);
+  renderPass.hasDraws = true;
+  auto& cmd = renderPass.commands.emplace_back(Command{
+      .type = CommandType::Draw,
+#ifdef AURORA_GFX_DEBUG_GROUPS
+      .debugGroupStack = g_recorder.debugGroupStack,
+#endif
+      .data = {.debugMarkerIndex = 0},
+  });
+  cmd.data.draw.encoder = encode_draw<Renderer, T>;
+  std::memcpy(cmd.data.draw.payload.data(), &data, sizeof(data));
+  ++g_recorder.drawCallCount;
+}
+
 OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
   const auto colorFormat = webgpu::g_efbFormat;
   const auto depthFormat = webgpu::g_graphicsConfig.depthFormat;
@@ -474,7 +513,7 @@ void resume_pass_loading(const RenderPass& prevPass) {
     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
     newPass.colorAttachments[i].clear = false;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands.reserve(8192);  // RL-NX (Stage127): Prevent mid-frame reallocation/memmove on 4300+ draw Hoth passes.
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
@@ -852,6 +891,54 @@ void increment_merged_draw_count() noexcept {
   }
 }
 
+#ifdef AURORA_GFX_DEKO3D
+// RL-NX (Stage133): Register a deduplicated DirectTexSet in the active recording FramePacket.
+// Pins each unique WGPUTextureView once per frame (512-slot per-frame dedup) so views stay alive
+// across frame_overlap=1 until the FramePacket is reset after wgpuQueueSubmit.
+uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureView, 8>& views,
+                                 const std::array<WGPUSampler, 8>& samplers) noexcept {
+  auto& frame = g_recorder.frame();
+  if (frame.directTexSets.capacity() < 512) {
+    frame.directTexSets.reserve(512);
+    frame.retainedTexViews.reserve(256);
+  }
+  struct ViewPinSlot {
+    WGPUTextureView view = nullptr;
+    uint64_t frameId = UINT64_MAX;
+  };
+  static std::array<ViewPinSlot, 512> s_viewPinCache{};
+  const uint64_t fid = frame.frameId;
+  for (unsigned m = usedMask; m != 0; m &= m - 1u) {
+    const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+    WGPUTextureView v = views[i];
+    if (!v) continue;
+    const size_t h = ((reinterpret_cast<uintptr_t>(v) >> 5) ^ (reinterpret_cast<uintptr_t>(v) >> 14)) & 511u;
+    bool pinned = false;
+    for (size_t p = 0; p < 4; ++p) {
+      auto& slot = s_viewPinCache[(h + p) & 511u];
+      if (slot.frameId == fid && slot.view == v) {
+        pinned = true;
+        break;
+      }
+      if (slot.frameId != fid) {
+        slot = {v, fid};
+        wgpuTextureViewAddRef(v);
+        frame.retainedTexViews.push_back(wgpu::TextureView::Acquire(v));
+        pinned = true;
+        break;
+      }
+    }
+    if (!pinned) {
+      s_viewPinCache[h] = {v, fid};
+      wgpuTextureViewAddRef(v);
+      frame.retainedTexViews.push_back(wgpu::TextureView::Acquire(v));
+    }
+  }
+  frame.directTexSets.push_back(kd::direct::DirectTexSet{usedMask, views, samplers});
+  return static_cast<uint32_t>(frame.directTexSets.size()); // 1-based ID
+}
+#endif
+
 } // namespace detail
 
 void queue_texture_upload(TextureUpload upload) {
@@ -953,7 +1040,14 @@ void begin_color_pass(const ColorPassDescriptor& desc) {
   color.loadOp = desc.colorLoadOp;
   color.storeOp = desc.colorStoreOp;
   color.clear = desc.colorLoadOp == wgpu::LoadOp::Clear;
-  pass.commands.reserve(128);
+  // RL-NX (Stage134): Reuse pre-allocated RenderPass::commands capacity from FramePacket pool.
+  if (!frame.recycledCommandVecs.empty()) {
+    pass.commands = std::move(frame.recycledCommandVecs.back());
+    frame.recycledCommandVecs.pop_back();
+    pass.commands.clear();
+  } else {
+    pass.commands.reserve(256);
+  }
   frame.renderPasses.emplace_back(std::move(pass));
   g_recorder.currentRenderPass = static_cast<uint32_t>(frame.renderPasses.size() - 1);
 
@@ -1121,7 +1215,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
     sceneColor.clearValue = clearColorValue;
   }
   const bool colorClearDraw = clearColor && !fullColorClear;
-  newPass.commands.reserve(2048);
+  newPass.commands.reserve(8192);  // RL-NX (Stage127): Prevent mid-frame reallocation/memmove on 4300+ draw Hoth passes.
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
 
@@ -1231,6 +1325,12 @@ bool has_normal_attachment() noexcept {
 RenderTargetLayout get_render_target_layout() noexcept {
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout called outside of a frame");
   return current_render_passes()[g_recorder.currentRenderPass].target_layout();
+}
+
+// RL-NX (Stage122): Zero-copy cached layout key for per-draw pipeline validity check.
+uint64_t get_render_target_layout_key() noexcept {
+  CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout_key called outside of a frame");
+  return current_render_passes()[g_recorder.currentRenderPass].target_layout().key;
 }
 
 bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
@@ -1611,18 +1711,18 @@ bool push_scene_batch(std::unique_ptr<std::vector<gx::SceneDrawData>> batch) {
   std::shared_ptr<const std::vector<gx::SceneDrawData>> owner(std::move(batch));
   const auto* records=owner.get();
   current_frame_packet().sceneLeases.push_back(std::move(owner));
-  for (const auto& draw:*records) push_draw_command(make_draw_command<gx::render_scene>(gx::SceneDrawRef{&draw}));
+  for (const auto& draw:*records) push_draw_command_direct<gx::render_scene>(gx::SceneDrawRef{&draw});
   return true;
 }
 template <>
 void push_draw_command(gx::DrawData data) {
-  push_draw_command(make_draw_command<gx::render>(data));
+  push_draw_command_direct<gx::render>(data);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 template <>
 void push_draw_command(rmlui::DrawData data) {
-  push_draw_command(make_draw_command<rmlui::render>(data));
+  push_draw_command_direct<rmlui::render>(data);
 }
 #endif
 
@@ -1669,7 +1769,7 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
-// RL-NX (Stage106): Reserve aligned index staging bytes directly for zero-copy index generation.
+// RL-NX (Stage106/131): Reserve aligned index staging bytes directly for zero-copy index generation.
 uint8_t* reserve_indices(size_t length, size_t alignment, Range& outRange) {
   ZoneScoped;
   if (!check_recording("reserve_indices")) {
@@ -1677,11 +1777,19 @@ uint8_t* reserve_indices(size_t length, size_t alignment, Range& outRange) {
     return nullptr;
   }
   auto& target = current_frame_packet().indices;
-  if (!target.owned() && target.size() + length + alignment > target.capacity()) {
-    auto& f = current_frame_packet();
-    Log.fatal("frame buffer overflow reserving {} index bytes: verts {}/{} indices {}/{} uniforms {}/{} storage {}/{}",
-              length, f.verts.size(), f.verts.capacity(), f.indices.size(), f.indices.capacity(), f.uniforms.size(),
-              f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
+  // RL-NX (Stage131): Non-owned mapped GPU buffer fast path (skips append_zeroes + reserve_extra).
+  if (!target.owned()) [[likely]] {
+    const size_t begin = target.size();
+    const size_t alignedBegin = alignment != 0 ? AURORA_ALIGN(begin, alignment) : begin;
+    if (alignedBegin + length > target.capacity()) [[unlikely]] {
+      auto& f = current_frame_packet();
+      Log.fatal("frame buffer overflow reserving {} index bytes: verts {}/{} indices {}/{} uniforms {}/{} storage {}/{}",
+                length, f.verts.size(), f.verts.capacity(), f.indices.size(), f.indices.capacity(), f.uniforms.size(),
+                f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
+    }
+    target.commit_written((alignedBegin - begin) + length);
+    outRange = {static_cast<uint32_t>(alignedBegin), static_cast<uint32_t>(length)};
+    return target.data() + alignedBegin;
   }
   if (alignment != 0) {
     const size_t begin = target.size();
@@ -1707,7 +1815,7 @@ Range push_uniform(const uint8_t* data, size_t length) {
   return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
 }
 
-// RL-NX: Reserve before exposing a pointer; commit only the bytes the writer actually appended.
+// RL-NX (Stage131): Reserve before exposing a pointer; fast-path non-owned mapped GPU buffers without reserve_extra/append_zeroes.
 bool try_fill_uniform(size_t capacity, UniformFill fill, const void* context, Range& range) {
   if (!g_recorder.active() || !fill || capacity == 0) return false;
   auto& target = current_frame_packet().uniforms;
@@ -1716,8 +1824,15 @@ bool try_fill_uniform(size_t capacity, UniformFill fill, const void* context, Ra
   const size_t aligned = alignment ? AURORA_ALIGN(begin, alignment) : begin;
   if (aligned < begin || capacity > SIZE_MAX - aligned) return false;
   const size_t padding = aligned - begin;
-  // RL-NX: A conservative upper bound may not fit although the old exact-size copy does; leave it untouched.
-  if (!target.owned() && aligned + capacity > target.capacity()) return false;
+  if (!target.owned()) [[likely]] {
+    // RL-NX: A conservative upper bound may not fit although the old exact-size copy does; leave it untouched.
+    if (aligned + capacity > target.capacity()) return false;
+    UniformWriter writer{target.data() + aligned, capacity}; // RL-NX: no scratch buffer or growth checks.
+    fill(writer, context);
+    target.commit_written(padding + writer.size());
+    range = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(writer.size())};
+    return true;
+  }
   target.reserve_extra(padding + capacity);
   if (padding) target.append_zeroes(padding);
   UniformWriter writer{target.data() + aligned, capacity}; // RL-NX: no scratch buffer or growth checks.

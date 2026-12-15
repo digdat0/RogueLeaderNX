@@ -14,7 +14,9 @@
 
 namespace rt {
 
+#if !defined(__SWITCH__) || defined(RL_NX_TRACE)
 bool g_trace = false;
+#endif
 // RL-NX: Register calls start off until the hardware comparison is complete.
 bool g_regCallEnabled = false;
 void setRegCall(bool on) {
@@ -134,7 +136,9 @@ void debugInit() {
             s_logFnLr.push_back(lr);
             while (*p == ',' || *p == ' ') p++;
         }
+#if !defined(__SWITCH__) || defined(RL_NX_TRACE)
         if (!s_logFns.empty()) g_trace = true;
+#endif
     }
     if (const char* v = getenv("R2_DCBZ")) {  // RL-NX: whoever clears the matrix pool clears it with dcbz
         char* end = nullptr;

@@ -557,8 +557,9 @@ void menuApplyBootPrefs() {
     rlnxGxPreparedSet(envOn("R2_GX_PREPARED")); // RL-NX: Stage69 defaultOFF pending hardware.
     rlnxGxDecodedSet(envOn("R2_GX_DECODED")); // RL-NX: Stage 67 default OFF pending device comparison.
     setBridgeBpFast(envOn("R2_BRIDGE_BP_FAST")); // RL-NX: Stage 63 default OFF until hardware A/B.
-    rlnxFifoLightBlockSet(envOn("R2_FIFO_LIGHT_BLOCK")); // RL-NX: Stage 64 default OFF pending hardware.
-    rlnxLightCacheSet(envOn("R2_LIGHT_CACHE")); // RL-NX:
+    // RL-NX (Stage131): Default FIFO light block and light cache ON (unless explicitly disabled in env).
+    rlnxFifoLightBlockSet(!getenv("R2_FIFO_LIGHT_BLOCK") || envOn("R2_FIFO_LIGHT_BLOCK"));
+    rlnxLightCacheSet(!getenv("R2_LIGHT_CACHE") || envOn("R2_LIGHT_CACHE"));
     rt::logf("opts","LIGHT CACHE %s (R2_LIGHT_CACHE / - menu LIGHT CACHE)",rlnxLightCacheOn()?"on":"off");
     rt::setStallTrace(envOn("R2_STALL_TRACE"));  // RL-NX:
     rt::gfx::setBridgeTiming(envOn("R2_BRIDGE_TIMING"));  // RL-NX:
@@ -568,7 +569,8 @@ void menuApplyBootPrefs() {
     rt::logf("opts","INDEX PATTERNS %s (R2_INDEX_PATTERNS / - menu INDEX PATTERNS)",rlnxIndexPatternsOn()?"on":"off");
     rlnxNativeTerrainSet(envOn("R2_NATIVE_TERRAIN")); // RL-NX: default off, independent of timing.
     rlnxTerrainTimingSet(envOn("R2_TERRAIN_TIMING")); // RL-NX:
-    rlnxUniformDirectSet(envOn("R2_UNIFORM_DIRECT")); // RL-NX: saved setting, default off.
+    // RL-NX (Stage131): Default direct uniform write ON to eliminate 2.5 KB/draw double-copy.
+    rlnxUniformDirectSet(!getenv("R2_UNIFORM_DIRECT") || envOn("R2_UNIFORM_DIRECT"));
     rt::logf("opts","UNIFORM DIRECT %s (R2_UNIFORM_DIRECT / - menu UNIFORM DIRECT)",rlnxUniformDirectOn()?"on":"off");
     rt::setPsqLoop(envOn("R2_QPS_LOOP")); // RL-NX: default off, saved Debug control.
     rt::setNativeVectors(envOn("R2_NATIVE_VECTORS")); // RL-NX: honor console boot settings.

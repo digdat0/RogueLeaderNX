@@ -33,12 +33,21 @@ inline bool finiteWords(const u8* p,unsigned count) {
         if ((ld32be(p + 4 * i) & 0x7F800000u) == 0x7F800000u) [[unlikely]] return false;
     return true;
 }
+// RL-NX (Stage130): Inline MEM1 fast-path wrapper over nativeSpan to avoid out-of-line calls on every cull.
+__attribute__((always_inline)) inline const u8* fastCullRead(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    return nativeSpan(a, n, false);
+}
+__attribute__((always_inline)) inline u8* fastCullWrite(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    return nativeSpan(a, n, true);
+}
 bool sphereCull(Ctx& c) {
     if(c.r[1]<0x80000000u+48 || c.r[1]>=0x90000000u)return false; // RL-NX: cached guest stack only.
     if(g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo) || !std::isfinite(c.f[1])) return false;
-    const u8* view=nativeSpan(c.r[3],104,false);
-    const u8* point=nativeSpan(c.r[4],12,false);
-    u8* frame=nativeSpan(c.r[1]-48,48,true);
+    const u8* view=fastCullRead(c.r[3],104);
+    const u8* point=fastCullRead(c.r[4],12);
+    u8* frame=fastCullWrite(c.r[1]-48,48);
     if(!view || !point || !frame || nativeOverlap(frame,48,view,104) || nativeOverlap(frame,48,point,12) ||
        !finiteWords(view+32,18) || !finiteWords(point,3)) return false;
     const float x=bflt(ld32be(point)),y=bflt(ld32be(point+4)),z=bflt(ld32be(point+8));
@@ -68,10 +77,10 @@ bool sphereCull(Ctx& c) {
 bool boxCull(Ctx& c) {
     if(c.r[1]<0x80000000u+72 || c.r[1]>=0x90000000u)return false; // RL-NX: cached guest stack only.
     if(g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo)) return false;
-    const u8* view=nativeSpan(c.r[3],112,false);
-    const u8* point=nativeSpan(c.r[4],12,false);
-    const u8* edges=nativeSpan(c.r[5],36,false);
-    u8* frame=nativeSpan(c.r[1]-72,72,true);
+    const u8* view=fastCullRead(c.r[3],112);
+    const u8* point=fastCullRead(c.r[4],12);
+    const u8* edges=fastCullRead(c.r[5],36);
+    u8* frame=fastCullWrite(c.r[1]-72,72);
     if(!view || !point || !edges || !frame || nativeOverlap(frame,72,view,112) ||
        nativeOverlap(frame,72,point,12) || nativeOverlap(frame,72,edges,36) ||
        !finiteWords(view+32,20) || !finiteWords(point,3) || !finiteWords(edges,9)) return false;
@@ -112,34 +121,43 @@ bool boxCull(Ctx& c) {
 bool objectCull(Ctx& c) {
     if(g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo)) return false;
     const u32 sp=c.r[1],viewAddress=c.r[3];
-    const u8* object=nativeSpan(c.r[4]+32,4,false);
-    u8* frame=nativeSpan(sp-208,216,true);
-    if(!object || !frame || sp<0x800000d0u || sp>=0x90000000u || nativeOverlap(frame,216,object,4)) return false;
+    const u8* object=fastCullRead(c.r[4]+32,4);
+    if(!object || sp<0x800000d0u || sp>=0x90000000u) return false;
     const u32 boundsAddress=ld32be(object);
+    u8* frame=nullptr;
     if(!boundsAddress) {
+        frame=fastCullWrite(sp-208,216);
+        if(!frame || nativeOverlap(frame,216,object,4)) return false;
         st32be(frame+212,c.lr);c.r[3]=1;
         c.f[1]=s2d(d2s(c.f[1]));c.ps1[1]=s2d(d2s(c.ps1[1]));
         for(unsigned i:{27u,29u,30u,31u})c.ps1[i]=s2d(d2s(c.ps1[i]));
         return true;
     }
-    const u8* bounds=nativeSpan(boundsAddress,64,false);
-    const u8* matrix=nativeSpan(c.r[5],48,false);
-    const u8* view=nativeSpan(viewAddress,112,false);
+    const u8* bounds=fastCullRead(boundsAddress,64);
+    const u8* matrix=fastCullRead(c.r[5],48);
+    const u8* view=fastCullRead(viewAddress,112);
     const u8* coefficient=arenaPtr(0x8009aaD8u); // RL-NX (Stage110): static SDA constant in MEM1 (r2-16200).
+    // RL-NX (Stage131): Skip frame resolution + 5x nativeOverlap on non-oracle path (never writes frame),
+    // and defer OBB finiteWords(bounds+16, 12) until sphereAccepted.
     if(!bounds || !matrix || !view || !coefficient ||
-       nativeOverlap(frame,216,bounds,64) || nativeOverlap(frame,216,matrix,48) ||
-       nativeOverlap(frame,216,view,112) || nativeOverlap(frame,216,coefficient,4) ||
-       !finiteWords(bounds,16) || !finiteWords(matrix,12) || !finiteWords(view+32,20)) return false;
+       !finiteWords(bounds,4) || !finiteWords(matrix,12) || !finiteWords(view+32,20)) return false;
+    if(g_oracleIo) {
+        frame=fastCullWrite(sp-208,216);
+        if(!frame || nativeOverlap(frame,216,object,4) ||
+           nativeOverlap(frame,216,bounds,64) || nativeOverlap(frame,216,matrix,48) ||
+           nativeOverlap(frame,216,view,112) || nativeOverlap(frame,216,coefficient,4) ||
+           !finiteWords(bounds+16,12)) return false;
+    }
     std::array<std::array<float,3>,5> vectors;
     constexpr unsigned offsets[]={0,16,28,40,52};
 #if defined(__aarch64__)
-    // RL-NX: Three transform rows share one NEON multiply/fused-add sequence.
+    // RL-NX (Stage130): Transform sphere center (i=0) first; only transform OBB center+axes (i=1..4) if sphere is accepted (non-oracle).
     std::array<std::array<float,4>,4> columns{};
     for(unsigned row=0;row<3;++row)for(unsigned col=0;col<4;++col)
         columns[col][row]=bflt(ld32be(matrix+16*row+4*col));
     const auto cx=vld1q_f32(columns[0].data()),cy=vld1q_f32(columns[1].data());
     const auto cz=vld1q_f32(columns[2].data()),ct=vld1q_f32(columns[3].data());
-    for(unsigned i=0;i<5;++i) {
+    auto xformVec = [&](unsigned i) __attribute__((always_inline)) -> bool {
         const float x=bflt(ld32be(bounds+offsets[i])),y=bflt(ld32be(bounds+offsets[i]+4));
         const float z=bflt(ld32be(bounds+offsets[i]+8));
         const auto lane0=vfmaq_n_f32(vmulq_n_f32(cx,x),cz,z);
@@ -150,18 +168,24 @@ bool objectCull(Ctx& c) {
             if(!std::isfinite(result[row])) return false;
             vectors[i][row]=result[row];
         }
-    }
+        return true;
+    };
+    if(!xformVec(0)) return false;
 #else
-    for(unsigned i=0;i<5;++i)for(unsigned row=0;row<3;++row) {
-        const float x=bflt(ld32be(bounds+offsets[i])),y=bflt(ld32be(bounds+offsets[i]+4));
-        const float z=bflt(ld32be(bounds+offsets[i]+8));
-        const u8* m=matrix+16*row;
-        const float lane0=fmaF(z,bflt(ld32be(m+8)),x*bflt(ld32be(m)));
-        const float lane1=i<2?fmaF(1.0f,bflt(ld32be(m+12)),y*bflt(ld32be(m+4))):
-            fmaF(z,0.0f,y*bflt(ld32be(m+4)));
-        vectors[i][row]=lane0+lane1;
-        if(!std::isfinite(vectors[i][row])) return false;
-    }
+    auto xformVec = [&](unsigned i) -> bool {
+        for(unsigned row=0;row<3;++row) {
+            const float x=bflt(ld32be(bounds+offsets[i])),y=bflt(ld32be(bounds+offsets[i]+4));
+            const float z=bflt(ld32be(bounds+offsets[i]+8));
+            const u8* m=matrix+16*row;
+            const float lane0=fmaF(z,bflt(ld32be(m+8)),x*bflt(ld32be(m)));
+            const float lane1=i<2?fmaF(1.0f,bflt(ld32be(m+12)),y*bflt(ld32be(m+4))):
+                fmaF(z,0.0f,y*bflt(ld32be(m+4)));
+            vectors[i][row]=lane0+lane1;
+            if(!std::isfinite(vectors[i][row])) return false;
+        }
+        return true;
+    };
+    if(!xformVec(0)) return false;
 #endif
     const float radius=bflt(ld32be(bounds+12));
     const float rz=float(double(radius)*double(bflt(ld32be(matrix+32))));
@@ -175,6 +199,78 @@ bool objectCull(Ctx& c) {
     const float scale=bflt(ld32be(coefficient));
     const float sphereRadius=float(double(scale)*transformedRadius);
     if(!std::isfinite(sphereRadius)) return false;
+    // RL-NX (Stage130): Direct inline sphere+OBB frustum test on non-oracle path eliminates 7 redundant nativeSpan calls,
+    // 47 redundant finiteWords checks, dead stack saves/reloads, and OBB transform on sphere-culled objects.
+    if (!g_oracleIo) [[likely]] {
+        const float sx=vectors[0][0], sy=vectors[0][1], sz=vectors[0][2];
+        c.f[2]=s2d(fbits(sz)); c.ps1[2]=1.0;
+        for(unsigned i=14;i<=18;++i) c.ps1[i]=s2d(d2s(c.ps1[i]));
+        // RL-NX (Stage134): Load the 4 frustum planes once (NEON byte-swap on AArch64) and reuse for sphere + OBB tests.
+        alignas(16) float pl[4][4];
+#if defined(__aarch64__)
+        for(unsigned i=0;i<4;++i) {
+            const uint8x16_t raw = vld1q_u8(view + 32 + 16*i);
+            vst1q_f32(pl[i], vreinterpretq_f32_u8(vrev32q_u8(raw)));
+        }
+#else
+        for(unsigned i=0;i<4;++i) {
+            const u8* plane=view+32+16*i;
+            pl[i][0]=bflt(ld32be(plane)); pl[i][1]=bflt(ld32be(plane+4));
+            pl[i][2]=bflt(ld32be(plane+8)); pl[i][3]=bflt(ld32be(plane+12));
+        }
+#endif
+        const float nearZ = bflt(ld32be(view+100));
+        bool sphereAccepted=!(sz<nearZ);
+        if(sphereAccepted) {
+            bool outside[4];
+            for(unsigned i=0;i<4;++i) {
+                const float xy=pl[i][0]*sx+pl[i][1]*sy;
+                const float value=xy+pl[i][2]*sz;
+                const float boundary=pl[i][3]-sphereRadius;
+                outside[i]=value<boundary;
+            }
+            c.ps1[14]=s2d(fbits(pl[1][3]-sphereRadius));
+            c.ps1[15]=s2d(fbits(pl[2][3]));
+            c.ps1[16]=s2d(fbits(pl[2][3]-sphereRadius));
+            c.ps1[17]=s2d(fbits(pl[3][3]));
+            c.ps1[18]=s2d(fbits(pl[3][3]-sphereRadius));
+            sphereAccepted=!(outside[0]||outside[1]||outside[2]||outside[3]);
+        }
+        if(sphereAccepted) {
+            if(!finiteWords(bounds+16,12) || !xformVec(1) || !xformVec(2) || !xformVec(3) || !xformVec(4)) return false;
+            const float bx=vectors[1][0], by=vectors[1][1], bz=vectors[1][2];
+            double ps1_14=s2d(d2s(c.ps1[14])), ps1_15=s2d(d2s(c.ps1[15]));
+            bool boxAccepted=!(bz<nearZ);
+            unsigned planeIndex=0;
+            if(boxAccepted) {
+                for(;planeIndex<4;++planeIndex) {
+                    const float a=pl[planeIndex][0], b=pl[planeIndex][1];
+                    const float az=pl[planeIndex][2], d=pl[planeIndex][3];
+                    const float p0=std::fabs((a*vectors[2][0]+b*vectors[2][1])+az*vectors[2][2]);
+                    const float p1=std::fabs((a*vectors[3][0]+b*vectors[3][1])+az*vectors[3][2]);
+                    const float p2=std::fabs((a*vectors[4][0]+b*vectors[4][1])+az*vectors[4][2]);
+                    const float rad=(p0+p1)+p2;
+                    const float center=(a*bx+b*by)+az*bz;
+                    ps1_14=s2d(fbits(d)); ps1_15=s2d(fbits(d-rad));
+                    if(center<d-rad) { boxAccepted=false; ++planeIndex; break; }
+                }
+            }
+            c.f[1]=s2d(fbits(bz)); c.ps1[1]=1.0;
+            c.ps1[14]=ps1_14; c.ps1[15]=ps1_15;
+            for(unsigned i=0;i<3;++i) { c.ps1[16+2*i]=s2d(fbits(vectors[2+i][1])); c.ps1[17+2*i]=1.0; }
+            c.f[2]=s2d(ld32be(view+32+16*planeIndex));
+            c.ps1[2]=s2d(ld32be(view+36+16*planeIndex));
+            c.r[3]=boxAccepted;
+        } else {
+            c.f[1]=s2d(fbits(sphereRadius));
+            c.ps1[1]=s2d(fbits(sphereRadius));
+            c.r[3]=0;
+        }
+        c.ps1[27]=s2d(fbits(rz)); c.ps1[28]=transformedRadius; c.ps1[29]=s2d(fbits(ry));
+        c.ps1[30]=s2d(fbits(matrixY)); c.ps1[31]=s2d(fbits(scale));
+        return true;
+    }
+    if(!xformVec(1) || !xformVec(2) || !xformVec(3) || !xformVec(4)) return false;
     u8* own=frame+72;
     st32be(own,sp);st32be(own+140,c.lr);
     for(unsigned i=0;i<5;++i)wr64S(memBase(),sp-136+96+8*i,dbits(c.f[27+i]));
@@ -212,27 +308,27 @@ void note(const char* phase,const Entry& entry){
     logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
          (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
 }
-void run(unsigned index,Ctx& c){
-    auto& entry=entries[index];
+template<bool (*Native)(Ctx&), void (*Orig)(Ctx&)>
+__attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c) {
 #if defined(RL_NX_ORACLE)
     oracleProbe(entry.address,c);
 #endif
-    if(enabled(entry) && entry.native(c)){
-        if(g_oracleIo)logf("hot-oracle","%08X ran native",entry.address);
+    if(enabled(entry) && Native(c)) [[likely]] {
+        if(g_oracleIo) [[unlikely]] logf("hot-oracle","%08X ran native",entry.address);
         else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
         return;
     }
     if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
-    entry.translated(c);
+    Orig(c);
 }
 } // namespace
 void hotCullingTotals(const char* phase){for(const auto& entry:entries)note(phase,entry);}
 void hotCullingBoot(bool on){for(auto& entry:entries)entry.disabled=hotFunctionDisabled(entry.address);groupOn.store(on);}
 void setHotCulling(bool on){groupOn.store(on);hotCullingTotals("culling");}
 bool hotCullingOn(){return groupOn.load();}
-void hle_SphereCullHot(Ctx& c){run(0,c);}
-void hle_BoxCullHot(Ctx& c){run(1,c);}
-void hle_ObjectCullHot(Ctx& c){run(2,c);}
+void hle_SphereCullHot(Ctx& c){runDirect<sphereCull,f_7FD2900C_orig>(entries[0],c);}
+void hle_BoxCullHot(Ctx& c){runDirect<boxCull,f_7FD29220_orig>(entries[1],c);}
+void hle_ObjectCullHot(Ctx& c){runDirect<objectCull,f_7FD2934C_orig>(entries[2],c);}
 
 // RL-NX (Stage111): Four 100%-leaf native HLEs attacking the top Core 1 profile & rd32Vm/rd8Vm/gather-pipe callers.
 #if defined(__SWITCH__)
@@ -1198,33 +1294,42 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
             const u32 s48 = u32(s32(r15) * s32(r6));
             const u32 s4C = sA0 - 2u;
 
-            auto rd8Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+            // RL-NX (Stage132): Hoist memBase() + inline inArenaN fast paths to eliminate 8-11
+            // fastReadSpanLeaf/fastWriteSpanLeaf calls per pixel inside the triple-nested shadow filter loop.
+            u8* const M = memBase();
+            auto rd8Fast = [M](u32 a) __attribute__((always_inline)) -> u32 {
+                if (inArenaN(a, 1u)) [[likely]] return arenaPtrM(M, a)[0];
                 if (const u8* p = fastReadSpanLeaf(a, 1u)) [[likely]] return p[0];
-                return rd8(memBase(), a);
+                return rd8(M, a);
             };
-            auto rd16Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+            auto rd16Fast = [M](u32 a) __attribute__((always_inline)) -> u32 {
+                if (inArenaN(a, 2u)) [[likely]] {
+                    u16 v; memcpy(&v, arenaPtrM(M, a), 2); return __builtin_bswap16(v);
+                }
                 if (const u8* p = fastReadSpanLeaf(a, 2u)) [[likely]] {
                     u16 v; memcpy(&v, p, 2); return __builtin_bswap16(v);
                 }
-                return rd16(memBase(), a);
+                return rd16(M, a);
             };
-            auto rd32Fast = [](u32 a) __attribute__((always_inline)) -> u32 {
+            auto rd32Fast = [M](u32 a) __attribute__((always_inline)) -> u32 {
+                if (inArenaN(a, 4u)) [[likely]] return ld32be(arenaPtrM(M, a));
                 if (const u8* p = fastReadSpanLeaf(a, 4u)) [[likely]] return ld32be(p);
-                return rd32(memBase(), a);
+                return rd32(M, a);
             };
-            auto wr8Fast = [](u32 a, u32 v) __attribute__((always_inline)) {
+            auto wr8Fast = [M](u32 a, u32 v) __attribute__((always_inline)) {
+                if (inArenaN(a, 1u)) [[likely]] { arenaPtrM(M, a)[0] = u8(v); return; }
                 if (u8* p = fastWriteSpanLeaf(a, 1u)) [[likely]] { p[0] = u8(v); return; }
-                wr8(memBase(), a, v);
+                wr8(M, a, v);
             };
             auto decodeRow = [&](u32 rowPtr, u32 tbl, u32 col) __attribute__((always_inline)) -> u32 {
-                const u8* rp = fastReadSpanLeaf(rowPtr + 4u, 3u);
+                const u8* rp = inArenaN(rowPtr + 4u, 3u) ? arenaPtrM(M, rowPtr + 4u) : fastReadSpanLeaf(rowPtr + 4u, 3u);
                 u32 val = rp ? rp[0] : rd8Fast(rowPtr + 4u);
                 const s32 cnt = rp ? s32(s8(rp[1])) : s32(s8(rd8Fast(rowPtr + 5u)));
                 if (cnt > 0) {
                     const u32 extra = rp ? rp[2] : rd8Fast(rowPtr + 6u);
                     const u32 off = rd16Fast(tbl + ((col << 1) & 0xFFFFFFFEu)) + extra;
                     u32 ptr = tbl + off;
-                    const u8* runPtr = fastReadSpanLeaf(ptr, u32(cnt));
+                    const u8* runPtr = inArenaN(ptr, u32(cnt)) ? arenaPtrM(M, ptr) : fastReadSpanLeaf(ptr, u32(cnt));
                     if (runPtr) [[likely]] {
                         for (s32 k = 0; k < cnt; ++k) {
                             const u32 b = runPtr[k];

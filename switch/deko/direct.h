@@ -35,6 +35,13 @@ struct PassDesc {
   const char* label = "";
 };
 
+// RL-NX (Stage133): Frame-owned texture/sampler set for GX draws, bypassing wgpu::BindGroup completely.
+struct DirectTexSet {
+  uint8_t usedMask = 0;
+  std::array<WGPUTextureView, 8> views{};
+  std::array<WGPUSampler, 8> samplers{};
+};
+
 // One GX draw as Aurora's gx::render would issue it: the pipeline (plus an optional depth prepass
 // pipeline drawn first with the same state), the texture group, the offset of its uniforms in the
 // pass's uniform buffer, its index range and immediate data, and the blend constant for destination
@@ -43,6 +50,7 @@ struct GxDraw {
   WGPURenderPipeline main = nullptr;
   WGPURenderPipeline prepass = nullptr;
   WGPUBindGroup textures = nullptr;
+  uint32_t directTexSetId = 0; // RL-NX (Stage133): 1-based index into PassResources::directTexSets (bypasses WGPUBindGroup).
   bool bindTextures = false; // RL-NX: Explicit replacement, even for a null group.
   uint32_t uniformOffset = 0;
   WGPUBindGroup storageOverride = nullptr; // RL-NX: Persistent native vertex/array buffers.
@@ -74,6 +82,8 @@ struct PassResources {
   WGPUBindGroup sceneConstantGroup = nullptr; // RL-NX: Same frame storage, distinct schema.
   WGPUBindGroup emptyTextures = nullptr;
   WGPUBuffer indexBuffer = nullptr;
+  const DirectTexSet* directTexSets = nullptr; // RL-NX (Stage133): Frame-owned DirectTexSet table.
+  uint32_t directTexSetCount = 0;
 };
 
 // RL-NX: Owner-only creation boundary; attach before publishing any immutable buffer version.
@@ -84,5 +94,6 @@ void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void gx_draw(const GxDraw& draw);
 void clear_draw(const ClearDraw& draw);
 void end_pass();
+void end_frame(); // RL-NX (Stage132): Flush per-frame pipe/tex/buf caches after queue submit replay.
 
 }  // namespace kd::direct

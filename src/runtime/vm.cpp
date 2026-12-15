@@ -228,8 +228,15 @@ void vmFlushAll() {
 static void fmRoAliasLoad() {
     if (s_fmRoAliasInit) return;
     s_fmRoAliasInit = true;
+#if defined(RL_NX_FASTMEM)
+    // RL-NX (Stage133): rd*F drops the isVm branch, so VM + RO read aliasing must stay active on fastmem builds
+    // even if an older settings.cfg on SD has R2_FM_VM_ALIAS=0 or R2_FM_RO_ALIAS=0.
+    s_fmVmAlias = s_fmVmAliasWant = true;
+    s_fmRoAlias = s_fmRoAliasWant = true;
+#else
     if (const char* v = getenv("R2_FM_VM_ALIAS")) s_fmVmAlias = s_fmVmAliasWant = *v != '0';  // RL-NX:
     if (const char* v = getenv("R2_FM_RO_ALIAS")) s_fmRoAlias = s_fmRoAliasWant = *v != '0';
+#endif
     if (const char* v = getenv("R2_FM_DIRTY_FILL")) s_fmDirtyFill = s_fmDirtyFillWant = *v != '0';  // RL-NX (Stage 16g)
 #if defined(RL_NX_FASTMEM)
     logf("fastmem", "FM VM ALIAS: %s (R2_FM_VM_ALIAS / - menu FM VM ALIAS)",  // RL-NX:
@@ -242,7 +249,11 @@ static void fmRoAliasLoad() {
 }
 void setFmRoAlias(bool on) {
     fmRoAliasLoad();
+#if !defined(RL_NX_FASTMEM)
     __atomic_store_n(&s_fmRoAliasWant, on, __ATOMIC_RELAXED);
+#else
+    (void)on;
+#endif
 }
 bool fmRoAliasOn() {
     fmRoAliasLoad();
@@ -260,7 +271,11 @@ bool fmDirtyFillOn() {
 // RL-NX: Reuse the vblank flush for live changes to the paged VM windows.
 void setFmVmAlias(bool on) {
     fmRoAliasLoad();
+#if !defined(RL_NX_FASTMEM)
     __atomic_store_n(&s_fmVmAliasWant, on, __ATOMIC_RELAXED);
+#else
+    (void)on;
+#endif
 }
 bool fmVmAliasOn() {
     fmRoAliasLoad();
@@ -335,7 +350,11 @@ void vmCheckFrame() {
     if (!__atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED) || !s_sdr1) return;
     s_vmCheckRuns++;
     u8* const base = physPtr(0, 1);
-    for (u32 idx = 0; idx < (kVmLen >> 12); idx++) {
+    // RL-NX (Stage124): Rolling 512-slot sweep per vblank (full 8192-slot coverage every 16 frames = 0.27s; 16x cheaper).
+    constexpr u32 kSlice = 512u;
+    const u32 start = u32((s_vmCheckRuns - 1) & 15u) * kSlice;
+    const u32 end = start + kSlice;
+    for (u32 idx = start; idx < end; idx++) {
         u8* const r = g_vmRead[idx];
         u8* const wp = g_vmWrite[idx];
         void* al = nullptr;

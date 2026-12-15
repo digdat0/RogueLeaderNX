@@ -21,12 +21,16 @@ public:
     m_length += bytes;
     return p;
   }
-  void append(const void* data, size_t bytes) noexcept {
+  __attribute__((always_inline)) void append(const void* data, size_t bytes) noexcept {
     reserve_extra(bytes);
     std::memcpy(m_data + m_length, data, bytes);
     m_length += bytes;
   }
-  template<typename T> void append(const T& value) noexcept { append(&value, sizeof(T)); }
+  template<typename T> __attribute__((always_inline)) void append(const T& value) noexcept {
+    reserve_extra(sizeof(T));
+    std::memcpy(m_data + m_length, &value, sizeof(T));
+    m_length += sizeof(T);
+  }
   size_t size() const noexcept { return m_length; }
 };
 } // namespace aurora::gfx

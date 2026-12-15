@@ -444,9 +444,9 @@ static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
 }
 
 template <typename Config>
-static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persist) {
-  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
-  // RL-NX (Stage120): Lock-free lazy TLS cache skips g_pipelineMutex on already-recorded configs (FIFO thread).
+static void remember_pipeline_config_hashed(ShaderType type, const Config& config, HashType cacheKey,
+                                            uint32_t firstFrameUsed, bool persist) {
+  // RL-NX (Stage120/124): Lock-free lazy TLS cache skips g_pipelineMutex on already-recorded configs (FIFO thread).
   struct KnownSlot {
     HashType key = 0;
     uint32_t epoch = 0;
@@ -474,6 +474,11 @@ static void remember_pipeline_config(ShaderType type, const Config& config, uint
   if (persist && changed) {
     enqueue_pipeline_cache_write(make_pipeline_cache_write(type, cacheKey, config, firstFrameUsed));
   }
+}
+
+template <typename Config>
+static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persist) {
+  remember_pipeline_config_hashed(type, config, xxh3_hash(config, static_cast<HashType>(type)), firstFrameUsed, persist);
 }
 
 static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallback&& cb,
@@ -568,17 +573,39 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   return runtimeKey;
 }
 
-static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
-                                    PipelinePriority priority) {
-  const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
+// RL-NX (Stage124): Pre-hashed overload eliminates duplicate 2.2 KB XXH3_hashLong in find_pipeline().
+static PipelineRef resolve_pipeline_hashed(const gx::PipelineConfig& config, HashType configHash,
+                                           const RenderTargetLayout& layout, PipelinePriority priority) {
+  const auto runtimeKey = xxh3_hash(layout.key, configHash);
+  // RL-NX (Stage122): Lock-free lazy TLS cache skips g_pipelineMutex on already-compiled pipelines (Core 0).
+  struct ResolveSlot {
+    PipelineRef key = 0;
+    uint32_t epoch = 0;
+  };
+  constexpr size_t kResolveCacheSize = 1024;
+  thread_local std::unique_ptr<ResolveSlot[]> tlsResolved;
+  const uint32_t ep = g_pipelineClearEpoch.load(std::memory_order_acquire);
+  if (!tlsResolved) [[unlikely]] {
+    tlsResolved = std::make_unique<ResolveSlot[]>(kResolveCacheSize);
+  }
+  const size_t slotIdx = (runtimeKey ^ (runtimeKey >> 13) ^ (runtimeKey >> 27)) & (kResolveCacheSize - 1);
+  if (tlsResolved[slotIdx].key == runtimeKey && tlsResolved[slotIdx].epoch == ep) [[likely]] {
+    return runtimeKey;
+  }
   // RL-NX (Stage101): fast-path cache check avoids heap-allocating std::function on 99.99% of draws.
   {
     std::lock_guard lock{g_pipelineMutex};
     if (g_pipelines.contains(runtimeKey)) {
+      tlsResolved[slotIdx] = ResolveSlot{runtimeKey, g_pipelineClearEpoch.load(std::memory_order_relaxed)};
       return runtimeKey;
     }
   }
   return find_pipeline_impl(runtimeKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+}
+
+static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
+                                    PipelinePriority priority) {
+  return resolve_pipeline_hashed(config, xxh3_hash(config, static_cast<HashType>(type)), layout, priority);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
@@ -618,9 +645,14 @@ static bool write_pipeline_cache_record(const PipelineCacheWrite& write);
 static std::string pipeline_cache_seed_path() {
   if (g_config.resourcesPath == nullptr || g_config.resourcesPath[0] == '\0') {
 #ifdef __SWITCH__
-    // RL-NX (Stage98): Auto-load side-by-side initial_pipeline_cache.db next to the NRO.
-    if (FILE* sf = std::fopen("sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db", "rb")) {
+    // RL-NX (Stage133): Prefer extracted cache/seed/initial_pipeline_cache.db (from initial_cache.bin),
+    // falling back to loose root initial_pipeline_cache.db next to the NRO.
+    if (FILE* sf = std::fopen("sdmc:/switch/RogueLeader-NX/cache/seed/initial_pipeline_cache.db", "rb")) {
       std::fclose(sf);
+      return "sdmc:/switch/RogueLeader-NX/cache/seed/initial_pipeline_cache.db";
+    }
+    if (FILE* sf2 = std::fopen("sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db", "rb")) {
+      std::fclose(sf2);
       return "sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db";
     }
 #endif
@@ -1165,20 +1197,24 @@ static void stop_pipeline_cache_writer() {
 }
 
 PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
-  remember_pipeline_config(ShaderType::Clear, config, current_frame(), true);
+  const auto configHash = xxh3_hash(config, static_cast<HashType>(ShaderType::Clear));
+  remember_pipeline_config_hashed(ShaderType::Clear, config, configHash, current_frame(), true);
   return resolve_pipeline(ShaderType::Clear, config, layout,
                           blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
-  remember_pipeline_config(ShaderType::GX, config, current_frame(), true);
-  return resolve_pipeline(ShaderType::GX, config, layout,
-                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+  // RL-NX (Stage124): Hash 2.2 KB PipelineConfig once and reuse for both remember + resolve (cuts XXH3_hashLong 50%).
+  const auto configHash = xxh3_hash(config, static_cast<HashType>(ShaderType::GX));
+  remember_pipeline_config_hashed(ShaderType::GX, config, configHash, current_frame(), true);
+  return resolve_pipeline_hashed(config, configHash, layout,
+                                 blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
-  remember_pipeline_config(ShaderType::Rml, config, 0, true);
+  const auto configHash = xxh3_hash(config, static_cast<HashType>(ShaderType::Rml));
+  remember_pipeline_config_hashed(ShaderType::Rml, config, configHash, 0, true);
   return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking);
 }
 #endif
@@ -1285,14 +1321,38 @@ void end_pipeline_frame() {
   }
 }
 
+// RL-NX (Stage124): Lock-free lazy TLS cache in pipeline_ready skips g_pipelineMutex on already-built pipelines.
 bool pipeline_ready(PipelineRef ref) {
-  std::lock_guard guard{g_pipelineMutex};
-  const auto it = g_pipelines.find(ref);
-  return it != g_pipelines.end() && it->second.main;
+  struct ReadySlot {
+    PipelineRef ref = 0;
+    uint32_t epoch = 0;
+  };
+  constexpr size_t kReadyCacheSize = 1024;
+  thread_local std::unique_ptr<ReadySlot[]> tlsReady;
+  const uint32_t ep = g_pipelineClearEpoch.load(std::memory_order_acquire);
+  if (!tlsReady) [[unlikely]] {
+    tlsReady = std::make_unique<ReadySlot[]>(kReadyCacheSize);
+  }
+  const size_t idx = (ref ^ (ref >> 13) ^ (ref >> 27)) & (kReadyCacheSize - 1);
+  if (tlsReady[idx].ref == ref && tlsReady[idx].epoch == ep) [[likely]] {
+    return true;
+  }
+  bool ready = false;
+  uint32_t epNow = 0;
+  {
+    std::lock_guard guard{g_pipelineMutex};
+    const auto it = g_pipelines.find(ref);
+    ready = (it != g_pipelines.end() && it->second.main);
+    epNow = g_pipelineClearEpoch.load(std::memory_order_relaxed);
+  }
+  if (ready) {
+    tlsReady[idx] = ReadySlot{ref, epNow};
+  }
+  return ready;
 }
 
-// RL-NX (Stage120): Lock-free lazy TLS cache in get_pipeline eliminates 2.35 ms/f g_pipelineMutex stall on render worker.
-bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
+// RL-NX (Stage120/124): Lock-free lazy TLS cache in get_pipeline_raw eliminates g_pipelineMutex AND per-draw refcount churn.
+const CompiledPipeline* get_pipeline_raw(PipelineRef ref) {
   struct PipeSlot {
     PipelineRef ref = 0;
     CompiledPipeline pipe;
@@ -1314,25 +1374,37 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
   const size_t idx = (ref ^ (ref >> 13) ^ (ref >> 27)) & (kPipeCacheSize - 1);
   PipeSlot& slot = tlsPipes[idx];
   if (slot.ref == ref && slot.epoch == ep && slot.pipe.main) [[likely]] {
-    pipeline = slot.pipe;
-    return true;
+    return &slot.pipe;
   }
+  CompiledPipeline fetched;
   uint32_t epNow = 0;
   {
     std::lock_guard guard{g_pipelineMutex};
     const auto it = g_pipelines.find(ref);
     if (it == g_pipelines.end() || !it->second.main) {
-      return false;
+      return nullptr;
     }
-    pipeline = it->second;
+    fetched = it->second;
     epNow = g_pipelineClearEpoch.load(std::memory_order_relaxed);
   }
   if (epNow == tlsEpoch) {
     slot.ref = ref;
-    slot.pipe = pipeline;
+    slot.pipe = std::move(fetched);
     slot.epoch = epNow;
+    return &slot.pipe;
   }
-  return true;
+  // Epoch changed mid-fetch: stash in slot anyway with current epoch on next call, or fallback via static TLS.
+  thread_local CompiledPipeline tlsFallback;
+  tlsFallback = std::move(fetched);
+  return &tlsFallback;
+}
+
+bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
+  if (const CompiledPipeline* p = get_pipeline_raw(ref)) [[likely]] {
+    pipeline = *p;
+    return true;
+  }
+  return false;
 }
 
 } // namespace aurora::gfx

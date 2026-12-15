@@ -15,6 +15,84 @@ std::atomic_bool g_direct{false};
 std::atomic_bool g_objectCache{false}; // RL-NX: NATIVE CACHE snapshots its setting per pass.
 
 // The pass being recorded (render worker only).
+// RL-NX (Stage126): Pointer-stable recycled chunk pool eliminates per-pass std::deque dlmalloc/dlfree churn
+// and global newlib __malloc_lock contention across Core 0/1/2.
+template <typename T>
+struct RetainedPool {
+  static constexpr size_t kBlockCap = 256;
+  struct Block {
+    std::array<T, kBlockCap> items{};
+  };
+  struct Storage {
+    std::vector<std::unique_ptr<Block>> blocks;
+    size_t count = 0;
+  };
+  Storage* s = nullptr;
+
+  RetainedPool() = default;
+  RetainedPool(RetainedPool&& o) noexcept : s(o.s) { o.s = nullptr; }
+  RetainedPool& operator=(RetainedPool&& o) noexcept {
+    if (this != &o) {
+      recycle();
+      s = o.s;
+      o.s = nullptr;
+    }
+    return *this;
+  }
+  RetainedPool(const RetainedPool&) = delete;
+  RetainedPool& operator=(const RetainedPool&) = delete;
+  ~RetainedPool() { recycle(); }
+
+  static std::mutex& free_mutex() {
+    static std::mutex m;
+    return m;
+  }
+  static std::vector<std::unique_ptr<Storage>>& free_list() {
+    static std::vector<std::unique_ptr<Storage>> v;
+    return v;
+  }
+
+  void ensure() {
+    if (s) [[likely]] return;
+    std::lock_guard<std::mutex> lk(free_mutex());
+    auto& fl = free_list();
+    if (!fl.empty()) {
+      s = fl.back().release();
+      fl.pop_back();
+    } else {
+      s = new Storage();
+    }
+  }
+
+  const T* push_back(T&& v) {
+    ensure();
+    const size_t idx = s->count++;
+    const size_t bi = idx / kBlockCap;
+    const size_t ei = idx % kBlockCap;
+    if (bi >= s->blocks.size()) [[unlikely]] {
+      s->blocks.push_back(std::make_unique<Block>());
+    }
+    T& slot = s->blocks[bi]->items[ei];
+    slot = std::move(v);
+    return &slot;
+  }
+
+  void recycle() {
+    if (!s) return;
+    for (size_t i = 0; i < s->count; ++i) {
+      s->blocks[i / kBlockCap]->items[i % kBlockCap] = T{};
+    }
+    s->count = 0;
+    std::unique_ptr<Storage> owned(s);
+    s = nullptr;
+    std::lock_guard<std::mutex> lk(free_mutex());
+    auto& fl = free_list();
+    if (fl.size() < 8) {
+      fl.push_back(std::move(owned));
+    }
+  }
+};
+
 struct DirectPass {
   std::shared_ptr<kd::Commands> commands;
   std::shared_ptr<kd::Group> uniforms;
@@ -32,29 +110,36 @@ struct DirectPass {
   const std::shared_ptr<kd::Pipeline>* mainPipeline = nullptr;
   const std::shared_ptr<kd::Pipeline>* prePipeline = nullptr;
   const std::shared_ptr<kd::Group>* textureGroup = nullptr;
-  // RL-NX (Stage106): Pass-owned retention (stable addresses via deque, moved into end_pass lambda).
-  // Eliminates all per-draw shared_ptr copies/destructors and wgpuAddRef/Release on cache hits.
-  std::deque<std::shared_ptr<kd::Pipeline>> retainedPipes;
-  std::deque<std::shared_ptr<kd::Group>> retainedGroups;
-  std::deque<std::shared_ptr<kd::Buffer>> retainedBuffers;
+  const kd::direct::DirectTexSet* directTexSets = nullptr; // RL-NX (Stage133): Frame-owned DirectTexSet table.
+  uint32_t directTexSetCount = 0;
+  // RL-NX (Stage132): Frame-scoped pipe/tex/buf caches and retained pools persist across all
+  // render passes in a frame (cleared once by direct::end_frame() after queue submit replay),
+  // eliminating per-pass kd::mutex + hash lookup + wgpu*AddRef/Release churn (~1.25-1.50 ms/f on R2).
+  bool blendKnown = false; // RL-NX: Clear draws invalidate the GX zero-RGB blend constant.
+  float blendAlpha = 0.f;
+  uint64_t blendSkips = 0; // RL-NX: Redundant native blend-constant commands omitted.
+  uint64_t cacheHits = 0, cacheMisses = 0;
+} g_pass;
+
+struct DirectFrameCache {
+  RetainedPool<std::shared_ptr<kd::Pipeline>> retainedPipes;
+  RetainedPool<std::shared_ptr<kd::Group>> retainedGroups;
+  RetainedPool<std::shared_ptr<kd::Buffer>> retainedBuffers;
   std::vector<wgpu::RenderPipeline> retainedPipeOwners;
   std::vector<wgpu::BindGroup> retainedTexOwners;
-  std::vector<wgpu::Buffer> retainedBufOwners; // RL-NX (Stage107): Keep indexOverride handles live for pass-local bufCache.
-  // RL-NX (Stage107): Larger 8-probe open-addressed caches (512 pipes, 1024 bind groups, 256 buffers) eliminate Hoth evictions & mutex/hash lookups.
-  static constexpr size_t kPipeCacheSize = 512;
-  static constexpr size_t kTexCacheSize = 1024;
-  static constexpr size_t kBufCacheSize = 256;
+  std::vector<wgpu::Buffer> retainedBufOwners;
+  static constexpr size_t kPipeCacheSize = 2048;
+  static constexpr size_t kTexCacheSize = 4096;
+  static constexpr size_t kBufCacheSize = 512;
   struct PipeSlot { WGPURenderPipeline handle = nullptr; const std::shared_ptr<kd::Pipeline>* ptr = nullptr; };
   struct TexSlot { WGPUBindGroup handle = nullptr; const std::shared_ptr<kd::Group>* ptr = nullptr; };
   struct BufSlot { WGPUBuffer handle = nullptr; const std::shared_ptr<kd::Buffer>* ptr = nullptr; };
   std::array<PipeSlot, kPipeCacheSize> pipeCache{};
   std::array<TexSlot, kTexCacheSize> texCache{};
   std::array<BufSlot, kBufCacheSize> bufCache{};
-  uint64_t cacheHits = 0, cacheMisses = 0;
-  bool blendKnown = false; // RL-NX: Clear draws invalidate the GX zero-RGB blend constant.
-  float blendAlpha = 0.f;
-  uint64_t blendSkips = 0; // RL-NX: Redundant native blend-constant commands omitted.
-} g_pass;
+  std::vector<kd::State::ResolvedTexSet> resolvedTexSets; // RL-NX (Stage133): Per-frame resolved DkResHandle cache.
+  bool dirty = false;
+} g_frame;
 
 // RL-NX (Stage117): Mix upper+lower pointer bits to avoid Dawn heap-pointer clustering in open-addressed caches.
 inline size_t direct_ptr_hash(const void* h) noexcept {
@@ -62,61 +147,61 @@ inline size_t direct_ptr_hash(const void* h) noexcept {
   return (b >> 5) ^ (b >> 15);
 }
 inline const std::shared_ptr<kd::Pipeline>* pipe_cache_find(WGPURenderPipeline h) noexcept {
-  const size_t mask = DirectPass::kPipeCacheSize - 1;
+  const size_t mask = DirectFrameCache::kPipeCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    const auto& s = g_pass.pipeCache[(idx + p) & mask];
+    const auto& s = g_frame.pipeCache[(idx + p) & mask];
     if (s.handle == h) return s.ptr;
     if (!s.handle) return nullptr;
   }
   return nullptr;
 }
 inline void pipe_cache_insert(WGPURenderPipeline h, const std::shared_ptr<kd::Pipeline>* ptr) noexcept {
-  const size_t mask = DirectPass::kPipeCacheSize - 1;
+  const size_t mask = DirectFrameCache::kPipeCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    auto& s = g_pass.pipeCache[(idx + p) & mask];
+    auto& s = g_frame.pipeCache[(idx + p) & mask];
     if (!s.handle || s.handle == h) { s = {h, ptr}; return; }
   }
-  g_pass.pipeCache[idx] = {h, ptr};
+  g_frame.pipeCache[idx] = {h, ptr};
 }
 inline const std::shared_ptr<kd::Group>* tex_cache_find(WGPUBindGroup h) noexcept {
-  const size_t mask = DirectPass::kTexCacheSize - 1;
+  const size_t mask = DirectFrameCache::kTexCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    const auto& s = g_pass.texCache[(idx + p) & mask];
+    const auto& s = g_frame.texCache[(idx + p) & mask];
     if (s.handle == h) return s.ptr;
     if (!s.handle) return nullptr;
   }
   return nullptr;
 }
 inline void tex_cache_insert(WGPUBindGroup h, const std::shared_ptr<kd::Group>* ptr) noexcept {
-  const size_t mask = DirectPass::kTexCacheSize - 1;
+  const size_t mask = DirectFrameCache::kTexCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    auto& s = g_pass.texCache[(idx + p) & mask];
+    auto& s = g_frame.texCache[(idx + p) & mask];
     if (!s.handle || s.handle == h) { s = {h, ptr}; return; }
   }
-  g_pass.texCache[idx] = {h, ptr};
+  g_frame.texCache[idx] = {h, ptr};
 }
 inline const std::shared_ptr<kd::Buffer>* buf_cache_find(WGPUBuffer h) noexcept {
-  const size_t mask = DirectPass::kBufCacheSize - 1;
+  const size_t mask = DirectFrameCache::kBufCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    const auto& s = g_pass.bufCache[(idx + p) & mask];
+    const auto& s = g_frame.bufCache[(idx + p) & mask];
     if (s.handle == h) return s.ptr;
     if (!s.handle) return nullptr;
   }
   return nullptr;
 }
 inline void buf_cache_insert(WGPUBuffer h, const std::shared_ptr<kd::Buffer>* ptr) noexcept {
-  const size_t mask = DirectPass::kBufCacheSize - 1;
+  const size_t mask = DirectFrameCache::kBufCacheSize - 1;
   const size_t idx = direct_ptr_hash(h) & mask;
   for (size_t p = 0; p < 8; ++p) {
-    auto& s = g_pass.bufCache[(idx + p) & mask];
+    auto& s = g_frame.bufCache[(idx + p) & mask];
     if (!s.handle || s.handle == h) { s = {h, ptr}; return; }
   }
-  g_pass.bufCache[idx] = {h, ptr};
+  g_frame.bufCache[idx] = {h, ptr};
 }
 
 // The adapter's record for a bind group handle, or null if the handle is null or already released.
@@ -141,6 +226,7 @@ struct GxCommand {
   const std::shared_ptr<Pipeline>* main;
   const std::shared_ptr<Pipeline>* pre;
   const std::shared_ptr<Group>* tex;
+  uint32_t directTexSetId; // RL-NX (Stage133): 1-based index into FramePacket::directTexSets (0 => use tex).
   std::array<uint8_t, kImmediateBytes> imm;
   uint32_t immBytes, uniformOffset;
   bool sceneConstants; // RL-NX: The replay offset count matches its pipeline layout.
@@ -153,20 +239,33 @@ struct GxCommand {
   // RL-NX (Stage118): Zero-shared_ptr replay using state.fastPipeline/fastGroups/fastIndex.
   void replay(const std::shared_ptr<Pipeline>*& curPipe, const std::shared_ptr<Group>*& curTex, bool& hasTex) const {
     // Same order and effect as gx::render through the WebGPU entry points.
-    if (immBytes) {
+    // RL-NX (Stage131): Skip immediates memcpy + stream_alloc + 2x dkCmdBufBindUniformBuffer when unchanged.
+    if (immBytes && std::memcmp(state.immediates.data(), imm.data(), immBytes) != 0) {
       std::memcpy(state.immediates.data(), imm.data(), immBytes);
       state.immediatesDirty = true;
     }
     auto& u = state.groups[1];
-    u.offsets = {}; // RL-NX: Mixed layouts must not inherit dynamic offsets.
-    if (sceneConstants) std::copy(constantOffsets.begin(),constantOffsets.end(),u.offsets.begin());
-    else u.offsets[0] = uniformOffset; // RL-NX: Match SetBindGroup and clear other dynamic offsets.
+    if (sceneConstants) {
+      u.offsets = {};
+      std::copy(constantOffsets.begin(), constantOffsets.end(), u.offsets.begin());
+    } else {
+      u.offsets[0] = uniformOffset;
+      u.offsets[1] = u.offsets[2] = u.offsets[3] = u.offsets[4] = 0;
+    }
     if (bindTextures) { // RL-NX: A null replacement can explicitly clear group 2.
-      if (!hasTex || tex != curTex) {
-        state.fastGroups[2] = tex ? tex->get() : nullptr;
-        state.groups[2].offsets = {};
-        curTex = tex;
-        hasTex = true;
+      if (directTexSetId != 0) {
+        state.fastTexSetId = directTexSetId;
+        state.fastGroups[2] = nullptr;
+        curTex = nullptr;
+        hasTex = false;
+      } else {
+        state.fastTexSetId = 0;
+        if (!hasTex || tex != curTex) {
+          state.fastGroups[2] = tex ? tex->get() : nullptr;
+          state.groups[2].offsets = {};
+          curTex = tex;
+          hasTex = true;
+        }
       }
     }
     state.indexOffset = indexOffset;
@@ -188,14 +287,22 @@ struct GxCommand {
   }
 };
 
-// RL-NX (Stage91/106): Trivially-destructible flat GX draw batch eliminates per-draw shared_ptr refcount traffic.
+// RL-NX (Stage91/106/124): Trivially-destructible flat GX draw batch with inline viewport/scissor (no mid-pass flushes).
 struct BatchDraw {
+  uint8_t kind = 0; // 0 = draw, 1 = viewport, 2 = scissor
   GxCommand cmd;
   const std::shared_ptr<Group>* storage;
   const std::shared_ptr<Buffer>* index;
+  union {
+    DkViewport vp;
+    DkScissor sc;
+  };
 };
 static_assert(std::is_trivially_destructible_v<BatchDraw>);
 static std::vector<BatchDraw> g_gxBatch;
+// RL-NX (Stage134): Pool g_gxBatch vectors across passes/frames to eliminate 20-40x/frame 368 KiB malloc/free under __malloc_lock.
+static std::mutex g_gxBatchPoolMutex;
+static std::vector<std::vector<BatchDraw>> g_gxBatchPool;
 
 static void flush_gx_batch() {
   if (g_gxBatch.empty()) return;
@@ -206,19 +313,45 @@ static void flush_gx_batch() {
                                  sceneUniforms = g_pass.sceneUniforms,
                                  sceneTransient = g_pass.sceneTransientStorage,
                                  passIndex = g_pass.index,
-                                 cacheObjects = g_pass.cacheObjects] {
-    // RL-NX (Stage118): Run entire GX batch with raw non-owning state pointers (zero shared_ptr ops/draw).
+                                 cacheObjects = g_pass.cacheObjects,
+                                 directTexSets = g_pass.directTexSets,
+                                 directTexSetCount = g_pass.directTexSetCount]() mutable {
+    // RL-NX (Stage118/124/133): Run entire GX batch with raw non-owning state pointers + DirectTexSet bypass.
     Group* const priorStorage = state.groups[0].group.get();
     Group* const priorUniforms = state.groups[1].group.get();
     Buffer* const priorIndex = state.index.get();
     state.fastPipeline = state.pipeline.get();
     for (size_t i = 0; i < 4; ++i) state.fastGroups[i] = state.groups[i].group.get();
     state.fastIndex = priorIndex;
+    if (directTexSetCount > 0) {
+      if (g_frame.resolvedTexSets.size() < directTexSetCount + 1) {
+        g_frame.resolvedTexSets.resize(directTexSetCount + 1);
+      }
+      g_frame.dirty = true;
+      state.fastTexSets = directTexSets;
+      state.fastResolvedTexSets = g_frame.resolvedTexSets.data();
+      state.fastTexSetCount = directTexSetCount;
+    } else {
+      state.fastTexSets = nullptr;
+      state.fastResolvedTexSets = nullptr;
+      state.fastTexSetCount = 0;
+    }
+    state.fastTexSetId = 0;
     state.fastReplay = true;
     const std::shared_ptr<Pipeline>* curPipe = nullptr;
     const std::shared_ptr<Group>* curTex = nullptr;
     bool hasTex = false;
     for (const auto& e : batch) {
+      if (e.kind == 1) [[unlikely]] {
+        state.viewport = e.vp;
+        dkCmdBufSetViewports(swdk::R.cmd, 0, &e.vp, 1);
+        continue;
+      }
+      if (e.kind == 2) [[unlikely]] {
+        state.scissor = e.sc;
+        dkCmdBufSetScissors(swdk::R.cmd, 0, &e.sc, 1);
+        continue;
+      }
       const auto& c = e.cmd;
       state.fastGroups[1] = c.sceneConstants ? sceneUniforms.get() : legacyUniforms.get();
       // RL-NX (Stage94): Transient scene draws bind sceneTransient (0:0, 0:1, 0:2) so fogRange never faults.
@@ -228,8 +361,18 @@ static void flush_gx_batch() {
       c.replay(curPipe, curTex, hasTex);
     }
     state.fastReplay = false;
+    state.fastTexSetId = 0;
+    state.fastTexSets = nullptr;
+    state.fastResolvedTexSets = nullptr;
+    state.fastTexSetCount = 0;
     if (curPipe) state.pipeline = *curPipe;
     if (hasTex) state.groups[2] = {curTex ? *curTex : std::shared_ptr<Group>{}, {}};
+    // RL-NX (Stage134): Recycle batch buffer capacity back to pool instead of freeing 368 KiB under __malloc_lock.
+    batch.clear();
+    if (batch.capacity() >= 2048) {
+      std::lock_guard<std::mutex> lk(g_gxBatchPoolMutex);
+      if (g_gxBatchPool.size() < 32) g_gxBatchPool.push_back(std::move(batch));
+    }
   });
 }
 
@@ -248,13 +391,24 @@ void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassReso
   if (g_pass.commands)
     swdk::fatal("direct: pass begun inside a pass");
   g_pass.cacheObjects = aurora_native_cache(); // RL-NX: A live toggle takes effect at the next pass.
+  // RL-NX (Stage125/134): Recycle pre-reserved 2048-entry batch buffer from pool to avoid 368 KiB malloc under __malloc_lock.
+  if (g_gxBatch.capacity() < 2048) {
+    std::lock_guard<std::mutex> lk(g_gxBatchPoolMutex);
+    if (!g_gxBatchPool.empty()) {
+      g_gxBatch = std::move(g_gxBatchPool.back());
+      g_gxBatchPool.pop_back();
+    } else {
+      g_gxBatch.reserve(2048);
+    }
+  }
   g_gxBatch.clear();
-  g_gxBatch.reserve(256);
-  // RL-NX (Stage120): Pre-reserve pass owner vectors once to eliminate per-pass dlmalloc/AddRef realloc churn.
-  if (g_pass.retainedPipeOwners.capacity() < 256) g_pass.retainedPipeOwners.reserve(256);
-  if (g_pass.retainedTexOwners.capacity() < 512) g_pass.retainedTexOwners.reserve(512);
-  if (g_pass.retainedBufOwners.capacity() < 128) g_pass.retainedBufOwners.reserve(128);
+  // RL-NX (Stage120/132): Pre-reserve frame owner vectors once to eliminate dlmalloc/AddRef realloc churn.
+  if (g_frame.retainedPipeOwners.capacity() < 512) g_frame.retainedPipeOwners.reserve(512);
+  if (g_frame.retainedTexOwners.capacity() < 1024) g_frame.retainedTexOwners.reserve(1024);
+  if (g_frame.retainedBufOwners.capacity() < 256) g_frame.retainedBufOwners.reserve(256);
   g_pass.commands = required(encoders, encoder, __func__);
+  g_pass.directTexSets = res.directTexSets;
+  g_pass.directTexSetCount = res.directTexSetCount;
   g_pass.uniforms = group_or_null(res.uniformGroup);
   g_pass.sceneUniforms = group_or_null(res.sceneConstantGroup); // RL-NX:
   g_pass.sceneTransientStorage = group_or_null(res.sceneTransientGroup); // RL-NX (Stage94):
@@ -286,19 +440,17 @@ void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassReso
 }
 
 void set_viewport(float x, float y, float w, float h, float minDepth, float maxDepth) {
-  flush_gx_batch();
-  g_pass.commands->emplace_back([v = DkViewport{x, y, w, h, minDepth, maxDepth}] {
-    state.viewport = v;
-    dkCmdBufSetViewports(swdk::R.cmd, 0, &v, 1);
-  });
+  // RL-NX (Stage124): Inline viewport into g_gxBatch to avoid mid-pass CommandArena flush & vector realloc.
+  auto& slot = g_gxBatch.emplace_back();
+  slot.kind = 1;
+  slot.vp = DkViewport{x, y, w, h, minDepth, maxDepth};
 }
 
 void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-  flush_gx_batch();
-  g_pass.commands->emplace_back([s = DkScissor{x, y, w, h}] {
-    state.scissor = s;
-    dkCmdBufSetScissors(swdk::R.cmd, 0, &s, 1);
-  });
+  // RL-NX (Stage124): Inline scissor into g_gxBatch to avoid mid-pass CommandArena flush & vector realloc.
+  auto& slot = g_gxBatch.emplace_back();
+  slot.kind = 2;
+  slot.sc = DkScissor{x, y, w, h};
 }
 
 // Records one GX draw. Objects are looked up once here, under `mutex`; the recorded closure then
@@ -310,16 +462,17 @@ void gx_draw(const GxDraw& d) {
   const std::shared_ptr<Pipeline>* mainPtr = nullptr;
   const std::shared_ptr<Pipeline>* prePtr = nullptr;
   const std::shared_ptr<Group>* texPtr = nullptr;
-  // RL-NX (Stage106): 1-entry MRU check, then O(1) open-addressed pipeCache(128)/texCache(256) with zero shared_ptr copies.
+  // RL-NX (Stage106/133): 1-entry MRU check, then O(1) open-addressed pipeCache/texCache; skip tex lookup on directTexSetId != 0.
+  const bool useDirectTex = (d.directTexSetId != 0);
   const bool cached = g_pass.cacheObjects && g_pass.mainPipeline && g_pass.mainHandle == d.main &&
-      g_pass.preHandle == d.prepass && (!d.bindTextures || g_pass.textureHandle == d.textures);
+      g_pass.preHandle == d.prepass && (!d.bindTextures || useDirectTex || g_pass.textureHandle == d.textures);
   if (cached) {
     mainPtr = g_pass.mainPipeline;
     prePtr = g_pass.prePipeline;
-    if (d.bindTextures) texPtr = g_pass.textureGroup;
+    if (d.bindTextures && !useDirectTex) texPtr = g_pass.textureGroup;
     ++g_pass.cacheHits;
   } else {
-    bool needMain = true, needPre = (d.prepass != nullptr), needTex = (d.textures != nullptr);
+    bool needMain = true, needPre = (d.prepass != nullptr), needTex = (!useDirectTex && d.textures != nullptr);
     if (g_pass.cacheObjects) {
       if (g_pass.mainPipeline && g_pass.mainHandle == d.main) { mainPtr = g_pass.mainPipeline; needMain = false; }
       else if (auto* p = pipe_cache_find(d.main)) { mainPtr = p; needMain = false; }
@@ -363,29 +516,29 @@ void gx_draw(const GxDraw& d) {
           return;
       }
       if (needMain) {
-        g_pass.retainedPipes.push_back(std::move(main));
-        mainPtr = &g_pass.retainedPipes.back();
+        g_frame.dirty = true;
+        mainPtr = g_frame.retainedPipes.push_back(std::move(main));
         if (g_pass.cacheObjects) {
           wgpuRenderPipelineAddRef(d.main);
-          g_pass.retainedPipeOwners.push_back(wgpu::RenderPipeline::Acquire(d.main));
+          g_frame.retainedPipeOwners.push_back(wgpu::RenderPipeline::Acquire(d.main));
           pipe_cache_insert(d.main, mainPtr);
         }
       }
       if (needPre) {
-        g_pass.retainedPipes.push_back(std::move(pre));
-        prePtr = &g_pass.retainedPipes.back();
+        g_frame.dirty = true;
+        prePtr = g_frame.retainedPipes.push_back(std::move(pre));
         if (g_pass.cacheObjects) {
           wgpuRenderPipelineAddRef(d.prepass);
-          g_pass.retainedPipeOwners.push_back(wgpu::RenderPipeline::Acquire(d.prepass));
+          g_frame.retainedPipeOwners.push_back(wgpu::RenderPipeline::Acquire(d.prepass));
           pipe_cache_insert(d.prepass, prePtr);
         }
       }
       if (needTex) {
-        g_pass.retainedGroups.push_back(std::move(tex));
-        texPtr = &g_pass.retainedGroups.back();
+        g_frame.dirty = true;
+        texPtr = g_frame.retainedGroups.push_back(std::move(tex));
         if (g_pass.cacheObjects) {
           wgpuBindGroupAddRef(d.textures);
-          g_pass.retainedTexOwners.push_back(wgpu::BindGroup::Acquire(d.textures));
+          g_frame.retainedTexOwners.push_back(wgpu::BindGroup::Acquire(d.textures));
           tex_cache_insert(d.textures, texPtr);
         }
       }
@@ -437,31 +590,33 @@ void gx_draw(const GxDraw& d) {
         if (needIndex) index = required(buffers, d.indexOverride, __func__);
       }
       if (storage) {
-        g_pass.retainedGroups.push_back(std::move(storage));
-        storagePtr = &g_pass.retainedGroups.back();
+        g_frame.dirty = true;
+        storagePtr = g_frame.retainedGroups.push_back(std::move(storage));
         if (g_pass.cacheObjects) {
           wgpuBindGroupAddRef(d.storageOverride);
-          g_pass.retainedTexOwners.push_back(wgpu::BindGroup::Acquire(d.storageOverride));
+          g_frame.retainedTexOwners.push_back(wgpu::BindGroup::Acquire(d.storageOverride));
           tex_cache_insert(d.storageOverride, storagePtr);
         }
       }
       if (index) {
-        g_pass.retainedBuffers.push_back(std::move(index));
-        indexPtr = &g_pass.retainedBuffers.back();
+        g_frame.dirty = true;
+        indexPtr = g_frame.retainedBuffers.push_back(std::move(index));
         if (g_pass.cacheObjects) {
           wgpuBufferAddRef(d.indexOverride);
-          g_pass.retainedBufOwners.push_back(wgpu::Buffer::Acquire(d.indexOverride));
+          g_frame.retainedBufOwners.push_back(wgpu::Buffer::Acquire(d.indexOverride));
           buf_cache_insert(d.indexOverride, indexPtr);
         }
       }
     }
   }
-  // RL-NX (Stage118): Emplace directly into g_gxBatch and copy only immediateBytes (avoids 64B zero-init + double copy).
+  // RL-NX (Stage118/124): Emplace directly into g_gxBatch and copy only immediateBytes (avoids 64B zero-init + double copy).
   auto& slot = g_gxBatch.emplace_back();
+  slot.kind = 0;
   auto& cmd = slot.cmd;
   cmd.main = mainPtr;
   cmd.pre = prePtr;
   cmd.tex = texPtr;
+  cmd.directTexSetId = d.directTexSetId;
   if (d.immediateBytes)
     std::memcpy(cmd.imm.data(), d.immediates, d.immediateBytes);
   cmd.immBytes = d.immediateBytes;
@@ -510,11 +665,9 @@ void clear_draw(const ClearDraw& d) {
 // Records the end of the pass (which also stamps GPU timing) and forgets the pass.
 void end_pass() {
   flush_gx_batch();
-  // RL-NX (Stage106): Move pass-retained deques into end_pass lambda so raw pointers in GxCommand stay valid through replay.
+  // RL-NX (Stage132): Frame-scoped retainedPipes/Groups/Buffers live in g_frame through wgpuQueueSubmit replay
+  // and are recycled once per frame in end_frame(), eliminating per-pass cache teardown & AddRef/Release churn.
   g_pass.commands->emplace_back([target = std::move(g_pass.target), label = std::move(g_pass.label),
-                                 retainedPipes = std::move(g_pass.retainedPipes),
-                                 retainedGroups = std::move(g_pass.retainedGroups),
-                                 retainedBuffers = std::move(g_pass.retainedBuffers),
                                  draws = g_pass.gxDraws, clears = g_pass.clears,
                                  cache = g_pass.cacheObjects, hits = g_pass.cacheHits,
                                  misses = g_pass.cacheMisses, blendSkips = g_pass.blendSkips] { // RL-NX: Replay records cache coverage.
@@ -543,13 +696,6 @@ void end_pass() {
       }
     }
   });
-  // RL-NX (Stage120): Clear owner vectors outside kd::mutex while keeping heap capacity across passes.
-  g_pass.retainedPipeOwners.clear();
-  g_pass.retainedTexOwners.clear();
-  g_pass.retainedBufOwners.clear();
-  g_pass.pipeCache = {};
-  g_pass.texCache = {};
-  g_pass.bufCache = {};
   g_pass.mainHandle = nullptr;
   g_pass.preHandle = nullptr;
   g_pass.textureHandle = nullptr;
@@ -564,13 +710,26 @@ void end_pass() {
   g_pass.blendAlpha = 0.f;
   g_pass.blendSkips = 0;
   g_pass.commands = nullptr;
-  {
-    Lock l(mutex);  // the shared_ptrs below are also referenced from maps other threads change
-    g_pass.uniforms.reset();
-    g_pass.sceneUniforms.reset();
-    g_pass.sceneTransientStorage.reset();
-    g_pass.index.reset();
-  }
+  // RL-NX (Stage134): shared_ptr refcount decrements are atomic; no need to take kd::mutex here.
+  g_pass.uniforms.reset();
+  g_pass.sceneUniforms.reset();
+  g_pass.sceneTransientStorage.reset();
+  g_pass.index.reset();
+}
+
+void end_frame() {
+  if (!g_frame.dirty || g_pass.commands) return;
+  g_frame.retainedPipeOwners.clear();
+  g_frame.retainedTexOwners.clear();
+  g_frame.retainedBufOwners.clear();
+  g_frame.pipeCache = {};
+  g_frame.texCache = {};
+  g_frame.bufCache = {};
+  g_frame.retainedPipes.recycle();
+  g_frame.retainedGroups.recycle();
+  g_frame.retainedBuffers.recycle();
+  g_frame.resolvedTexSets.clear();
+  g_frame.dirty = false;
 }
 
 }  // namespace kd::direct

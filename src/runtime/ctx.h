@@ -211,8 +211,8 @@ extern u8* g_gpCur RT_HIDDEN;
 extern u8* g_gpLimit RT_HIDDEN;
 void gxGatherBurst();  // gx_fifo.cpp: the buffer reached 32 bytes
 
-inline u32 rd8(u32 a) { return inArena(a) ? *arenaPtr(a) : rdSlow(a, 1); }
-inline u32 rd16(u32 a) {
+__attribute__((always_inline)) inline u32 rd8(u32 a) { return inArena(a) ? *arenaPtr(a) : rdSlow(a, 1); }
+__attribute__((always_inline)) inline u32 rd16(u32 a) {
     if (inArena(a)) {
         u16 v;
         memcpy(&v, arenaPtr(a), 2);
@@ -220,7 +220,7 @@ inline u32 rd16(u32 a) {
     }
     return rdSlow(a, 2);
 }
-inline u32 rd32(u32 a) {
+__attribute__((always_inline)) inline u32 rd32(u32 a) {
     if (inArena(a)) {
         u32 v;
         memcpy(&v, arenaPtr(a), 4);
@@ -511,29 +511,29 @@ inline void wr32P(u8* M, u32 a, u32 v) {
 // happens. -DR2_STACK_CHECKED (or r2recomp's R2RECOMP_STACKFAST=0) gives the tested forms back.
 #if defined(__SWITCH__) && !defined(R2_STACK_CHECKED)
 #if defined(RL_NX_FASTMEM)
-inline u8* stackPtr(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is the window (see memBase)
+__attribute__((always_inline)) inline u8* stackPtr(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11/124): M is the window
 #else
-inline u8* stackPtr(u8* M, u32 a) { return M + (a & 0x0FFFFFFFu); }
+__attribute__((always_inline)) inline u8* stackPtr(u8* M, u32 a) { return M + (a & 0x0FFFFFFFu); }
 #endif
-inline u32 rd8S(u8* M, u32 a) { return *stackPtr(M, a); }
-inline u32 rd16S(u8* M, u32 a) {
+__attribute__((always_inline)) inline u32 rd8S(u8* M, u32 a) { return *stackPtr(M, a); }
+__attribute__((always_inline)) inline u32 rd16S(u8* M, u32 a) {
     u16 v;
     memcpy(&v, stackPtr(M, a), 2);
     return __builtin_bswap16(v);
 }
-inline u32 rd32S(u8* M, u32 a) { return ld32be(stackPtr(M, a)); }
-inline u64 rd64S(u8* M, u32 a) {
+__attribute__((always_inline)) inline u32 rd32S(u8* M, u32 a) { return ld32be(stackPtr(M, a)); }
+__attribute__((always_inline)) inline u64 rd64S(u8* M, u32 a) {
     u64 v;
     memcpy(&v, stackPtr(M, a), 8);
     return __builtin_bswap64(v);
 }
-inline void wr8S(u8* M, u32 a, u32 v) { *stackPtr(M, a) = u8(v); }
-inline void wr16S(u8* M, u32 a, u32 v) {
+__attribute__((always_inline)) inline void wr8S(u8* M, u32 a, u32 v) { *stackPtr(M, a) = u8(v); }
+__attribute__((always_inline)) inline void wr16S(u8* M, u32 a, u32 v) {
     const u16 s = __builtin_bswap16(u16(v));
     memcpy(stackPtr(M, a), &s, 2);
 }
-inline void wr32S(u8* M, u32 a, u32 v) { st32be(stackPtr(M, a), v); }
-inline void wr64S(u8* M, u32 a, u64 v) {
+__attribute__((always_inline)) inline void wr32S(u8* M, u32 a, u32 v) { st32be(stackPtr(M, a), v); }
+__attribute__((always_inline)) inline void wr64S(u8* M, u32 a, u64 v) {
     v = __builtin_bswap64(v);
     memcpy(stackPtr(M, a), &v, 8);
 }
@@ -590,48 +590,46 @@ inline u8* fmPtrW(u8* M, u32 a) {
     asm("" : "+r"(W));
     return W + a;
 }
-// RL-NX (Stage102C/108/109): Out-of-line preserve_most VM-only helpers keep fastmem sites ~4 instructions inline with zero caller spills.
-inline u32 rd8F(u8* M, u32 a) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] return rd8Vm(a);
+// RL-NX (Stage102C/108/109/123/125b/133): Zero-branch hardware VM fastmem reads (R2_FM_VM_ALIAS=1 + R2_FM_RO_ALIAS=1)
+// eliminate isVm + software TLB checks across all 8,104+ recompiled functions. Stores keep isVm -> wr*Vm so RO and
+// clean-writable pages never silently bypass the game's pager. Probe builds check g_rlFmMap via RT_FM_PROBE (Ryujinx-safe).
+__attribute__((always_inline)) inline u32 rd8F(u8* M, u32 a) {
     RT_FM_PROBE(1, rd8(M, a));
     return *fmPtr(M, a);
 }
-inline u32 rd16F(u8* M, u32 a) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] return rd16Vm(a);
+__attribute__((always_inline)) inline u32 rd16F(u8* M, u32 a) {
     RT_FM_PROBE(2, rd16(M, a));
     u16 v;
     memcpy(&v, fmPtr(M, a), 2);
     return __builtin_bswap16(v);
 }
-inline u32 rd32F(u8* M, u32 a) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] return rd32Vm(a);
+__attribute__((always_inline)) inline u32 rd32F(u8* M, u32 a) {
     RT_FM_PROBE(4, rd32(M, a));
     return ld32be(fmPtr(M, a));
 }
-inline u64 rd64F(u8* M, u32 a) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] return rd64Vm(a);
+__attribute__((always_inline)) inline u64 rd64F(u8* M, u32 a) {
     RT_FM_PROBE(8, rd64(M, a));
     u64 v;
     memcpy(&v, fmPtr(M, a), 8);
     return __builtin_bswap64(v);
 }
-inline void wr8F(u8* M, u32 a, u32 v) {
+__attribute__((always_inline)) inline void wr8F(u8* M, u32 a, u32 v) {
     if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr8Vm(a, v); return; }
     RT_FM_PROBE_W(1, wr8(M, a, v));
     *fmPtr(M, a) = u8(v);
 }
-inline void wr16F(u8* M, u32 a, u32 v) {
+__attribute__((always_inline)) inline void wr16F(u8* M, u32 a, u32 v) {
     if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr16Vm(a, v); return; }
     RT_FM_PROBE_W(2, wr16(M, a, v));
     const u16 s = __builtin_bswap16(u16(v));
     memcpy(fmPtr(M, a), &s, 2);
 }
-inline void wr32F(u8* M, u32 a, u32 v) {
+__attribute__((always_inline)) inline void wr32F(u8* M, u32 a, u32 v) {
     if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr32Vm(a, v); return; }
     RT_FM_PROBE_W(4, wr32(M, a, v));
     st32be(fmPtr(M, a), v);
 }
-inline void wr64F(u8* M, u32 a, u64 v) {
+__attribute__((always_inline)) inline void wr64F(u8* M, u32 a, u64 v) {
     if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr64Vm(a, v); return; }
     RT_FM_PROBE_W(8, wr64(M, a, v));
     v = __builtin_bswap64(v);
@@ -917,7 +915,7 @@ RT_PRESERVE_MOST void psqStoreQF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float
 struct PsPair {
     double a, b;
 };
-[[clang::always_inline]] inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+__attribute__((always_inline)) inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
     if (((gqr >> 16) & 7) < 4) [[likely]] {
         if (inArenaN(addr, 8)) [[likely]] {  // one test for the pair
             const u8* q = arenaPtrM(M, addr);
@@ -931,7 +929,7 @@ struct PsPair {
     psqLoadQv(c, addr, w, gqr, t);
     return {t[0], t[1]};
 }
-[[clang::always_inline]] inline void psqSt(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, double f0, double f1) {
+__attribute__((always_inline)) inline void psqSt(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, double f0, double f1) {
     if ((gqr & 7) < 4) [[likely]] {
         if (!RT_WATCH_HIT(addr, 8) && inArenaN(addr, 8)) [[likely]] {
             u8* q = arenaPtrM(M, addr);
@@ -962,7 +960,7 @@ struct PsPairF {
 };
 // RL-NX (Stage107): Keep compile-time float GQR (gqr==0) inline; route runtime quantized GQR (c.gqr[1..7])
 // through compact L1-resident psqLoadQF/psqStoreQF to stop 50-183 KB I-cache bloat in QPS terrain loops.
-[[clang::always_inline]] inline PsPairF psqLdF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+__attribute__((always_inline)) inline PsPairF psqLdF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
     if (__builtin_constant_p(gqr) && ((gqr >> 16) & 7) < 4) {
         if (inArenaN(addr, 8)) [[likely]] {
             const u8* q = arenaPtrM(M, addr);
@@ -973,7 +971,7 @@ struct PsPairF {
     }
     return psqLoadQF(c, M, addr, w, gqr);
 }
-[[clang::always_inline]] inline void psqStF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
+__attribute__((always_inline)) inline void psqStF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
     if (__builtin_constant_p(gqr) && (gqr & 7) < 4) {
         if (!RT_WATCH_HIT(addr, 8) && inArenaN(addr, 8)) [[likely]] {
             u8* q = arenaPtrM(M, addr);
@@ -1186,7 +1184,12 @@ void stswi(Ctx& c, u32 rs, u32 ea, u32 n);
 [[noreturn]] RT_COLD void illegal(Ctx& c, u32 pc, u32 word);
 [[noreturn]] void rfi(Ctx& c, u32 pc);
 RT_COLD RT_PRESERVE_MOST void traceEnter(Ctx& c, u32 addr);
+#if defined(__SWITCH__) && !defined(RL_NX_TRACE)
+// RL-NX (Stage133): Compile out g_trace entry checks globally across all 8,104+ recompiled functions & HLEs.
+inline constexpr bool g_trace = false;
+#else
 extern bool g_trace;
+#endif
 // RL-NX: Live REGCALL preference, read only by the guest thread and generated direct callers.
 extern bool g_regCallEnabled;
 inline bool regCallOn() { return __atomic_load_n(&g_regCallEnabled, __ATOMIC_RELAXED); }

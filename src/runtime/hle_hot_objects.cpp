@@ -10,13 +10,22 @@ namespace {
 std::atomic<bool> groupOn{true};
 // RL-NX: Stage 45/115 BE halfword accessor using single rev16.
 inline u16 hotHalf(const u8* p) { u16 v; std::memcpy(&v, p, 2); return __builtin_bswap16(v); }
-// RL-NX (Stage109/115): Inline MEM1 fast read pointer avoids repeated nativeSpan() calls in hot object loops.
+// RL-NX (Stage109/115/131): Inline MEM1 + single-page VM fast path avoids out-of-line nativeSpan()
+// on every nextLiveObject/objectHandle call (state 0x7FDE984C is always in VM!).
 inline const u8* fastReadSpan(u32 a, u32 n) {
     if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (const u8* pg = g_vmRead[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
     return nativeSpan(a, n, false);
 }
 inline u8* fastWriteSpan(u32 a, u32 n) {
     if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (u8* pg = g_vmWrite[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
     return nativeSpan(a, n, true);
 }
 // RL-NX: Stage 45. Resident handle lookup, preserving r4 on every return.
@@ -71,11 +80,13 @@ bool nextLiveObject(Ctx& c) {
     u32 next=hotHalf(first),arg4=state,result=~0u;
     unsigned visited=0;
     const bool oracle = g_oracleIo;
-    // RL-NX (Stage117): Fast MEM1-resident inner loop (hoist oracle & arena checks).
+    // RL-NX (Stage117/134): Fast MEM1-resident inner loop with prefetch and periodic IRQ check.
     if (linksBase && objectsBase && !oracle) [[likely]] {
         while (next!=0xffffu) {
-            if (g_irqPending || ++visited>65536) [[unlikely]] return false;
+            if (((++visited & 7u) == 0u) && (g_irqPending || visited>65536)) [[unlikely]] return false;
             const u8* node = linksBase + 8u * (next & 0xffffu);
+            const u32 nextLink = hotHalf(node);
+            if (nextLink != 0xffffu) __builtin_prefetch(linksBase + 8u * nextLink, 0, 1);
             const u32 handle = ld32be(node + 4);
             if (handle != 0xffffffffu) {
                 arg4 = 8u * (handle & 0xffffu);
@@ -85,7 +96,7 @@ bool nextLiveObject(Ctx& c) {
                 if (!flag) [[unlikely]] return false;
                 if (hotHalf(flag) == 0) { result = handle; break; }
             }
-            next = hotHalf(node);
+            next = nextLink;
         }
     } else {
         while (next!=0xffffu) {
@@ -144,27 +155,27 @@ void note(const char* phase,const Entry& entry){
     logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
          (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
 }
-void run(unsigned index,Ctx& c){
-    auto& entry=entries[index];
+template<bool (*Native)(Ctx&), void (*Orig)(Ctx&)>
+__attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c) {
 #if defined(RL_NX_ORACLE)
     oracleProbe(entry.address,c);
 #endif
-    if(enabled(entry) && entry.native(c)){
-        if(g_oracleIo)logf("hot-oracle","%08X ran native",entry.address);
+    if(enabled(entry) && Native(c)) [[likely]] {
+        if(g_oracleIo) [[unlikely]] logf("hot-oracle","%08X ran native",entry.address);
         else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
         return;
     }
     if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
-    entry.translated(c);
+    Orig(c);
 }
 } // namespace
 void hotObjectsTotals(const char* phase){for(const auto& entry:entries)note(phase,entry);}
 void hotObjectsBoot(bool on){for(auto& entry:entries)entry.disabled=hotFunctionDisabled(entry.address);groupOn.store(on);}
 void setHotObjects(bool on){groupOn.store(on);hotObjectsTotals("objects");}
 bool hotObjectsOn(){return groupOn.load();}
-void hle_NextLiveObjectHot(Ctx& c){run(0,c);}
-void hle_ObjectHandleHot(Ctx& c){run(1,c);}
-void hle_CachedPositionHot(Ctx& c){run(2,c);}
+void hle_NextLiveObjectHot(Ctx& c){runDirect<nextLiveObject,f_7FC0CE48_orig>(entries[0],c);}
+void hle_ObjectHandleHot(Ctx& c){runDirect<objectHandle,f_7FC0DC60_orig>(entries[1],c);}
+void hle_CachedPositionHot(Ctx& c){runDirect<cachedObjectPosition,f_7FC12734_orig>(entries[2],c);}
 
 #if defined(RL_NX_ORACLE)
 bool hotObjectsFixtureActive=false;

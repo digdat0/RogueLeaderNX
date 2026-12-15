@@ -559,7 +559,11 @@ void sched_report() {
 
 static std::atomic<bool> g_codeWritten{false};
 
-bool code_take_written() { return g_codeWritten.exchange(false, std::memory_order_acq_rel); }
+// RL-NX (Stage125): Relaxed load fast path eliminates atomic ldaxr/stlxr exchange on every draw when no new shader loaded.
+bool code_take_written() {
+    if (!g_codeWritten.load(std::memory_order_relaxed)) [[likely]] return false;
+    return g_codeWritten.exchange(false, std::memory_order_acq_rel);
+}
 
 // Before draws that may use newly loaded shaders: invalidates the GPU caches that could still hold stale
 // bytes of the code block (only when code_load wrote something since the last call).

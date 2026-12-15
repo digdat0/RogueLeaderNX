@@ -390,8 +390,8 @@ bool install() {
 // to the NRO (the shader seeds are now inside the NRO's RomFS, and earlier updaters staged downloads as
 // .new/.old there), plus the previous NRO and any half-finished download from cache/.
 extern "C" void rlUpdaterApplyPending(void) {
-    // RL-NX (Stage98): Preserve side-by-side initial_pipeline_cache.db and initial_dksh_cache.bin next to the NRO.
-    for (const char* name : {"initial_pipeline_cache.db.new",
+    // RL-NX (Stage98/133): Preserve side-by-side initial_cache.bin / initial_pipeline_cache.db / initial_dksh_cache.bin next to the NRO.
+    for (const char* name : {"initial_cache.bin.new", "initial_pipeline_cache.db.new",
                              "initial_dksh_cache.bin.new", "RL-NX.nro.new", "RL-NX.nro.old", "RogueLeader-NX.nro.new", "RogueLeader-NX.nro.old"}) {
         std::remove((std::string(kAppDir) + name).c_str());
     }

@@ -199,7 +199,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
 // RL-NX: The direct recorder supports one stored color target, optional stored depth, GX draws and their EFB clears.
 #ifdef AURORA_GFX_DEKO3D
 bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPassDescriptor& desc,
-                      RenderPass& info, const char* label) {
+                      FramePacket& frame, RenderPass& info, const char* label) {
   if (!aurora_direct_renderer() || desc.timestampWrites || !info.hasDraws || info.msaaSamples != 1 ||
       info.colorAttachmentCount != 1 || info.hasStencil) {
     return false;
@@ -260,6 +260,8 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
       .sceneConstantGroup = res.sceneConstantGroup.Get(), // RL-NX:
       .emptyTextures = gx::g_emptyTextureBindGroup.Get(),
       .indexBuffer = res.indexBuffer.Get(),
+      .directTexSets = frame.directTexSets.data(),
+      .directTexSetCount = static_cast<uint32_t>(frame.directTexSets.size()),
   });
   const auto& size = info.colorAttachments[SceneColorAttachmentIndex].size;
   for (auto& command : info.commands) {
@@ -274,13 +276,12 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
     } break;
     case CommandType::Draw: {
       if (is_clear_draw(command.data.draw)) {
-        // RL-NX: Mirror clear::render, including its unclipped scissor and fixed viewport depth.
+        // RL-NX (Stage124): Mirror clear::render with zero-refcount get_pipeline_raw.
         const auto& data = clear_draw_payload(command.data.draw);
-        CompiledPipeline pipeline;
-        if (get_pipeline(data.pipeline, pipeline)) {
-          AURORA_ASSERT(!pipeline.prepass, "Clear pipeline cannot have a prepass");
+        if (const CompiledPipeline* pipeline = get_pipeline_raw(data.pipeline)) {
+          AURORA_ASSERT(!pipeline->prepass, "Clear pipeline cannot have a prepass");
           kd::direct::clear_draw({
-              .pipeline = pipeline.main.Get(),
+              .pipeline = pipeline->main.Get(),
               .color = {float(data.color.r), float(data.color.g), float(data.color.b), float(data.color.a)},
               .viewport = {0.f, 0.f, float(size.width), float(size.height), data.depth, data.depth},
               .scissor = {uint32_t(data.rect.x), uint32_t(data.rect.y),
@@ -289,19 +290,28 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
         }
         break;
       }
-      // RL-NX: Native packets already contain prepared offsets, geometry and material handles.
+      // RL-NX (Stage124): Native packets with zero-refcount raw pipeline & bind-group handles.
       const bool scene = is_scene_draw(command.data.draw);
       const auto data = scene ? gx::scene_draw_compatibility(scene_draw_payload(command.data.draw)) : gx_draw_payload(command.data.draw);
-      CompiledPipeline compatibility;
-      if (!scene && !gx::resolve_draw_pipeline(data, compatibility)) break;
-      const auto& pipeline = scene ? scene_draw_payload(command.data.draw).preparedPipeline : compatibility; // RL-NX:
-      const auto textures = scene ? scene_draw_payload(command.data.draw).textureGroup :
-          data.bindGroups.textureBindGroup ? find_bind_group(data.bindGroups.textureBindGroup) : wgpu::BindGroup{};
+      const CompiledPipeline* pipePtr = nullptr;
+      if (scene) {
+        pipePtr = &scene_draw_payload(command.data.draw).preparedPipeline;
+      } else {
+        pipePtr = get_pipeline_raw(data.pipeline);
+        if (!pipePtr) {
+          std::atomic_ref{detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+      }
+      const uint32_t directTexId = scene ? 0u : data.bindGroups.directTexSetId;
+      const WGPUBindGroup texRaw = scene ? scene_draw_payload(command.data.draw).textureGroup.Get() :
+          (directTexId == 0 && data.bindGroups.textureBindGroup) ? find_bind_group_raw(data.bindGroups.textureBindGroup) : nullptr;
       kd::direct::gx_draw({
-          .main = pipeline.main.Get(),
-          .prepass = pipeline.prepass.Get(),
-          .textures = textures.Get(),
-          .bindTextures = scene || bool(data.bindGroups.textureBindGroup), // RL-NX: Null may still replace group 2.
+          .main = pipePtr->main.Get(),
+          .prepass = pipePtr->prepass.Get(),
+          .textures = texRaw,
+          .directTexSetId = directTexId,
+          .bindTextures = scene || (directTexId != 0) || bool(data.bindGroups.textureBindGroup), // RL-NX: Null may still replace group 2.
           .uniformOffset = data.uniformRange.offset,
           // RL-NX (Stage90): Null geometry on a scene draw binds the pass's default frame ring.
           .storageOverride = (scene && scene_draw_payload(command.data.draw).geometry) ? scene_draw_payload(command.data.draw).geometry->storage_group().Get() : nullptr,
@@ -326,6 +336,10 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
   kd::direct::end_pass();
   return true;
 }
+#endif
+
+#ifdef AURORA_GFX_DEKO3D
+thread_local const FramePacket* g_fallbackEncodingFrame = nullptr;
 #endif
 
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
@@ -390,12 +404,18 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
 
   // RL-NX: Preserve shared post-pass EFB copies, snapshots and XFB operations.
 #ifdef AURORA_GFX_DEKO3D
-  if (!render_native_gx(cmd, renderPassDescriptor, passInfo, label.c_str()))
+  if (!render_native_gx(cmd, renderPassDescriptor, frame, passInfo, label.c_str()))
 #endif
   {
+#ifdef AURORA_GFX_DEKO3D
+    g_fallbackEncodingFrame = &frame;
+#endif
     auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
     render_pass(pass, frame, passInfo);
     pass.End();
+#ifdef AURORA_GFX_DEKO3D
+    g_fallbackEncodingFrame = nullptr;
+#endif
   }
 
   if (passInfo.resolveTarget) {
@@ -580,6 +600,13 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   }
 }
 } // namespace
+
+#ifdef AURORA_GFX_DEKO3D
+const ::kd::direct::DirectTexSet* fallback_direct_tex_set(uint32_t id) noexcept {
+  if (!g_fallbackEncodingFrame || id == 0 || id > g_fallbackEncodingFrame->directTexSets.size()) return nullptr;
+  return &g_fallbackEncodingFrame->directTexSets[id - 1];
+}
+#endif
 
 namespace detail {
 void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {

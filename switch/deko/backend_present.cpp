@@ -15,26 +15,31 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
   swdk::PresentImage image;
   const bool acquired = swdk::present_acquire(&image);
   kd::QueueLock queueLock;
-  kd::Lock l(kd::mutex);
-  static bool firstGameSnapshot = true;
-  if (firstGameSnapshot) {
-    swdk::dklog("first game snapshot: %ux%u, native present", width, height);
-    // RL-NX diagnostic (R2_DRAW_LOG): which texture the picture is taken from. A presented image that holds
-    // a band of the frame is only the draws' fault if this is the target they went into.
-    if (const auto *pt = kd::find_texture(texture); pt && pt->valid)
-      swdk::dklog("present from %s %ux%u", pt->label.c_str(), pt->width, pt->height);
-    firstGameSnapshot = false;
-  }
-  kd::open();
-  auto *t = kd::find_texture(texture);
-  if (!t || !t->valid)
-    swdk::fatal("Missing presentation image");
-  if (swdk::capture_frame()) {
-    auto view = kd::level_view(t, 0);
-    swdk::capture_image(view, t->width, t->height, t->format, "snapshot");
+  // RL-NX (Stage131): Scope kd::mutex strictly to texture lookup + DkImageView snapshot; release before
+  // swdk::frame_present() so R1 does not stall in svcArbitrateLock during dkQueueSubmitCommands/PresentImage.
+  DkImageView presentView{};
+  {
+    kd::Lock l(kd::mutex);
+    static bool firstGameSnapshot = true;
+    if (firstGameSnapshot) {
+      swdk::dklog("first game snapshot: %ux%u, native present", width, height);
+      // RL-NX diagnostic (R2_DRAW_LOG): which texture the picture is taken from. A presented image that holds
+      // a band of the frame is only the draws' fault if this is the target they went into.
+      if (const auto *pt = kd::find_texture(texture); pt && pt->valid)
+        swdk::dklog("present from %s %ux%u", pt->label.c_str(), pt->width, pt->height);
+      firstGameSnapshot = false;
+    }
+    kd::open();
+    auto *t = kd::find_texture(texture);
+    if (!t || !t->valid)
+      swdk::fatal("Missing presentation image");
+    presentView = kd::level_view(t, 0);
+    if (swdk::capture_frame()) {
+      swdk::capture_image(presentView, t->width, t->height, t->format, "snapshot");
+    }
   }
   struct Picture {
-    kd::Tex *texture;
+    DkImageView view;
     DkShader vs, fs;
   };
   static DkShader vs{}, fs{};
@@ -45,7 +50,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
     if (!loaded)
       swdk::fatal("Cannot load presentation shaders");
   }
-  Picture picture{t, vs, fs};
+  Picture picture{presentView, vs, fs};
   swdk::frame_present(
       [](void *data, int stage) {
         if (stage != 1)
@@ -55,9 +60,8 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         kd::barrier();
         swdk::bind_2d_state(false);
         swdk::set_view(0, 0, swdk::R.width, swdk::R.height);
-        auto v = kd::level_view(p.texture, 0);
         uint32_t slot = swdk::image_slot_alloc();
-        swdk::write_image_view_descriptor(slot, v);
+        swdk::write_image_view_descriptor(slot, p.view);
         DkResHandle handle = dkMakeTextureHandle(slot, swdk::kSamplerLinearClamp);
         const DkShader *sh[] = {&p.vs, &p.fs};
         swdk::code_make_visible();

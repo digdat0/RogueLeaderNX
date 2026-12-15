@@ -83,6 +83,7 @@ RUN=("$DKP/msys2/usr/bin/env.exe"
     -DRL_NX_GAME_OPT="${RL_NX_GAME_OPT:--O3}" \
     -DRL_NX_GAME_PIC="${RL_NX_GAME_PIC:-}" \
     -DRL_NX_GAME_INLINE="${RL_NX_GAME_INLINE:-}" \
+    -DRL_NX_SECTION_ORDER="${RL_NX_SECTION_ORDER:-}" \
     -DMELEE_AURORA_SOURCE="$(cygpath -u "$PWD")/$AURORA_SRC"
 N=$(cat build-switch/build_number.txt 2>/dev/null || echo 0); N=$((N+1)); echo "$N" > build-switch/build_number.txt
 echo "#define RL_NX_BUILD_NUMBER $N" > build-switch/build_number.h

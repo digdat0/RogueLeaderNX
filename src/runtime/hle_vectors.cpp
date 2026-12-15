@@ -16,7 +16,16 @@ bool enabled(){return !RT_WATCHING()&&s_vectors.load(std::memory_order_relaxed);
 std::array<float,3> vector(const u8* p){return {bflt(ld32be(p)),bflt(ld32be(p+4)),bflt(ld32be(p+8))};}
 // RL-NX (Stage109): Direct MEM1 arenaPtr reads for static DOL/SDA constants (avoids 5 rd32() calls per normalize).
 inline float rdStaticFloat(u32 a){return bflt(ld32be(arenaPtr(a)));}
-double length(const std::array<float,3>& v){return nv::length(v,rdStaticFloat(0x8005cf28u),rdStaticFloat(0x8005cf2cu),rdStaticFloat(0x8005cf30u));}
+// RL-NX (Stage134): On non-oracle path, skip 3 redundant double Newton-Raphson iterations (~45 cycles)
+// and 3 SDA ld32be reads; std::sqrt is already 53-bit IEEE-exact.
+double length(const std::array<float,3>& v){
+    if (!g_oracleIo) [[likely]] {
+        const double x=v[0], y=v[1], z=v[2];
+        const double sum=std::fma(z,z,std::fma(y,y,x*x));
+        return sum==0.0 ? 0.0 : std::sqrt(sum);
+    }
+    return nv::length(v,rdStaticFloat(0x8005cf28u),rdStaticFloat(0x8005cf2cu),rdStaticFloat(0x8005cf30u));
+}
 void lengthResult(Ctx& c,const std::array<float,3>& v,double size){c.r[3]=0x80060000u;c.f[1]=size;c.f[2]=c.ps1[2]=double(v[1]);}
 void writeVector(u8* p,const std::array<float,3>& v){for(unsigned n=0;n<3;++n)st32be(p+4*n,fbits(v[n]));}
 void note(unsigned count,bool parallel){
@@ -24,14 +33,40 @@ void note(unsigned count,bool parallel){
     if(batches<=2||!(batches&(batches-1)))logf("native-vectors","batches=%llu vertices=%llu parallel=%llu",
         (unsigned long long)batches,(unsigned long long)elements,(unsigned long long)jobs);
 }
+// RL-NX (Stage131): Inline MEM1 + single-page VM fast path avoids out-of-line nativeSpan() on every vector op.
+inline const u8* fastVecRead(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (const u8* pg = g_vmRead[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
+    return nativeSpan(a, n, false);
+}
+inline u8* fastVecWrite(u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtr(a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (u8* pg = g_vmWrite[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
+    return nativeSpan(a, n, true);
+}
 bool normalize(Ctx& c,bool separate){
     if(!enabled())return false;
     const u32 source=separate?c.r[4]:c.r[3],destination=c.r[3];
-    u8* out=nativeSpan(destination,12,true); if(!out)return false; const u8* in=(source==destination)?out:nativeSpan(source,12,false);
+    u8* out=fastVecWrite(destination,12); if(!out)return false; const u8* in=(source==destination)?out:fastVecRead(source,12);
     if(!in||!out||(in!=out&&nativeOverlap(in,12,out,12)))return false;
     const auto v=vector(in);const double size=length(v);const float rounded=float(size);
-    const float epsilon=rdStaticFloat(0x80098cfcu); // RL-NX: r2-5D24, the original threshold.
-    const float unit=rdStaticFloat(0x80098cd0u);
+    // RL-NX (Stage134): Cache immutable DOL/SDA epsilon & unit constants on non-oracle path.
+    float epsilon, unit;
+    if (!g_oracleIo) [[likely]] {
+        static const float s_eps = rdStaticFloat(0x80098cfcu);
+        static const float s_unit = rdStaticFloat(0x80098cd0u);
+        epsilon = s_eps;
+        unit = s_unit;
+    } else {
+        epsilon = rdStaticFloat(0x80098cfcu); // RL-NX: r2-5D24, the original threshold.
+        unit = rdStaticFloat(0x80098cd0u);
+    }
     float f2=v[1];u32 r3=0x80060000u;
     if(rounded>epsilon){f2=float(unit/rounded);std::array<float,3> result;for(unsigned n=0;n<3;++n)result[n]=float(v[n]*f2);writeVector(out,result);}
     else if(separate&&in!=out){r3=ld32be(in);std::memcpy(out,in,12);}
@@ -45,19 +80,19 @@ bool nativeVectorsOn(){return s_vectors.load(std::memory_order_relaxed);}
 #else
 #define RL_VECTOR_PROBE(pc) ((void)0)
 #endif
-void hle_VectorLengthNative(Ctx& c){RL_VECTOR_PROBE(0x7fc90a9cu);if(enabled())if(u8* p=nativeSpan(c.r[3],12,false)){const auto v=vector(p);lengthResult(c,v,length(v));return;}f_7FC90A9C_orig(c);}
+void hle_VectorLengthNative(Ctx& c){RL_VECTOR_PROBE(0x7fc90a9cu);if(enabled())if(const u8* p=fastVecRead(c.r[3],12)){const auto v=vector(p);lengthResult(c,v,length(v));return;}f_7FC90A9C_orig(c);}
 void hle_VectorNormalizeNative(Ctx& c){RL_VECTOR_PROBE(0x7fc90d50u);if(normalize(c,false))return;f_7FC90D50_orig(c);}
 void hle_VectorNormalizeOutNative(Ctx& c){RL_VECTOR_PROBE(0x7fc90de4u);if(normalize(c,true))return;f_7FC90DE4_orig(c);}
 void hle_VectorDistanceNative(Ctx& c){
     RL_VECTOR_PROBE(0x7fc90b08u);
-    if(enabled()) {u8* a=nativeSpan(c.r[3],12,false);u8* b=nativeSpan(c.r[4],12,false);if(a&&b){
+    if(enabled()) {const u8* a=fastVecRead(c.r[3],12);const u8* b=fastVecRead(c.r[4],12);if(a&&b){
         auto v=vector(a);const auto other=vector(b);for(unsigned i=0;i<3;++i)v[i]=float(v[i]-other[i]);
         const auto size=length(v);const u32 lrAddr=c.r[1]+4u;if(inArenaN(lrAddr,4u))[[likely]]st32be(arenaPtr(lrAddr),c.lr);else wr32(lrAddr,c.lr);lengthResult(c,v,size);c.ps1[1]=double(v[2]);return;
     }}f_7FC90B08_orig(c);
 }
 void hle_VectorNormalizeFastNative(Ctx& c){
     RL_VECTOR_PROBE(0x7fc90db8u);
-    if(enabled()&&!c.gqr[0]){u8* in=nativeSpan(c.r[4],12,false);u8* out=nativeSpan(c.r[3],12,true);if(in&&out){
+    if(enabled()&&!c.gqr[0]){const u8* in=fastVecRead(c.r[4],12);u8* out=fastVecWrite(c.r[3],12);if(in&&out){
         const auto v=vector(in);const float xx=float(v[0]*v[0]),yy=float(v[1]*v[1]);
         const double zz=std::fma(double(v[2]),double(v[2]),double(xx));
         const float sum=float(zz+double(yy));

@@ -366,9 +366,12 @@ struct GXState {
   u64 lightsGen = 1; // RL-NX (Stage118): Monotonic light-mutation counter skips 640B memcmp per draw.
   u64 posMtxGen = 1; // RL-NX (Stage121): Monotonic posMtx mutation counter for cached contiguous pack.
   u64 nrmMtxGen = 1; // RL-NX (Stage121): Monotonic nrmMtx mutation counter for cached contiguous pack.
+  u64 texMtxGen = 1; // RL-NX (Stage122): Monotonic texMtx mutation counter for unified matrix block.
   u64 texScaleGen = 1; // RL-NX (Stage121): Monotonic texCoordScales mutation counter for cached float4 pack.
+  u64 fogGen = 1; // RL-NX (Stage122): Monotonic fog mutation counter for cached Fog uniform block.
   u16 posMtxDirtyMask = 0x3FFu; // RL-NX (Stage121): Dirty bitmask of pnMtx[0..9].pos slots.
   u16 nrmMtxDirtyMask = 0x3FFu; // RL-NX (Stage121): Dirty bitmask of pnMtx[0..9].nrm slots.
+  u16 texMtxDirtyMask = 0x3FFu; // RL-NX (Stage122): Dirty bitmask of texMtxs[0..9] slots.
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;
@@ -397,6 +400,7 @@ struct GXState {
   float projXOffsetScale = 1.f; // perspective x offset (row 0, z column) only, on top of projXScale
   float projXAdd = 0.f;         // NDC shift (HUD anchored to a screen edge), after the scales
   float projYAdd = 0.f;         // NDC shift in y (screen-position sprites), after the scales
+  u64 projGen = 1;              // RL-NX (Stage129): bumped on proj or projX/Y scale/add changes for O(1) zfreeze cache.
   // Widescreen HUD: 2D pieces clearly on one side move to that edge (AuroraSetHudAnchoring).
   bool hudAnchoring = false;
   // GX_AURORA_SET_SCREEN_SPACE_2D: orthographic draws in the target's own screen space
@@ -598,7 +602,13 @@ struct PipelineOptions;
 
 struct GXBindGroups {
   gfx::BindGroupRef textureBindGroup;
+#ifdef AURORA_GFX_DEKO3D
+  uint32_t directTexSetId = 0; // RL-NX (Stage133): 1-based index into FramePacket::directTexSets.
+#endif
 };
+#ifdef AURORA_GFX_DEKO3D
+wgpu::BindGroup fallback_bind_group_for_direct(uint32_t id) noexcept;
+#endif
 // Output info from shader generation
 struct ShaderInfo {
   std::bitset<MaxTexCoord> sampledTexCoords;

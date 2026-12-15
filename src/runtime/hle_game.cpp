@@ -683,6 +683,10 @@ static u32 s_tilesMax = 0;
 void hle_HeightTerrainTiles(Ctx& c) {
     if (tryNativeHothTerrainPass(c)) return; // RL-NX (Stage87): preflighted native Hoth pass.
     f_7FCC0A00_orig(c);
+    // RL-NX (Stage131): Sample the 384-bucket diagnostic max-tile scan once every 64 frames
+    // instead of running 384 rd16() calls every single frame.
+    static u32 s_tileCheckFrame = 0;
+    if ((++s_tileCheckFrame & 63u) != 1u) return;
     constexpr u32 kState = 0x7FDF5E60;
     const u32 buckets = rd32(kState + 0xBC);
     if (!buckets) return;

@@ -12,16 +12,17 @@
 
 #include <tracy/Tracy.hpp>
 
-// RL-NX: FIFO thread writes counters, reporter reads atomically; control defaults off.
+// RL-NX (Stage131): Default uniformDirect, fifoLightBlock, and lightCache ON to eliminate
+// ~2.5 KB/draw double-copy in build_uniform and 8x per-draw light normalization loops.
 namespace {
-std::atomic<bool> s_uniformDirect{false};
+std::atomic<bool> s_uniformDirect{true};
 // RL-NX: Stage 64 control is shared; cache/counters belong to the FIFO owner.
-std::atomic<bool> s_fifoLightBlock{false};
+std::atomic<bool> s_fifoLightBlock{true};
 std::atomic<uint64_t> s_fifoLightCallsPublished{0},s_fifoLightReusedPublished{0};
 uint64_t s_fifoLightCalls=0,s_fifoLightReused=0;
 bool s_fifoLightReuseLogged=false;
-// RL-NX: Stage 38 independent default-off control and cumulative normalization decisions.
-std::atomic<bool> s_lightCache{false};
+// RL-NX: Stage 38 independent control and cumulative normalization decisions.
+std::atomic<bool> s_lightCache{true};
 std::atomic<uint64_t> s_lightHits{0}, s_lightMisses{0};
 std::atomic<uint64_t> s_uniformCalls{0}, s_uniformBytes{0}, s_uniformFallbacks{0};
 }
@@ -84,11 +85,11 @@ Vec4<float> texture_size_bias(const gfx::TextureBind& tex, const GXState& gx) {
   auto width = static_cast<float>(tex.texObj.width());
   auto height = static_cast<float>(tex.texObj.height());
   float vpBias = 0.f;
-  if (tex.ref && tex.ref->hasArbitraryMips) {
+  if (const auto* r = tex.get_ref(); r && r->hasArbitraryMips) {
     const float viewportScale =
         std::min(gx.renderViewport.width / std::max(gx.logicalViewport.width, 1.f),
                  gx.renderViewport.height / std::max(gx.logicalViewport.height, 1.f));
-    const float replacementScale = static_cast<float>(tex.ref->size.width) / std::max(width, 1.f);
+    const float replacementScale = static_cast<float>(r->size.width) / std::max(width, 1.f);
     vpBias = std::log2(viewportScale / std::max(replacementScale, 0.001f));
   }
   return {width, height, tex.texObj.lod_bias() + vpBias, 0.0f};
@@ -620,54 +621,69 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
     buf.append(gx.nbtCache[1]);
   }
 
-  // RL-NX (Stage106/121): Cached contiguous pos/nrm blocks avoid 20 per-element scattered memcpys per draw.
+  // RL-NX (Stage106/121/122): Unified contiguous 1488B matrix block (pos + tex + id + nrm) copied in 1 memcpy instead of 4.
   if constexpr (OwnerCaches) {
-    static std::array<Mat3x4<float>, MaxPnMtx> s_posBlock{};
+    struct UnifiedMtxBlock {
+      std::array<Mat3x4<float>, MaxPnMtx> pos{};
+      std::array<Mat3x4<float>, MaxTexMtx> tex{};
+      Mat3x4<float> id{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+      std::array<Mat3x4<float>, MaxPnMtx> nrm{};
+    };
+    static UnifiedMtxBlock s_mtxBlock{};
     static u64 s_posBlockGen = 0;
+    static u64 s_texBlockGen = 0;
+    static u64 s_nrmBlockGen = 0;
     if (s_posBlockGen != gx.posMtxGen) {
       u16 dirty = (s_posBlockGen == 0) ? 0x3FFu : g_gxState.posMtxDirtyMask;
       while (dirty) {
         const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
         dirty &= static_cast<u16>(dirty - 1u);
-        s_posBlock[idx] = gx.pnMtx[idx].pos;
+        s_mtxBlock.pos[idx] = gx.pnMtx[idx].pos;
       }
       g_gxState.posMtxDirtyMask = 0;
       s_posBlockGen = gx.posMtxGen;
     }
-    buf.append(s_posBlock.data(), sizeof(s_posBlock));
-  } else if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
-    auto* posDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
-    for (int i = 0; i < MaxPnMtx; i++) std::memcpy(posDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].pos, sizeof(Mat3x4<float>));
-  } else {
-    std::array<Mat3x4<float>, MaxPnMtx> posBlock;
-    for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
-    buf.append(posBlock.data(), sizeof(posBlock));
-  }
-  buf.append(gx.texMtxs.data(), sizeof(gx.texMtxs));
-  // XF row 60 (GX_IDENTITY) used as a position matrix
-  static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
-  buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
-  if constexpr (OwnerCaches) {
-    static std::array<Mat3x4<float>, MaxPnMtx> s_nrmBlock{};
-    static u64 s_nrmBlockGen = 0;
+    if (s_texBlockGen != gx.texMtxGen) {
+      u16 dirty = (s_texBlockGen == 0) ? 0x3FFu : g_gxState.texMtxDirtyMask;
+      while (dirty) {
+        const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
+        dirty &= static_cast<u16>(dirty - 1u);
+        s_mtxBlock.tex[idx] = gx.texMtxs[idx];
+      }
+      g_gxState.texMtxDirtyMask = 0;
+      s_texBlockGen = gx.texMtxGen;
+    }
     if (s_nrmBlockGen != gx.nrmMtxGen) {
       u16 dirty = (s_nrmBlockGen == 0) ? 0x3FFu : g_gxState.nrmMtxDirtyMask;
       while (dirty) {
         const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
         dirty &= static_cast<u16>(dirty - 1u);
-        s_nrmBlock[idx] = gx.pnMtx[idx].nrm;
+        s_mtxBlock.nrm[idx] = gx.pnMtx[idx].nrm;
       }
       g_gxState.nrmMtxDirtyMask = 0;
       s_nrmBlockGen = gx.nrmMtxGen;
     }
-    buf.append(s_nrmBlock.data(), sizeof(s_nrmBlock));
-  } else if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
-    auto* nrmDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
-    for (int i = 0; i < MaxPnMtx; i++) std::memcpy(nrmDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].nrm, sizeof(Mat3x4<float>));
+    buf.append(&s_mtxBlock, sizeof(s_mtxBlock));
   } else {
-    std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
-    for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
-    buf.append(nrmBlock.data(), sizeof(nrmBlock));
+    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+      auto* posDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(posDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].pos, sizeof(Mat3x4<float>));
+    } else {
+      std::array<Mat3x4<float>, MaxPnMtx> posBlock;
+      for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
+      buf.append(posBlock.data(), sizeof(posBlock));
+    }
+    buf.append(gx.texMtxs.data(), sizeof(gx.texMtxs));
+    static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+    buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
+    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+      auto* nrmDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(nrmDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].nrm, sizeof(Mat3x4<float>));
+    } else {
+      std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
+      for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
+      buf.append(nrmBlock.data(), sizeof(nrmBlock));
+    }
   }
 
   // RL-NX (Stage117): Iterate only set bits of loadsTevReg.
@@ -751,7 +767,25 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
     buf.append(gx.ptTexMtxs.data(), sizeof(gx.ptTexMtxs));
   }
   if (info.usesFog) {
-    buf.append(draw_fog(gx));
+    // RL-NX (Stage122): Cache computed Fog uniform block keyed on fogGen + viewport to skip 10-iter loop per foggy draw.
+    if constexpr (OwnerCaches) {
+      static Fog s_fogBlock{};
+      static u64 s_fogGen = 0;
+      static float s_fogLvpLeft = 0.f, s_fogLvpWidth = 0.f, s_fogRvpLeft = 0.f, s_fogRvpWidth = 0.f;
+      if (s_fogGen != gx.fogGen || s_fogLvpLeft != gx.logicalViewport.left ||
+          s_fogLvpWidth != gx.logicalViewport.width || s_fogRvpLeft != gx.renderViewport.left ||
+          s_fogRvpWidth != gx.renderViewport.width) {
+        s_fogBlock = draw_fog(gx);
+        s_fogGen = gx.fogGen;
+        s_fogLvpLeft = gx.logicalViewport.left;
+        s_fogLvpWidth = gx.logicalViewport.width;
+        s_fogRvpLeft = gx.renderViewport.left;
+        s_fogRvpWidth = gx.renderViewport.width;
+      }
+      buf.append(&s_fogBlock, sizeof(s_fogBlock));
+    } else {
+      buf.append(draw_fog(gx));
+    }
   }
   // RL-NX (Stage106/121): Cached float4 texCoordScales block skips 16 u16->f32 conversions per draw when unchanged.
   if constexpr (OwnerCaches) {
@@ -805,23 +839,185 @@ void write_uniform(gfx::UniformWriter& writer, const GXState& state, const Shade
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
+  // RL-NX (Stage132): Frame-local 64-entry uniform-range dedup cache for the common path
+  // (!usesPTTexMtx && !usedIndTexMtxs && !zFreeze && !nbtCache && lineMode == 0).
+  // Exact key compare on generation counters + scalar uniform inputs reuses the already-written
+  // GPU uniform Range with zero fill_uniform_state / memmove work.
+  const bool cacheable = !info.usesPTTexMtx.any() && !info.usedIndTexMtxs.any() && !info.zFreeze &&
+                         !info.nbtCache && info.lineMode == 0;
+  struct UniformKey {
+    u64 layoutBits = 0;
+    u64 projGen = 0, posMtxGen = 0, texMtxGen = 0, nrmMtxGen = 0, texScaleGen = 0;
+    u64 fogGen = 0, lightsGen = 0;
+    u32 vp[8]{}; // rvp.left, rvp.w, rvp.h, lvp.left, lvp.w, lvp.h, lvp.znear, lvp.zfar
+    u32 lightMasks[4]{};
+    u64 scalarHash = 0; // exact hash of active colorRegs/kcolors/amb/mat/texSizeBias
+    u32 scalarLen = 0;
+    u32 chanSrcMask = 0;
+    std::array<u32, 64> scalarWords{}; // up to 16 Vec4s (256B) exact comparison
+    bool operator==(const UniformKey& o) const noexcept {
+      return layoutBits == o.layoutBits && projGen == o.projGen && posMtxGen == o.posMtxGen &&
+             texMtxGen == o.texMtxGen && nrmMtxGen == o.nrmMtxGen && texScaleGen == o.texScaleGen &&
+             fogGen == o.fogGen && lightsGen == o.lightsGen && scalarHash == o.scalarHash &&
+             scalarLen == o.scalarLen && chanSrcMask == o.chanSrcMask &&
+             std::memcmp(vp, o.vp, sizeof(vp)) == 0 &&
+             std::memcmp(lightMasks, o.lightMasks, sizeof(lightMasks)) == 0 &&
+             (scalarLen == 0 || std::memcmp(scalarWords.data(), o.scalarWords.data(), scalarLen * sizeof(u32)) == 0);
+    }
+  };
+  struct UniformSlot {
+    u32 frame = UINT32_MAX;
+    UniformKey key{};
+    gfx::Range range{};
+  };
+  constexpr size_t kUniformCacheSlots = 64;
+  static std::array<UniformSlot, kUniformCacheSlots> s_uCache{};
+  // RL-NX (Stage133): posMtxGen is monotonic; if current posMtxGen exceeds the max ever inserted in this frame,
+  // a cache lookup cannot possibly hit — skip key construction and hash completely.
+  static u32 s_uCacheMaxGenFrame = UINT32_MAX;
+  static u64 s_uCacheMaxPosMtxGen = 0;
+
+  // RL-NX (Stage134): Avoid zero-initializing 256B scalarWords on every draw; initialize only active fields.
+  UniformKey ukey;
+  ukey.scalarLen = 0;
+  size_t uSlotIdx = 0;
+  const u32 curFrame = gfx::current_frame();
+  bool useCache = cacheable;
+  const bool canHit = useCache && (s_uCacheMaxGenFrame == curFrame && g_gxState.posMtxGen <= s_uCacheMaxPosMtxGen);
+  if (useCache) {
+    const auto& gx = g_gxState;
+    const u64 lTev = info.loadsTevReg.to_ulong();
+    const u64 sChan = info.sampledColorChannels.to_ulong();
+    const u64 sKCol = info.sampledKColors.to_ulong();
+    const u64 sTex = info.sampledTextures.to_ulong();
+    ukey.layoutBits = (u64(info.uniformSize) << 32) | (lTev) | (sChan << 4) | (sKCol << 8) | (sTex << 12) |
+                      (u64(info.lightingEnabled) << 20) | (u64(info.usesFog) << 21);
+    ukey.projGen = gx.projGen;
+    ukey.posMtxGen = gx.posMtxGen;
+    ukey.texMtxGen = gx.texMtxGen;
+    ukey.nrmMtxGen = gx.nrmMtxGen;
+    ukey.texScaleGen = gx.texScaleGen;
+    ukey.fogGen = info.usesFog ? gx.fogGen : 0u;
+    ukey.lightsGen = info.lightingEnabled ? gx.lightsGen : 0u;
+    const float vpF[8] = {gx.renderViewport.left, gx.renderViewport.width, gx.renderViewport.height,
+                          gx.logicalViewport.left, gx.logicalViewport.width, gx.logicalViewport.height,
+                          gx.logicalViewport.znear, gx.logicalViewport.zfar};
+    std::memcpy(ukey.vp, vpF, sizeof(vpF));
+    if (info.lightingEnabled) {
+      ukey.lightMasks[0] = static_cast<u32>(gx.colorChannelState[0].lightMask.to_ulong());
+      ukey.lightMasks[1] = static_cast<u32>(gx.colorChannelState[1].lightMask.to_ulong());
+      ukey.lightMasks[2] = static_cast<u32>(gx.colorChannelState[2].lightMask.to_ulong());
+      ukey.lightMasks[3] = static_cast<u32>(gx.colorChannelState[3].lightMask.to_ulong());
+    } else {
+      std::memset(ukey.lightMasks, 0, sizeof(ukey.lightMasks));
+    }
+    auto pushVec4 = [&](const Vec4<f32>& v) {
+      if (ukey.scalarLen + 4 <= ukey.scalarWords.size()) {
+        std::memcpy(&ukey.scalarWords[ukey.scalarLen], &v, 16);
+        ukey.scalarLen += 4;
+      } else {
+        useCache = false;
+      }
+    };
+    for (unsigned m = static_cast<unsigned>(lTev); m != 0; m &= m - 1u) {
+      pushVec4(gx.colorRegs[__builtin_ctz(m)]);
+    }
+    u32 csm = 0;
+    for (unsigned m = static_cast<unsigned>(sChan); m != 0; m &= m - 1u) {
+      const int i = __builtin_ctz(m);
+      const auto& ccc = gx.colorChannelConfig[i];
+      const auto& ccs = gx.colorChannelState[i];
+      if (ccc.lightingEnabled && ccc.ambSrc == GX_SRC_REG) { pushVec4(ccs.ambColor); csm |= 1u << (i * 4 + 0); }
+      if (ccc.matSrc == GX_SRC_REG) { pushVec4(ccs.matColor); csm |= 1u << (i * 4 + 1); }
+      const auto& ccca = gx.colorChannelConfig[i + GX_ALPHA0];
+      const auto& ccsa = gx.colorChannelState[i + GX_ALPHA0];
+      if (ccca.lightingEnabled && ccca.ambSrc == GX_SRC_REG) { pushVec4(ccsa.ambColor); csm |= 1u << (i * 4 + 2); }
+      if (ccca.matSrc == GX_SRC_REG) { pushVec4(ccsa.matColor); csm |= 1u << (i * 4 + 3); }
+    }
+    ukey.chanSrcMask = csm;
+    for (unsigned m = static_cast<unsigned>(sKCol); m != 0; m &= m - 1u) {
+      pushVec4(gx.kcolors[__builtin_ctz(m)]);
+    }
+    for (unsigned m = static_cast<unsigned>(sTex); m != 0; m &= m - 1u) {
+      pushVec4(texture_size_bias(gx.textures[__builtin_ctz(m)], gx));
+    }
+    if (useCache) {
+      u64 sh = ukey.layoutBits ^ (ukey.posMtxGen * 0x9E3779B97F4A7C15ull) ^ (ukey.texMtxGen * 0xBF58476D1CE4E5B9ull) ^
+               (ukey.nrmMtxGen * 0x94D049BB133111EBull) ^ (ukey.projGen << 7) ^ (ukey.lightsGen << 13) ^
+               (ukey.fogGen << 19) ^ (ukey.texScaleGen << 23);
+      for (u32 k = 0; k < ukey.scalarLen; k += 2) {
+        u64 w = u64(ukey.scalarWords[k]) | (u64(ukey.scalarWords[k + 1]) << 32);
+        sh ^= w;
+        sh *= 0x9E3779B97F4A7C15ull;
+      }
+      ukey.scalarHash = sh;
+      uSlotIdx = static_cast<size_t>((sh ^ (sh >> 16) ^ (sh >> 32)) & (kUniformCacheSlots - 1));
+      if (canHit) {
+        const auto& slot = s_uCache[uSlotIdx];
+        if (slot.frame == curFrame && slot.key == ukey) [[likely]] {
+          return slot.range;
+        }
+      }
+      if (s_uCacheMaxGenFrame != curFrame) {
+        s_uCacheMaxGenFrame = curFrame;
+        s_uCacheMaxPosMtxGen = ukey.posMtxGen;
+      } else if (ukey.posMtxGen > s_uCacheMaxPosMtxGen) {
+        s_uCacheMaxPosMtxGen = ukey.posMtxGen;
+      }
+    }
+  }
+
   // RL-NX: Fill the existing byte serializer directly into its final frame allocation.
+  gfx::Range range;
+  bool filled = false;
   if (s_uniformDirect.load(std::memory_order_relaxed)) {
-    gfx::Range range;
     const auto fill = [](gfx::UniformWriter& writer, const void* context) noexcept {
       fill_uniform(writer, *static_cast<const ShaderInfo*>(context));
     };
     if (gfx::try_fill_uniform(info.uniformSize, fill, &info, range)) {
-      s_uniformCalls.store(s_uniformCalls.load(std::memory_order_relaxed)+1, std::memory_order_relaxed);
-      s_uniformBytes.store(s_uniformBytes.load(std::memory_order_relaxed)+range.size, std::memory_order_relaxed);
-      return range;
+      filled = true;
+      static uint64_t s_uBatchCalls = 0, s_uBatchBytes = 0;
+      ++s_uBatchCalls;
+      s_uBatchBytes += range.size;
+      if ((s_uBatchCalls & 255u) == 0) {
+        s_uniformCalls.fetch_add(s_uBatchCalls, std::memory_order_relaxed);
+        s_uniformBytes.fetch_add(s_uBatchBytes, std::memory_order_relaxed);
+        s_uBatchCalls = 0;
+        s_uBatchBytes = 0;
+      }
+    } else {
+      s_uniformFallbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    s_uniformFallbacks.store(s_uniformFallbacks.load(std::memory_order_relaxed)+1, std::memory_order_relaxed);
   }
-  static ByteBuffer buf;
-  buf.clear();
-  fill_uniform(buf, info);
-  return gfx::push_uniform(buf.data(), buf.size());
+  if (!filled) {
+    static ByteBuffer buf;
+    buf.clear();
+    fill_uniform(buf, info);
+    range = gfx::push_uniform(buf.data(), buf.size());
+  }
+  if (useCache && range.size != 0) {
+    // RL-NX (Stage134): Copy only active scalarWords prefix instead of full 408B struct memmove.
+    auto& dst = s_uCache[uSlotIdx];
+    dst.frame = curFrame;
+    dst.range = range;
+    dst.key.layoutBits = ukey.layoutBits;
+    dst.key.projGen = ukey.projGen;
+    dst.key.posMtxGen = ukey.posMtxGen;
+    dst.key.texMtxGen = ukey.texMtxGen;
+    dst.key.nrmMtxGen = ukey.nrmMtxGen;
+    dst.key.fogGen = ukey.fogGen;
+    dst.key.lightsGen = ukey.lightsGen;
+    dst.key.texScaleGen = ukey.texScaleGen;
+    dst.key.scalarHash = ukey.scalarHash;
+    dst.key.chanSrcMask = ukey.chanSrcMask;
+    dst.key.scalarLen = ukey.scalarLen;
+    std::memcpy(dst.key.vp, ukey.vp, sizeof(ukey.vp));
+    std::memcpy(dst.key.lightMasks, ukey.lightMasks, sizeof(ukey.lightMasks));
+    if (ukey.scalarLen) {
+      std::memcpy(dst.key.scalarWords.data(), ukey.scalarWords.data(), ukey.scalarLen * sizeof(u32));
+    }
+  }
+  return range;
 }
 
 namespace {

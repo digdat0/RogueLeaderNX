@@ -19,6 +19,7 @@
 #include "kartpad_backend.h"
 #include "command_arena.h"
 #include "binding_cache.h"
+#include "direct.h" // RL-NX (Stage133): kd::direct::DirectTexSet
 #include "shader_compile_trace.h"
 #include "aurora/dk_objects.hpp"
 #include "dk.h"
@@ -253,6 +254,12 @@ extern absl::flat_hash_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
 struct Stage {
   ShaderEntry *shader = nullptr;
   std::vector<SlotBinding> slots;
+  // RL-NX (Stage129/132): Partition Immediates/Uniform slots first + hash G0/G2 slot layouts so
+  // bind_stage() skips unchanged G0/G2 slots even across pipeline switches.
+  uint32_t dynamicSlotCount = 0;
+  bool onlyG0G2Static = false;
+  uint64_t g0LayoutHash = 0;
+  uint64_t g2LayoutHash = 0;
 };
 // A render pipeline as native deko3d state: shaders plus every fixed-function state block, applied
 // together when a draw uses it.
@@ -268,7 +275,8 @@ struct Pipeline {
   DkPrimitive topology = DkPrimitive_Triangles;
   std::vector<DkVtxAttribState> attributes;
   std::vector<DkVtxBufferState> vertexStates;
-  int refs = 1;
+  std::atomic<int> refs{1}; // RL-NX (Stage124): atomic refs for lock-free pipeline AddRef/Release fast path.
+  bool bothReady = false;   // RL-NX (Stage125): once both stages are Ready & usedDraws=1, skip per-draw shader_usable calls.
 };
 extern absl::flat_hash_map<WGPURenderPipeline, std::shared_ptr<Pipeline>> pipelines;
 
@@ -307,16 +315,30 @@ struct State {
   std::shared_ptr<Buffer> index;
   uint64_t indexOffset = 0;
   DkIdxFormat indexFormat = DkIdxFormat_Uint16;
-  // RL-NX (Stage118): Non-owning raw pointers used during direct::flush_gx_batch() replay
-  // to eliminate all per-draw std::shared_ptr atomic refcount traffic.
+  // RL-NX (Stage118/133): Non-owning raw pointers used during direct::flush_gx_batch() replay
+  // to eliminate all per-draw std::shared_ptr atomic refcount traffic & wgpu::BindGroup overhead.
+  struct ResolvedTexSet {
+    uint8_t resolvedMask = 0;
+    std::array<DkResHandle, 8> handles{};
+  };
   bool fastReplay = false;
   Pipeline *fastPipeline = nullptr;
   std::array<Group *, 4> fastGroups{};
   Buffer *fastIndex = nullptr;
+  const direct::DirectTexSet *fastTexSets = nullptr;
+  ResolvedTexSet *fastResolvedTexSets = nullptr;
+  uint32_t fastTexSetCount = 0;
+  uint32_t fastTexSetId = 0;
   inline Pipeline *active_pipeline() const noexcept { return fastReplay ? fastPipeline : pipeline.get(); }
   inline Group *active_group(size_t i) const noexcept { return fastReplay ? fastGroups[i] : groups[i].group.get(); }
   inline Buffer *active_index() const noexcept { return fastReplay ? fastIndex : index.get(); }
   uint64_t draws = 0;
+  // RL-NX (Stage125/132/133): Per-stage last-bound Stage*, layout hashes, and Group* / DirectTexSetId for O(1) skip.
+  std::array<const Stage *, 2> lastBoundStage{};
+  std::array<uint64_t, 2> lastBoundG0Hash{};
+  std::array<uint64_t, 2> lastBoundG2Hash{};
+  std::array<std::array<Group *, 4>, 2> lastBoundGroups{};
+  std::array<uint32_t, 2> lastBoundDirectTexSetId{};
   wgpu::TextureView target, depthTarget;
   DkViewport viewport{};
   DkScissor scissor{};

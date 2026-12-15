@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#ifdef AURORA_GFX_DEKO3D
+#include "direct.h" // RL-NX (Stage133): kd::direct::DirectTexSet
+#endif
+
 namespace aurora::gfx::readback {
 struct Job;
 }
@@ -118,8 +122,11 @@ struct RenderPass {
   bool sealed = false;
   bool presentConsumer = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
+  // RL-NX (Stage122): Cache finalized RenderTargetLayout per pass to eliminate 12k+ XXH3 hashes/frame on Core 0.
+  mutable RenderTargetLayout cachedTargetLayout{};
+  mutable bool targetLayoutValid = false;
 
-  RenderTargetLayout target_layout() const noexcept;
+  const RenderTargetLayout& target_layout() const noexcept;
   bool has_consumer() const {
     return resolveTarget || snapshotColorDst || snapshotDepthDst || snapshotNormalDst || xfbDst || presentConsumer;
   }
@@ -148,7 +155,10 @@ inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
   layout.key = hasher.digest();
 }
 
-inline RenderTargetLayout RenderPass::target_layout() const noexcept {
+inline const RenderTargetLayout& RenderPass::target_layout() const noexcept {
+  if (targetLayoutValid) [[likely]] {
+    return cachedTargetLayout;
+  }
   RenderTargetLayout layout{
       .colorAttachmentCount = colorAttachmentCount,
       .depthStencilFormat = hasDepth || hasStencil ? depthStencilFormat : wgpu::TextureFormat::Undefined,
@@ -163,7 +173,9 @@ inline RenderTargetLayout RenderPass::target_layout() const noexcept {
     };
   }
   finalize_render_target_layout(layout);
-  return layout;
+  cachedTargetLayout = layout;
+  targetLayoutValid = true;
+  return cachedTargetLayout;
 }
 
 struct TextureCopy {
@@ -231,6 +243,13 @@ struct FramePacket {
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;
   std::vector<std::shared_ptr<const void>> sceneLeases; // RL-NX: Ready records survive queued frame encoding.
+#ifdef AURORA_GFX_DEKO3D
+  // RL-NX (Stage133): Frame-owned deduplicated GX texture/sampler sets (bypasses wgpu::BindGroup on direct path).
+  std::vector<kd::direct::DirectTexSet> directTexSets;
+  std::vector<wgpu::TextureView> retainedTexViews;
+#endif
+  // RL-NX (Stage134): Recycle RenderPass::commands vector capacities across frames (zero per-frame dlmalloc churn).
+  std::vector<decltype(RenderPass::commands)> recycledCommandVecs;
   uint64_t frameId = 0;
   uint32_t frameIndex = 0;
   size_t stagingBuffer = 0;
@@ -240,6 +259,13 @@ struct FramePacket {
   // RL-NX (Stage121): Clear per-frame state while preserving vector heap capacities (eliminates per-frame _gm_ churn).
   void reset_for_reuse() noexcept {
     efb = {};
+    // RL-NX (Stage134): Preserve RenderPass::commands capacities in recycledCommandVecs before clearing renderPasses.
+    for (auto& rp : renderPasses) {
+      if (rp.commands.capacity() > 0 && recycledCommandVecs.size() < 32) {
+        rp.commands.clear();
+        recycledCommandVecs.push_back(std::move(rp.commands));
+      }
+    }
     renderPasses.clear();
     textureCopies.clear();
     encoderTasks.clear();
@@ -264,6 +290,10 @@ struct FramePacket {
     encoder = {};
     afterSubmitCallbacks.clear();
     sceneLeases.clear();
+#ifdef AURORA_GFX_DEKO3D
+    directTexSets.clear();
+    retainedTexViews.clear();
+#endif
     frameId = 0;
     frameIndex = 0;
     stagingBuffer = 0;

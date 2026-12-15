@@ -137,15 +137,21 @@ inline std::atomic<uint16_t> g_forcedAnisotropy{1};
 
 struct TextureBind {
   TextureHandle ref;
+  const TextureRef* rawRef = nullptr; // RL-NX (Stage133): Non-owning pointer pinned by s_genPinnedRefs (0 atomic refcount).
   GXTexObj_ texObj;
   uint64_t generation = 0;
+  u32 tlutObjId = 0;
+  u32 tlutDataVersion = 0;
 
   TextureBind() noexcept = default;
-  TextureBind(const GXTexObj_& obj, TextureHandle handle, uint64_t bindGeneration = 0) noexcept
-  : ref(std::move(handle)), texObj(obj), generation(bindGeneration) {}
-  void reset() noexcept { ref.reset(); }
+  TextureBind(const GXTexObj_& obj, TextureHandle handle, uint64_t bindGeneration = 0,
+              u32 tlutId = 0, u32 tlutVer = 0) noexcept
+  : ref(std::move(handle)), rawRef(ref.get()), texObj(obj), generation(bindGeneration),
+    tlutObjId(tlutId), tlutDataVersion(tlutVer) {}
+  void reset() noexcept { ref.reset(); rawRef = nullptr; tlutObjId = 0; tlutDataVersion = 0; }
+  [[nodiscard]] const TextureRef* get_ref() const noexcept { return rawRef ? rawRef : ref.get(); }
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor() const noexcept;
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor(uint16_t forced,uint32_t configuredAnisotropy) const noexcept; // RL-NX: Stage69 one atomic option snapshot.
-  operator bool() const noexcept { return ref.operator bool(); }
+  operator bool() const noexcept { return get_ref() != nullptr; }
 };
 } // namespace aurora::gfx

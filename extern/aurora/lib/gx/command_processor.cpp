@@ -28,6 +28,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -87,6 +90,20 @@ u32 write_idx_direct(u16* dst, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noe
     dst[2] = static_cast<u16>(vtxStart + 2);
     dst += 3;
     u16 v = 3;
+#if defined(__aarch64__)
+    // RL-NX (Stage131): NEON 12-index/iter (24B) stores into mapped GPU staging memory.
+    static constexpr u16 kStripLo[8] = {u16(-1), u16(-2), 0, u16(-1), 0, 1, 1, 0};
+    static constexpr u16 kStripHi[4] = {2, 1, 2, 3};
+    const uint16x8_t offLo = vld1q_u16(kStripLo);
+    const uint16x4_t offHi = vld1_u16(kStripHi);
+    while (v + 3 < vtxCount) {
+      const u16 idx = static_cast<u16>(vtxStart + v);
+      vst1q_u16(dst, vaddq_u16(vdupq_n_u16(idx), offLo));
+      vst1_u16(dst + 8, vadd_u16(vdup_n_u16(idx), offHi));
+      dst += 12;
+      v += 4;
+    }
+#endif
     while (v + 1 < vtxCount) {
       const u16 idx = static_cast<u16>(vtxStart + v);
       dst[0] = static_cast<u16>(idx - 1);
@@ -109,7 +126,20 @@ u32 write_idx_direct(u16* dst, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noe
   if (prim == GX_QUADS) {
     const bool quadTail = (vtxCount & 3u) == 3;
     const u16 whole = vtxCount & ~3u;
-    for (u16 v = 0; v < whole; v += 4) {
+    u16 v = 0;
+#if defined(__aarch64__)
+    static constexpr u16 kQuadLo[8] = {0, 1, 2, 2, 3, 0, 4, 5};
+    static constexpr u16 kQuadHi[4] = {6, 6, 7, 4};
+    const uint16x8_t offLo = vld1q_u16(kQuadLo);
+    const uint16x4_t offHi = vld1_u16(kQuadHi);
+    for (; v + 8 <= whole; v += 8) {
+      const u16 i0 = static_cast<u16>(vtxStart + v);
+      vst1q_u16(dst, vaddq_u16(vdupq_n_u16(i0), offLo));
+      vst1_u16(dst + 8, vadd_u16(vdup_n_u16(i0), offHi));
+      dst += 12;
+    }
+#endif
+    for (; v < whole; v += 4) {
       const u16 i0 = static_cast<u16>(vtxStart + v);
       dst[0] = i0;
       dst[1] = static_cast<u16>(i0 + 1);
@@ -129,7 +159,15 @@ u32 write_idx_direct(u16* dst, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noe
   }
   if (prim == GX_TRIANGLES) {
     vtxCount -= vtxCount % 3;
-    for (u16 v = 0; v < vtxCount; ++v) {
+    u16 v = 0;
+#if defined(__aarch64__)
+    static constexpr u16 kTriRamp[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const uint16x8_t ramp = vld1q_u16(kTriRamp);
+    for (; v + 8 <= vtxCount; v += 8) {
+      vst1q_u16(dst + v, vaddq_u16(vdupq_n_u16(static_cast<u16>(vtxStart + v)), ramp));
+    }
+#endif
+    for (; v < vtxCount; ++v) {
       dst[v] = static_cast<u16>(vtxStart + v);
     }
     return vtxCount;
@@ -436,7 +474,8 @@ struct PosLayout {
   bool arrayLe = false;
 };
 
-PosLayout pos_layout(GXVtxFmt fmt) noexcept {
+// RL-NX (Stage129/132): always_inline pos_layout() to eliminate 48B struct return call overhead on every draw.
+__attribute__((always_inline)) inline PosLayout pos_layout(GXVtxFmt fmt) noexcept {
   const auto& state = g_gxState;
   const auto& vtxFmt = state.vtxFmts[fmt];
   PosLayout l;
@@ -453,11 +492,7 @@ PosLayout pos_layout(GXVtxFmt fmt) noexcept {
     return l;
   }
   struct PosDescCache {
-    bool valid = false;
-    GXAttrType desc[GX_VA_POS]{};
-    GXCompCnt attrCnt{};
-    GXCompType attrType{};
-    u8 attrFrac = 0;
+    u64 inputGen = 0;
     u32 posOffset = 0;
     int mtxIdxOffset = -1;
     u8 cnt = 0, size = 0;
@@ -465,14 +500,8 @@ PosLayout pos_layout(GXVtxFmt fmt) noexcept {
   static PosDescCache s_posCache[GX_MAX_VTXFMT]{};
   auto& pc = s_posCache[fmt];
   const auto& attrFmt = vtxFmt.attrs[GX_VA_POS];
-  // RL-NX (Stage117): Inline compare avoids out-of-line memcmp PLT call on every draw.
-  bool descMatch = pc.valid && pc.attrCnt == attrFmt.cnt && pc.attrType == attrFmt.type && pc.attrFrac == attrFmt.frac;
-  if (descMatch) {
-    for (int i = 0; i < GX_VA_POS; ++i) {
-      if (pc.desc[i] != state.vtxDesc[i]) { descMatch = false; break; }
-    }
-  }
-  if (!descMatch) {
+  // RL-NX (Stage124): Single inputGeneration compare replaces 9-attr vtxDesc loop on every draw.
+  if (pc.inputGen != state.inputGeneration) [[unlikely]] {
     u32 offset = 0;
     int mtxOff = -1;
     if (const auto t0 = state.vtxDesc[GX_VA_PNMTXIDX]; t0 != GX_NONE) {
@@ -485,15 +514,11 @@ PosLayout pos_layout(GXVtxFmt fmt) noexcept {
         offset += (t == GX_INDEX16) ? 2u : 1u;
       }
     }
-    std::memcpy(pc.desc, state.vtxDesc.data(), sizeof(pc.desc));
-    pc.attrCnt = attrFmt.cnt;
-    pc.attrType = attrFmt.type;
-    pc.attrFrac = attrFmt.frac;
     pc.posOffset = offset;
     pc.mtxIdxOffset = mtxOff;
     pc.cnt = comp_cnt_count(GX_VA_POS, attrFmt.cnt);
     pc.size = comp_type_size(GX_VA_POS, attrFmt.type);
-    pc.valid = true;
+    pc.inputGen = state.inputGeneration;
   }
   l.mtxIdxOffset = pc.mtxIdxOffset;
   l.posOffset = pc.posOffset;
@@ -838,6 +863,19 @@ ProjScale fill_screen_scale(ProjScale ps, GXVtxFmt fmt, const u8* verts, u32 vtx
 // into a plane only when one does - most frames have none.
 struct ZFreezeRef {
   bool pending = false;
+  bool sameMtx = false; // RL-NX (Stage122): skip redundant mtx[1..2] copies when no per-vertex matrix index.
+  bool projCached = false; // RL-NX (Stage125): cache shader_projection() across draws with unchanged projection.
+  u64 cachedPosMtxGen = 0;
+  u32 cachedMtxIdx = ~0u;
+  u64 cachedProjGen = 0; // RL-NX (Stage129): O(1) projGen check replaces 28B memcmp + 5 float compares per draw.
+  // RL-NX (Stage133): Cache PosLayout & viewport across draws with unchanged fmt/inputGen/posArray/viewport.
+  GXVtxFmt cachedFmt = GX_MAX_VTXFMT;
+  u64 cachedInputGen = ~0ull;
+  const void* cachedPosBase = nullptr;
+  u32 cachedPosStride = 0;
+  u32 cachedOrigPosOffset = 0;
+  bool hasCachedLayout = false;
+  float cachedZnear = -1e30f, cachedZfar = -1e30f;
   PosLayout layout;
   u32 vtxSize = 0;
   std::array<u8, 3 * 256> verts{};
@@ -863,7 +901,7 @@ Mat4x4<float> shader_projection() noexcept {
   return proj;
 }
 
-// RL-NX (Stage104): Allow callers with an already-computed PosLayout to avoid recomputing pos_layout(fmt).
+// RL-NX (Stage104/124): Compact position-only vertex copy + posMtxGen cache cuts memmove in note_zfreeze_reference_layout.
 void note_zfreeze_reference_layout(const PosLayout& layout, const u8* lastVerts, u32 vtxSize) noexcept {
   auto& z = sZRef;
   z.layout = layout;
@@ -871,29 +909,98 @@ void note_zfreeze_reference_layout(const PosLayout& layout, const u8* lastVerts,
     z.pending = false;
     return;
   }
-  std::memcpy(z.verts.data(), lastVerts, 3 * vtxSize);
-  z.vtxSize = vtxSize;
-  // RL-NX (Stage117): When no per-vertex matrix index is present, all 3 vertices share the same matrix.
   if (z.layout.mtxIdxOffset < 0) [[likely]] {
-    const auto m = position_matrix(vertex_matrix(z.layout, z.verts.data()));
-    z.mtx[0] = m;
-    z.mtx[1] = m;
-    z.mtx[2] = m;
+    const u32 posBytes = (z.layout.posType == GX_INDEX8)   ? 1u
+                       : (z.layout.posType == GX_INDEX16) ? 2u
+                                                          : u32(z.layout.cnt) * z.layout.size;
+    const u32 po = z.layout.posOffset;
+    if (posBytes == 2u) [[likely]] {
+      std::memcpy(z.verts.data() + 0, lastVerts + po, 2);
+      std::memcpy(z.verts.data() + 2, lastVerts + vtxSize + po, 2);
+      std::memcpy(z.verts.data() + 4, lastVerts + 2 * vtxSize + po, 2);
+    } else {
+      std::memcpy(z.verts.data() + 0 * posBytes, lastVerts + po, posBytes);
+      std::memcpy(z.verts.data() + 1 * posBytes, lastVerts + vtxSize + po, posBytes);
+      std::memcpy(z.verts.data() + 2 * posBytes, lastVerts + 2 * vtxSize + po, posBytes);
+    }
+    z.layout.posOffset = 0;
+    z.vtxSize = posBytes;
+    const u32 mi = g_gxState.currentPnMtx;
+    if (!z.sameMtx || z.cachedPosMtxGen != g_gxState.posMtxGen || z.cachedMtxIdx != mi) {
+      z.mtx[0] = position_matrix(mi);
+      z.cachedPosMtxGen = g_gxState.posMtxGen;
+      z.cachedMtxIdx = mi;
+      z.sameMtx = true;
+    }
   } else {
+    std::memcpy(z.verts.data(), lastVerts, 3 * vtxSize);
+    z.vtxSize = vtxSize;
+    z.sameMtx = false;
     for (u32 i = 0; i < 3; ++i) {
       z.mtx[i] = position_matrix(vertex_matrix(z.layout, z.verts.data() + i * vtxSize));
     }
   }
-  z.proj = shader_projection();
+  // RL-NX (Stage125/129): O(1) projGen check skips shader_projection() + 64B copy + memcmp when projection is unchanged.
+  if (z.cachedProjGen != g_gxState.projGen) [[unlikely]] {
+    z.proj = shader_projection();
+    z.cachedProjGen = g_gxState.projGen;
+    z.projCached = true;
+  }
   const auto& lvp = g_gxState.logicalViewport;
-  z.depthBase = UseReversedZ ? 1.0 - lvp.zfar : lvp.znear;
-  z.depthRange = lvp.zfar - lvp.znear;
+  if (z.cachedZnear != lvp.znear || z.cachedZfar != lvp.zfar) [[unlikely]] {
+    z.depthBase = UseReversedZ ? 1.0 - lvp.zfar : lvp.znear;
+    z.depthRange = lvp.zfar - lvp.znear;
+    z.cachedZnear = lvp.znear;
+    z.cachedZfar = lvp.zfar;
+  }
   z.vp = g_gxState.renderViewport;
   z.pending = true;
 }
 
 void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noexcept {
-  note_zfreeze_reference_layout(pos_layout(fmt), lastVerts, vtxSize);
+  auto& z = sZRef;
+  const auto& posArr = g_gxState.arrays[GX_VA_POS];
+  // RL-NX (Stage133): Fast path skips pos_layout(fmt) + 48B layout copy when fmt/inputGen/posArray unchanged.
+  if (z.hasCachedLayout && z.cachedFmt == fmt && z.cachedInputGen == g_gxState.inputGeneration &&
+      z.cachedPosBase == posArr.data && z.cachedPosStride == posArr.stride && !sActiveInputPlan &&
+      z.layout.valid && z.layout.mtxIdxOffset < 0 && z.layout.posType == GX_INDEX16 && 3 * vtxSize <= z.verts.size()) [[likely]] {
+    const u32 po = z.cachedOrigPosOffset;
+    std::memcpy(z.verts.data() + 0, lastVerts + po, 2);
+    std::memcpy(z.verts.data() + 2, lastVerts + vtxSize + po, 2);
+    std::memcpy(z.verts.data() + 4, lastVerts + 2 * vtxSize + po, 2);
+    z.layout.posOffset = 0;
+    z.vtxSize = 2u;
+    const u32 mi = g_gxState.currentPnMtx;
+    if (!z.sameMtx || z.cachedPosMtxGen != g_gxState.posMtxGen || z.cachedMtxIdx != mi) {
+      z.mtx[0] = position_matrix(mi);
+      z.cachedPosMtxGen = g_gxState.posMtxGen;
+      z.cachedMtxIdx = mi;
+      z.sameMtx = true;
+    }
+    if (z.cachedProjGen != g_gxState.projGen) [[unlikely]] {
+      z.proj = shader_projection();
+      z.cachedProjGen = g_gxState.projGen;
+      z.projCached = true;
+    }
+    const auto& lvp = g_gxState.logicalViewport;
+    if (z.cachedZnear != lvp.znear || z.cachedZfar != lvp.zfar) [[unlikely]] {
+      z.depthBase = UseReversedZ ? 1.0 - lvp.zfar : lvp.znear;
+      z.depthRange = lvp.zfar - lvp.znear;
+      z.cachedZnear = lvp.znear;
+      z.cachedZfar = lvp.zfar;
+    }
+    z.vp = g_gxState.renderViewport;
+    z.pending = true;
+    return;
+  }
+  const PosLayout pl = pos_layout(fmt);
+  z.cachedFmt = fmt;
+  z.cachedInputGen = g_gxState.inputGeneration;
+  z.cachedPosBase = posArr.data;
+  z.cachedPosStride = posArr.stride;
+  z.cachedOrigPosOffset = pl.posOffset;
+  z.hasCachedLayout = !sActiveInputPlan;
+  note_zfreeze_reference_layout(pl, lastVerts, vtxSize);
 }
 
 // The binormal / tangent cache (GXState::nbtCache): a draw whose format has NBT normals leaves its
@@ -906,26 +1013,15 @@ void note_nbt(GXVtxFmt fmt, const u8* lastVert) noexcept {
   if (type == GX_NONE || nrmFmt.cnt == GX_NRM_XYZ) {
     return;
   }
-  // RL-NX (Stage117): Cache NBT attribute offset & component size per GXVtxFmt (eliminates 10-attr loop per NBT draw).
+  // RL-NX (Stage117/124): Cache NBT offset per GXVtxFmt keyed on single inputGeneration (eliminates 10-attr loop).
   struct NbtDescCache {
-    bool valid = false;
-    GXAttrType desc[GX_VA_NRM]{};
-    GXCompCnt posCnt{};
-    GXCompType posType{};
-    GXCompType nrmType{};
+    u64 inputGen = 0;
     u32 offset = 0;
     u32 size = 0;
   };
   static NbtDescCache s_nbtCache[GX_MAX_VTXFMT]{};
   auto& nc = s_nbtCache[fmt];
-  const auto& posFmt = state.vtxFmts[fmt].attrs[GX_VA_POS];
-  bool nbtMatch = nc.valid && nc.posCnt == posFmt.cnt && nc.posType == posFmt.type && nc.nrmType == nrmFmt.type;
-  if (nbtMatch) {
-    for (int i = 0; i < GX_VA_NRM; ++i) {
-      if (nc.desc[i] != state.vtxDesc[i]) { nbtMatch = false; break; }
-    }
-  }
-  if (!nbtMatch) {
+  if (nc.inputGen != state.inputGeneration) [[unlikely]] {
     u32 off = 0;
     for (int i = GX_VA_PNMTXIDX; i < GX_VA_NRM; ++i) {
       const auto attr = static_cast<GXAttr>(i);
@@ -936,14 +1032,10 @@ void note_nbt(GXVtxFmt fmt, const u8* lastVert) noexcept {
       } else if (t == GX_INDEX8 || t == GX_INDEX16) {
         off += t == GX_INDEX8 ? 1 : 2;
       }
-      nc.desc[i] = t;
     }
-    nc.posCnt = posFmt.cnt;
-    nc.posType = posFmt.type;
-    nc.nrmType = nrmFmt.type;
     nc.offset = off;
     nc.size = comp_type_size(GX_VA_NRM, nrmFmt.type);
-    nc.valid = true;
+    nc.inputGen = state.inputGeneration;
   }
   const u8* src = lastVert + nc.offset;
   const u32 size = nc.size;
@@ -1045,7 +1137,7 @@ void update_zfreeze_plane() noexcept {
       zfreeze_plane_flat("vertex unreadable");
       return;
     }
-    const Vec4<float> mv = transform(z.mtx[i], pos);
+    const Vec4<float> mv = transform(z.sameMtx ? z.mtx[0] : z.mtx[i], pos);
     double clip[4];
     for (int r = 0; r < 4; ++r) {
       const auto& row = z.proj[r];
@@ -1266,6 +1358,24 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
   return vtxSize;
 }
 
+// RL-NX (Stage132): Cached bitmask of GX_INDEX8/GX_INDEX16 attributes keyed on state.inputGeneration
+// eliminates repeated 12-attribute vtxDesc scans in push_gx_draw, draw_prim, and draw_mesh.
+__attribute__((always_inline)) inline u16 indexed_attr_mask(const GXState& state) noexcept {
+  static u64 sGen = 0;
+  static u16 sMask = 0;
+  if (sGen != state.inputGeneration) [[unlikely]] {
+    u16 m = 0;
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if (state.vtxDesc[i] == GX_INDEX8 || state.vtxDesc[i] == GX_INDEX16) {
+        m |= static_cast<u16>(1u << (i - GX_VA_POS));
+      }
+    }
+    sMask = m;
+    sGen = state.inputGeneration;
+  }
+  return sMask;
+}
+
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
                          u32 numIndices) noexcept {
   auto& state = g_gxState;
@@ -1278,15 +1388,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
-  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-    if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
-      continue;
-    }
-    auto& array = state.arrays[i];
+  for (u32 m = indexed_attr_mask(state); m != 0; m &= m - 1u) {
+    const int attr = GX_VA_POS + __builtin_ctz(m);
+    auto& array = state.arrays[attr];
     if (array.cachedRange.size == 0) {
       array.cachedRange = push_storage_dedup(array.data, array.size); // RL-NX (Stage121): per-frame array dedup.
     }
-    immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
+    immediates.arrayStart[attr - GX_VA_POS] = array.cachedRange.offset;
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
@@ -1311,11 +1419,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       }
     }
   }
-  const auto targetLayoutKey = gfx::get_render_target_layout().key;
+  const auto targetLayoutKey = gfx::get_render_target_layout_key(); // RL-NX (Stage122): zero-copy cached key.
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   if (!pipelineValid) {
     const bool hadPipeline = cache.hasPipeline;
+    const auto prevShaderInfo = cache.shaderInfo;
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     // RL-NX: Compatibility and native scene compilation use identical explicit semantic inputs.
@@ -1326,17 +1435,65 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     validate_shader_config(cache.config.shaderConfig, cache.shaderInfo, g_gxState.numTexGens);
 #endif
     cache.pipelineRef = gfx::pipeline_ref(cache.config);
-    // Every fixed-function state seen gets its uber pipeline (remembered in the pipeline cache, so
-    // the startup precompile builds it): a shader never seen before then has one to stand in.
-    cache.uberRef = g_uberMode != UberMode::Off
-                        ? gfx::find_pipeline(uber_pipeline_config(cache.config), gfx::get_render_target_layout())
-                        : gfx::PipelineRef{};
+    // RL-NX (Stage124): Cache uberRef by fixed-function key + targetLayoutKey to skip 2.2 KB uber_pipeline_config + XXH3.
+    if (g_uberMode != UberMode::Off) {
+      struct UberKey {
+        u64 layoutKey = 0;
+        u32 depthFunc = 0, cullMode = 0, blendMode = 0, blendFacSrc = 0, blendFacDst = 0, blendOp = 0, dstAlpha = 0;
+        u32 poBits = 0, poScaleBits = 0, poClampBits = 0;
+        u8 flags = 0; // depthCompare|depthUpdate|alphaUpdate|colorUpdate|lineMode|zFreeze
+        bool operator==(const UberKey&) const = default;
+      };
+      struct UberSlot {
+        UberKey key{};
+        gfx::PipelineRef ref{};
+        bool valid = false;
+      };
+      constexpr size_t kUberSlots = 64;
+      static UberSlot sUberCache[kUberSlots]{};
+      const auto& c = cache.config;
+      const UberKey uk{
+          targetLayoutKey,
+          u32(c.depthFunc), u32(c.cullMode), u32(c.blendMode), u32(c.blendFacSrc), u32(c.blendFacDst), u32(c.blendOp),
+          c.dstAlpha, c.polygonOffsetBits, c.polygonOffsetScaleBits, c.polygonOffsetClampBits,
+          u8((c.depthCompare ? 1u : 0u) | (c.depthUpdate ? 2u : 0u) | (c.alphaUpdate ? 4u : 0u) |
+             (c.colorUpdate ? 8u : 0u) | (u32(c.shaderConfig.lineMode) << 4) | (c.shaderConfig.zFreeze ? 64u : 0u)),
+      };
+      u64 uh = uk.layoutKey ^ (u64(uk.depthFunc) << 1) ^ (u64(uk.cullMode) << 5) ^ (u64(uk.blendMode) << 9) ^
+               (u64(uk.blendFacSrc) << 13) ^ (u64(uk.blendFacDst) << 17) ^ (u64(uk.flags) << 25) ^ uk.poBits;
+      uh ^= uh >> 17;
+      auto& us = sUberCache[uh & (kUberSlots - 1)];
+      if (us.valid && us.key == uk) [[likely]] {
+        cache.uberRef = us.ref;
+      } else {
+        cache.uberRef = gfx::find_pipeline(uber_pipeline_config(cache.config), gfx::get_render_target_layout());
+        us.key = uk;
+        us.ref = cache.uberRef;
+        us.valid = true;
+      }
+    } else {
+      cache.uberRef = {};
+    }
     cache.specializedReady = false;
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
-    state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+    // RL-NX (Stage125): Only dirty uniform block when shader-uniform layout actually changed (skip on fixed-func-only swaps).
+    const bool sameUniformLayout =
+        hadPipeline && prevShaderInfo.uniformSize == cache.shaderInfo.uniformSize &&
+        prevShaderInfo.sampledTextures == cache.shaderInfo.sampledTextures &&
+        prevShaderInfo.sampledKColors == cache.shaderInfo.sampledKColors &&
+        prevShaderInfo.sampledColorChannels == cache.shaderInfo.sampledColorChannels &&
+        prevShaderInfo.loadsTevReg == cache.shaderInfo.loadsTevReg &&
+        prevShaderInfo.usesPTTexMtx == cache.shaderInfo.usesPTTexMtx &&
+        prevShaderInfo.usedIndTexMtxs == cache.shaderInfo.usedIndTexMtxs &&
+        prevShaderInfo.usesFog == cache.shaderInfo.usesFog &&
+        prevShaderInfo.lightingEnabled == cache.shaderInfo.lightingEnabled &&
+        prevShaderInfo.lineMode == cache.shaderInfo.lineMode &&
+        prevShaderInfo.zFreeze == cache.shaderInfo.zFreeze &&
+        prevShaderInfo.nbtCache == cache.shaderInfo.nbtCache;
+    state.dirty = (state.dirty & ~DirtyPipeline) | (sameUniformLayout ? 0 : DirtyUniform);
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
         prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
       cache.bindGeneration = 0;
@@ -1347,13 +1504,38 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
+#ifdef AURORA_GFX_DEKO3D
+    const u32 prevDirectTexId = cache.bindGroups.directTexSetId;
+#endif
     resolve_sampled_textures(cache.shaderInfo);
     cache.bindGroups = build_bind_groups(cache.shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
     state.dirty &= ~DirtyTextures;
-    // For texture_size_bias uniform
-    if (cache.bindGroups.textureBindGroup != prevBindGroup) {
-      state.dirty |= DirtyUniform;
+    // RL-NX (Stage125/133): Only dirty uniform on texture swap if texture_size_bias inputs actually changed.
+    static u64 sLastTexSizeBiasKey = 0;
+    static bool sHasTexSizeBiasKey = false;
+    const bool bindChanged = (cache.bindGroups.textureBindGroup != prevBindGroup)
+#ifdef AURORA_GFX_DEKO3D
+                             || (cache.bindGroups.directTexSetId != prevDirectTexId)
+#endif
+        ;
+    if (bindChanged) {
+      const unsigned sm = static_cast<unsigned>(cache.shaderInfo.sampledTextures.to_ulong());
+      u64 key = sm;
+      for (unsigned m = sm; m != 0; m &= m - 1u) {
+        const u32 i = static_cast<u32>(__builtin_ctz(m));
+        const auto& t = state.textures[i];
+        const u32 wh = (u32(t.texObj.width()) << 16) | u32(t.texObj.height());
+        const u32 lb = t.texObj.mode0 & 0x0001FE00u; // lod_bias bits in mode0
+        const auto* tr = t.get_ref();
+        const u32 rep = (tr && tr->hasArbitraryMips) ? (tr->size.width | 0x80000000u) : 0u;
+        key = rlnx::gxprep::mix(key, (u64(wh) << 32) | u64(lb ^ rep));
+      }
+      if (!sHasTexSizeBiasKey || key != sLastTexSizeBiasKey) {
+        sLastTexSizeBiasKey = key;
+        sHasTexSizeBiasKey = true;
+        state.dirty |= DirtyUniform;
+      }
     }
   }
 
@@ -1512,6 +1694,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       g_gxState.projXAdd = ps.xAdd;
       g_gxState.projYAdd = ps.yAdd;
       g_gxState.dirty |= DirtyUniform;
+      ++g_gxState.projGen; // RL-NX (Stage129):
     }
   }
 
@@ -1550,8 +1733,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     // before any culling: the reference triangle is often drawn with GX_CULL_ALL
     note_zfreeze_reference(fmt, verts + (vtxCount - 3) * vtxSize, vtxSize);
   }
-  // binormal / tangent left behind for draws without them (before culling, like zfreeze's)
-  note_nbt(fmt, verts + (vtxCount - 1) * vtxSize);
+  // RL-NX (Stage124): Inline fast-reject skips out-of-line note_nbt call on non-NBT draws (>95% of draws).
+  if (g_gxState.vtxDesc[GX_VA_NRM] != GX_NONE && g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM].cnt != GX_NRM_XYZ) [[unlikely]] {
+    note_nbt(fmt, verts + (vtxCount - 1) * vtxSize);
+  }
   if (sDrawCache.nbtCacheGen != g_gxState.nbtCacheGen && reads_nbt_cache(fmt)) {
     g_gxState.dirty |= DirtyUniform;
   }
@@ -1572,10 +1757,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   // a merge may index the previous plain triangle list as well.
   {
     size_t storageNeed = 64 * 1024;
-    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-      if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-          g_gxState.arrays[i].cachedRange.size == 0) {
-        storageNeed += g_gxState.arrays[i].size + 256;
+    for (u32 m = indexed_attr_mask(g_gxState); m != 0; m &= m - 1u) {
+      const int attr = GX_VA_POS + __builtin_ctz(m);
+      if (g_gxState.arrays[attr].cachedRange.size == 0) {
+        storageNeed += g_gxState.arrays[attr].size + 256;
       }
     }
     const size_t prevVtx = canMergeLegacy ? size_t(lastDraw->vtxCount) : (canMergeScene ? size_t(sceneTail->vertices) : 0);
@@ -1687,7 +1872,7 @@ static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
     layout.frac!=plan.frac||layout.mtxIdxOffset!=plan.matrixOffset)return false;
  const auto ps=widescreen_scale(fmt,mesh.vertices.data(),mesh.vertexCount,mesh.stride,GX_TRIANGLES);
  if(ps.x!=state.projXScale||ps.y!=state.projYScale||ps.xOffset!=state.projXOffsetScale||ps.xAdd!=state.projXAdd||ps.yAdd!=state.projYAdd){
-  state.projXScale=ps.x;state.projYScale=ps.y;state.projXOffsetScale=ps.xOffset;state.projXAdd=ps.xAdd;state.projYAdd=ps.yAdd;state.dirty|=DirtyUniform;
+  state.projXScale=ps.x;state.projYScale=ps.y;state.projXOffsetScale=ps.xOffset;state.projXAdd=ps.xAdd;state.projYAdd=ps.yAdd;state.dirty|=DirtyUniform;++state.projGen; // RL-NX (Stage129):
  }
  const bool clean=state.dirty==0&&fmt==cache.lastDrawFmt&&cache.lineMode==0;
  auto* previous=clean?gfx::get_last_draw_command<DrawData>():nullptr;
@@ -1863,6 +2048,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.xfRegValid.reset(reg);
     }
     g_gxState.dirty |= DirtyUniform;
+    ++g_gxState.projGen; // RL-NX (Stage129):
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
     const u32 attrIdx = subCmd - GX_AURORA_LOAD_ARRAYBASE + GX_VA_POS;
     const u64 arrayAddr = reader.read<u64>();
@@ -2080,7 +2266,7 @@ void handle_aurora(ByteReader& reader) noexcept {
 }
 
 void clear_draw_cache() noexcept {
-  clear_prepared_resources(); // RL-NX: Stage69 no prepared resource lease crosses a frame.
+  // RL-NX (Stage124): Keep sBindMru/sPreparedBindings/sPreparedSamplers across frames; texture.cpp invalidates on eviction.
   invalidate_frame_array_cache(); // RL-NX (Stage121)
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
@@ -2184,7 +2370,7 @@ void screen_space(bool on){if(on!=g_gxState.screenSpace2D){g_gxState.screenSpace
 void fill_screen(bool on,float x,float y){if(on!=g_gxState.fillScreen||x!=g_gxState.fillShiftX||y!=g_gxState.fillShiftY){g_gxState.fillScreen=on;g_gxState.fillShiftX=x;g_gxState.fillShiftY=y;g_gxState.dirty|=DirtyUniform;}}
 void viewport(float x,float y,float w,float h,float nearZ,float farZ){set_render_viewport({x,y,w,h,nearZ,farZ});}
 void scissor(int32_t x,int32_t y,int32_t w,int32_t h){set_render_scissor({x,y,w,h});}
-void projection(const float* values){for(int r=0;r<4;++r)for(int c=0;c<4;++c)g_gxState.proj[r][c]=values[r*4+c];for(u32 reg=0x20;reg<=0x26;++reg)g_gxState.xfRegValid.reset(reg);g_gxState.dirty|=DirtyUniform;}
+void projection(const float* values){for(int r=0;r<4;++r)for(int c=0;c<4;++c)g_gxState.proj[r][c]=values[r*4+c];for(u32 reg=0x20;reg<=0x26;++reg)g_gxState.xfRegValid.reset(reg);g_gxState.dirty|=DirtyUniform;++g_gxState.projGen;} // RL-NX (Stage129):
 void polygon_offset(float a,float b,float c,float d,float e){auto& s=g_gxState;if(s.frontOffset!=a||s.frontScale!=b||s.backOffset!=c||s.backScale!=d||s.clamp!=e){s.frontOffset=a;s.frontScale=b;s.backOffset=c;s.backScale=d;s.clamp=e;s.dirty|=DirtyPipeline;}}
 void draws_blocking(bool v){if(v!=g_gxState.drawsBlocking){g_gxState.drawsBlocking=v;g_gxState.dirty|=DirtyPipeline;}}
 void clear(uint8_t flags,int32_t x,int32_t y,int32_t w,int32_t h,uint8_t r,uint8_t g,uint8_t b,uint8_t a,uint32_t z){clear_efb({x,y,w,h},flags&8,flags&1,flags&2,flags&4,GXColor{r,g,b,a},z);}
@@ -2202,27 +2388,182 @@ void draw_indexed(uint8_t op,uint16_t count,std::span<const uint8_t> indices,std
 } // namespace immediate
 // RL-NX: Stage73 compile-time typed jobs; no operation tag switch or GX interpretation.
 // RL-NX: Stage73 adjacent BP commits share one typed job and one capture, not one allocation/call each.
-namespace { uint32_t sPendingBp[128];uint32_t sPendingBpCount=0; }
-void flush_pending(){
- // RL-NX (Stage99B): check !sPendingBpCount first to avoid ~20k/frame out-of-line TLS native_owner() calls.
- if(!sPendingBpCount||fifo::native_owner())return;
- const auto count=sPendingBpCount;sPendingBpCount=0;
- fifo::submit_native([=](const uint8_t* values,const uint8_t*){
-   for(uint32_t i=0;i<count;++i){uint32_t v;memcpy(&v,values+i*4,4);immediate::bp(v);}
- },{reinterpret_cast<const uint8_t*>(sPendingBp),count*4});
+// RL-NX (Stage133): Unified compact state-command batch buffer (BP + CP + XF + INDX_XF + INV_VTX + ARRAY + TEXTURE).
+// Replaces BP-only sPendingBp[128] so state setup before a draw submits ONE NativeJob instead of 5-10 separate jobs,
+// eliminating flush_pending() churn on R5 and indirect function-pointer dispatch per state op on R1.
+namespace {
+constexpr uint32_t kPendingStateCap = 8192u;
+alignas(8) uint8_t sPendingState[kPendingStateCap];
+uint32_t sPendingStateBytes = 0;
+
+enum PendingTag : uint8_t {
+  kTagBp = 1,
+  kTagCp = 2,
+  kTagXf = 3,
+  kTagIndxXf = 4,
+  kTagInvVtx = 5,
+  kTagArray = 6,
+  kTagTexture = 7,
+};
+} // namespace
+
+void flush_pending() {
+  if (!sPendingStateBytes || fifo::native_owner()) return;
+  const uint32_t totalBytes = sPendingStateBytes;
+  sPendingStateBytes = 0;
+  fifo::submit_native(
+      [totalBytes](const uint8_t* p, const uint8_t*) {
+        const uint8_t* end = p + totalBytes;
+        while (p < end) {
+          uint32_t hdr;
+          std::memcpy(&hdr, p, 4);
+          p += 4;
+          const uint8_t tag = static_cast<uint8_t>(hdr >> 24);
+          switch (tag) {
+          case kTagBp: {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            p += 4;
+            immediate::bp(v);
+            break;
+          }
+          case kTagCp: {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            p += 4;
+            immediate::cp(static_cast<uint8_t>(hdr & 0xFFu), v);
+            break;
+          }
+          case kTagXf: {
+            const uint16_t addr = static_cast<uint16_t>(hdr & 0xFFFFu);
+            uint32_t sz;
+            std::memcpy(&sz, p, 4);
+            p += 4;
+            immediate::xf(addr, {p, sz});
+            p += (sz + 3u) & ~3u;
+            break;
+          }
+          case kTagIndxXf: {
+            const uint32_t slot = (hdr >> 16) & 0xFFu;
+            const uint16_t dst = static_cast<uint16_t>(hdr & 0xFFFFu);
+            uint32_t ic;
+            std::memcpy(&ic, p, 4);
+            p += 4;
+            immediate::indexed_xf(slot, ic >> 16, dst, static_cast<uint16_t>(ic & 0xFFFFu));
+            break;
+          }
+          case kTagInvVtx: {
+            immediate::invalidate_vertices();
+            break;
+          }
+          case kTagArray: {
+            const uint32_t n = hdr & 0xFFu;
+            const bool le = ((hdr >> 8) & 1u) != 0;
+            uint32_t sz;
+            const void* ptr;
+            std::memcpy(&sz, p, 4);
+            std::memcpy(&ptr, p + 4, sizeof(ptr));
+            p += 4 + sizeof(ptr);
+            immediate::array(n, ptr, sz, le);
+            break;
+          }
+          case kTagTexture: {
+            const uint8_t texMapId = static_cast<uint8_t>(hdr & 0xFFu);
+            const bool mips = ((hdr >> 8) & 1u) != 0;
+            uint32_t args[6];
+            const void* ptr;
+            std::memcpy(args, p, sizeof(args));
+            std::memcpy(&ptr, p + sizeof(args), sizeof(ptr));
+            p += sizeof(args) + sizeof(ptr);
+            immediate::texture(texMapId, ptr, args[0], args[1], args[2], args[3], mips, args[4], args[5]);
+            break;
+          }
+          default:
+            break;
+          }
+        }
+      },
+      {sPendingState, totalBytes});
 }
-void bp(uint32_t v){
- // RL-NX (Stage99B): if already batching BP values, queue is known enabled -> skip out-of-line TLS check.
- if(sPendingBpCount==0 && !fifo::native_queue_enabled()){immediate::bp(v);return;}
- sPendingBp[sPendingBpCount++]=v;if(sPendingBpCount==128)[[unlikely]]flush_pending();
+
+static inline uint8_t* reserve_pending(uint32_t bytes) noexcept {
+  if (sPendingStateBytes + bytes > kPendingStateCap) [[unlikely]] flush_pending();
+  uint8_t* dst = sPendingState + sPendingStateBytes;
+  sPendingStateBytes += bytes;
+  return dst;
 }
-void cp(uint8_t reg,uint32_t v){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::cp(reg,v);});}
-void xf(uint16_t addr,std::span<const uint8_t> words){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::xf(addr,{_payload0,words.size()});},words);}
-void draw(uint8_t op,uint16_t count,std::span<const uint8_t> vertices){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::draw(op,count,{_payload0,vertices.size()});},vertices);}
-void indexed_xf(uint32_t slot,uint32_t index,uint16_t dst,uint16_t count){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::indexed_xf(slot,index,dst,count);});}
-void invalidate_vertices(){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::invalidate_vertices();});}
-void array(uint32_t n,const void* data,uint32_t size,bool le){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::array(n,data,size,le);});}
-void texture(uint8_t texMapId,const void* newData,uint32_t newWidth,uint32_t newHeight,uint32_t newFormat,uint32_t newTlut,bool mips,uint32_t newTexObjId,uint32_t newTexDataVersion){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::texture(texMapId,newData,newWidth,newHeight,newFormat,newTlut,mips,newTexObjId,newTexDataVersion);});}
+
+void bp(uint32_t v) {
+  if (sPendingStateBytes == 0 && !fifo::native_queue_enabled()) { immediate::bp(v); return; }
+  uint8_t* dst = reserve_pending(8);
+  const uint32_t hdr = static_cast<uint32_t>(kTagBp) << 24;
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, &v, 4);
+}
+void cp(uint8_t reg, uint32_t v) {
+  if (sPendingStateBytes == 0 && !fifo::native_queue_enabled()) { immediate::cp(reg, v); return; }
+  uint8_t* dst = reserve_pending(8);
+  const uint32_t hdr = (static_cast<uint32_t>(kTagCp) << 24) | reg;
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, &v, 4);
+}
+void xf(uint16_t addr, std::span<const uint8_t> words) {
+  if (words.size() > 1024u || (sPendingStateBytes == 0 && !fifo::native_queue_enabled())) {
+    flush_pending();
+    fifo::submit_native([=](const uint8_t* _payload0, const uint8_t*) { immediate::xf(addr, {_payload0, words.size()}); }, words);
+    return;
+  }
+  const uint32_t sz = static_cast<uint32_t>(words.size());
+  const uint32_t padded = (sz + 3u) & ~3u;
+  uint8_t* dst = reserve_pending(8u + padded);
+  const uint32_t hdr = (static_cast<uint32_t>(kTagXf) << 24) | addr;
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, &sz, 4);
+  if (sz) std::memcpy(dst + 8, words.data(), sz);
+}
+void draw(uint8_t op, uint16_t count, std::span<const uint8_t> vertices) {
+  flush_pending();
+  fifo::submit_native([=](const uint8_t* _payload0, const uint8_t*) { immediate::draw(op, count, {_payload0, vertices.size()}); }, vertices);
+}
+void indexed_xf(uint32_t slot, uint32_t index, uint16_t dstAddr, uint16_t count) {
+  if (index > 0xFFFFu || (sPendingStateBytes == 0 && !fifo::native_queue_enabled())) {
+    flush_pending();
+    fifo::submit_native([=](const uint8_t*, const uint8_t*) { immediate::indexed_xf(slot, index, dstAddr, count); });
+    return;
+  }
+  uint8_t* dst = reserve_pending(8);
+  const uint32_t hdr = (static_cast<uint32_t>(kTagIndxXf) << 24) | ((slot & 0xFFu) << 16) | dstAddr;
+  const uint32_t ic = (index << 16) | count;
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, &ic, 4);
+}
+void invalidate_vertices() {
+  if (sPendingStateBytes == 0 && !fifo::native_queue_enabled()) { immediate::invalidate_vertices(); return; }
+  uint8_t* dst = reserve_pending(4);
+  const uint32_t hdr = static_cast<uint32_t>(kTagInvVtx) << 24;
+  std::memcpy(dst, &hdr, 4);
+}
+void array(uint32_t n, const void* data, uint32_t size, bool le) {
+  if (sPendingStateBytes == 0 && !fifo::native_queue_enabled()) { immediate::array(n, data, size, le); return; }
+  uint8_t* dst = reserve_pending(8u + sizeof(data));
+  const uint32_t hdr = (static_cast<uint32_t>(kTagArray) << 24) | (le ? 0x100u : 0u) | (n & 0xFFu);
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, &size, 4);
+  std::memcpy(dst + 8, &data, sizeof(data));
+}
+void texture(uint8_t texMapId, const void* newData, uint32_t newWidth, uint32_t newHeight, uint32_t newFormat,
+             uint32_t newTlut, bool mips, uint32_t newTexObjId, uint32_t newTexDataVersion) {
+  if (sPendingStateBytes == 0 && !fifo::native_queue_enabled()) {
+    immediate::texture(texMapId, newData, newWidth, newHeight, newFormat, newTlut, mips, newTexObjId, newTexDataVersion);
+    return;
+  }
+  uint8_t* dst = reserve_pending(28u + sizeof(newData));
+  const uint32_t hdr = (static_cast<uint32_t>(kTagTexture) << 24) | (mips ? 0x100u : 0u) | texMapId;
+  const uint32_t args[6] = {newWidth, newHeight, newFormat, newTlut, newTexObjId, newTexDataVersion};
+  std::memcpy(dst, &hdr, 4);
+  std::memcpy(dst + 4, args, sizeof(args));
+  std::memcpy(dst + 28, &newData, sizeof(newData));
+}
 void tlut(uint8_t idx,const void* data,uint32_t format,uint16_t entries,uint32_t id,uint32_t version){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::tlut(idx,data,format,entries,id,version);});}
 void texture_pointer(uint8_t idx,const void* data){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::texture_pointer(idx,data);});}
 void copy_source(int32_t x,int32_t y,int32_t w,int32_t h,bool display){flush_pending();fifo::submit_native([=](const uint8_t* _payload0,const uint8_t* _payload1){immediate::copy_source(x,y,w,h,display);});}

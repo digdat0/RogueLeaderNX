@@ -119,10 +119,13 @@ void hle_ReverbHIBatch(Ctx& c) {
                 c.f[1]=s2d(d2s(c.f[1]));c.ps1[1]=s2d(d2s(c.ps1[1]));
             }
             wr32(c.r[1]+4,c.lr); // RL-NX: Parent saves LR above its entry stack pointer.
-            // RL-NX (Stage113): Run all 3 reverb channels serially on Core 1 (~0.46 ms/f total).
-            // Offloading via rlnxNativeArray to priority-0x2D native_jobs_c0/c2 behind 0x2C fifo/render
-            // caused a +20.2 ms/f svcWaitSynchronization priority-inversion stall on Switch hardware.
+            // RL-NX (Stage113/124): Run channels 0+1 simultaneously in AArch64 NEON float64x2_t, then channel 2.
+#if defined(__aarch64__)
+            nr::processPair(b.channels[0], b.channels[1]);
+            nr::process(b.channels[2]);
+#else
             for(auto& j:b.channels)nr::process(j);
+#endif
             finishContext(c,b.channels[2],samples[2],state);
             c.ps1[29]=double(zero);c.ps1[30]=double(half);c.ps1[31]=double(one);
             note(true);return;

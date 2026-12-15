@@ -42,6 +42,8 @@
 #include <jpeglib.h>
 #endif
 
+extern "C" void rlnxMarkMovieTexAddr(uint32_t physAddr);
+
 namespace rt {
 
 namespace {
@@ -242,6 +244,16 @@ bool decode(const u32 a[4], u32 wantW, bool store) {
         storeTiled(yA, Y, w, h, w);
         storeTiled(uA, Y + yN, w / 2, h / 2, w / 2);
         storeTiled(vA, Y + yN + cN, w / 2, h / 2, w / 2);
+        // RL-NX (Stage134c): Notify gx_bridge of active movie plane physical addresses so BP 0x66 always probes them.
+        auto markPlane = [](u32 ga) {
+            if (u8* hp = hostPtr(ga, false)) {
+                const ptrdiff_t off = hp - g_ram;
+                if (off >= 0 && off < ptrdiff_t(kGuestRamSize)) rlnxMarkMovieTexAddr(u32(off));
+            }
+        };
+        markPlane(yA);
+        markPlane(uA);
+        markPlane(vA);
         if (s.frames++ == 0) logf("movie", "libjpeg-turbo frames: %ux%u 4:2:0", w, h);
         return true;
     }

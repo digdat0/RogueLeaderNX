@@ -42,6 +42,8 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
+// RL-NX (Stage124): Zero-refcount raw pointer lookup into render-worker TLS cache.
+const CompiledPipeline* get_pipeline_raw(PipelineRef ref);
 // Whether the pipeline is built (draws using it are not skipped).
 bool pipeline_ready(PipelineRef ref);
 

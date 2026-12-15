@@ -25,6 +25,11 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, 
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
+#ifdef AURORA_GFX_DEKO3D
+// RL-NX (Stage133): Register a deduplicated DirectTexSet in the active recording FramePacket (returns 1-based ID).
+uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureView, 8>& views,
+                                 const std::array<WGPUSampler, 8>& samplers) noexcept;
+#endif
 
 namespace testing {
 struct OffscreenCacheStats {
@@ -85,6 +90,7 @@ void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();
 bool has_normal_attachment() noexcept;
 RenderTargetLayout get_render_target_layout() noexcept;
+uint64_t get_render_target_layout_key() noexcept; // RL-NX (Stage122)
 namespace tex_palette_conv {
 struct ConvRequest;
 }

@@ -1,4 +1,7 @@
 #include "regs.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "gx_fmt.hpp"
 #include "texture.hpp"
@@ -387,12 +390,14 @@ void bp_fog_range_base(u8, u32 value) noexcept {
     g_gxState.dirty |= DirtyPipeline;
   }
   g_gxState.fog.rangeEnabled = rangeEnabled;
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 void bp_fog_range_k(u8 reg, u32 value) noexcept {
   const u32 idx = (reg - 0xE9) * 2;
   g_gxState.fog.rangeK[idx] = static_cast<u16>(reg_get(value, 12, 0));
   g_gxState.fog.rangeK[idx + 1] = static_cast<u16>(reg_get(value, 12, 12));
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 void decode_fog_a() noexcept {
@@ -409,6 +414,7 @@ void decode_fog_a() noexcept {
 void bp_fog0(u8, u32 value) noexcept {
   g_gxState.fog.fog0Raw = value;
   decode_fog_a();
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 void bp_fog1(u8, u32 value) noexcept {
@@ -417,6 +423,7 @@ void bp_fog1(u8, u32 value) noexcept {
   u32 b_s = g_gxState.fog.fog2Raw & 0x1F;
   float B_mant = static_cast<float>(b_m) / 8388638.0f;
   g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 void bp_fog2(u8, u32 value) noexcept {
@@ -426,6 +433,7 @@ void bp_fog2(u8, u32 value) noexcept {
   u32 b_m = reg_get(g_gxState.fog.fog1Raw, 24, 0);
   float B_mant = static_cast<float>(b_m) / 8388638.0f;
   g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 // Fog type + C parameter (0xF1)
@@ -435,6 +443,7 @@ void bp_fog3(u8, u32 value) noexcept {
   // A's exponent applies only to perspective fog, so type changes require re-decoding.
   decode_fog_a();
   g_gxState.fog.c = decode_fog_float(value);
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 void bp_fog_color(u8, u32 value) noexcept {
@@ -444,6 +453,7 @@ void bp_fog_color(u8, u32 value) noexcept {
       static_cast<float>(reg_get(value, 8, 0)) / 255.f,
       1.f,
   };
+  ++g_gxState.fogGen; // RL-NX (Stage122)
 }
 
 // Alpha compare (0xF3)
@@ -945,6 +955,7 @@ void xf_load_projection(const u8* data) noexcept {
     proj.m3[2] = -1.0f;
   }
   g_gxState.dirty |= DirtyUniform;
+  ++g_gxState.projGen; // RL-NX (Stage129): invalidate cached zfreeze shader_projection().
 }
 
 // Compare raw bits instead of floats
@@ -1007,9 +1018,31 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = addr % 12;
     CHECK(mtxIdx < MaxPnMtx, "XF: PosMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 12, "XF: PosMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    // RL-NX (Stage103/133): NEON bswap + XOR-OR change detect on AArch64.
     u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].pos);
     u32 diff = 0;
+#if defined(__aarch64__)
+    if (e == std::endian::big) [[likely]] {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      for (u32 i = 0; i < 12; i += 4) {
+        uint8x16_t raw = vld1q_u8(data + i * 4);
+        uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(raw));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+    } else {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      for (u32 i = 0; i < 12; i += 4) {
+        uint32x4_t w = vld1q_u32(reinterpret_cast<const u32*>(data + i * 4));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+    }
+#else
     if (e == std::endian::big) [[likely]] {
       for (u32 i = 0; i < 12; i++) {
         u32 w;
@@ -1026,6 +1059,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[i] = w;
       }
     }
+#endif
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
       g_gxState.posMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
@@ -1063,6 +1097,8 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
+      g_gxState.texMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage122)
+      ++g_gxState.texMtxGen;
     }
     return true;
   }
@@ -1131,6 +1167,8 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
+      g_gxState.texMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage122)
+      ++g_gxState.texMtxGen;
     }
     return true;
   }

@@ -33,6 +33,11 @@
 #include <magic_enum.hpp>
 #include <mutex>
 #include <atomic>  // RL-NX (Stage 7)
+#if defined(__SWITCH__)
+// RL-NX (Stage131): Defer dkQueueFlush on main frame submit when kartpad_deko_present follows immediately.
+extern "C" void kartpad_deko_defer_submit_flush(bool defer);
+extern "C" void kartpad_deko_flush_if_deferred();
+#endif
 #include <memory>  // RL-NX (Stage 7): std::make_shared
 
 #include "system_info.hpp"
@@ -334,15 +339,33 @@ void submit_frame(imgui::DrawData drawData) noexcept {
   gfx::end_frame([](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
     constexpr wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
     const auto commands = encoder.Finish(&cmdBufDescriptor);
+    // RL-NX (Stage131): Defer dkQueueFlush on the frame submit when present callbacks follow immediately
+    // (kartpad_deko_present flushes via dkQueuePresentImage); flush afterwards if no present ran.
+#if defined(__SWITCH__)
+    const bool deferFlush = !callbacks.empty();
+    if (deferFlush) {
+      kartpad_deko_defer_submit_flush(true);
+    }
+#endif
     {
       ZoneScopedN("Queue Submit");
       g_queue.Submit(1, &commands);
     }
+#if defined(__SWITCH__)
+    if (deferFlush) {
+      kartpad_deko_defer_submit_flush(false);
+    }
+#endif
     for (auto& callback : callbacks) {
       if (callback) {
         callback();
       }
     }
+#if defined(__SWITCH__)
+    if (deferFlush) {
+      kartpad_deko_flush_if_deferred();
+    }
+#endif
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);

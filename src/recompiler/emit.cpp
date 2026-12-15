@@ -852,6 +852,12 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
     case 40: line(fmt("%s = rd16(%s);", R(D).c_str(), eaD(w).c_str())); return true;
     case 42: line(fmt("%s = u32(s32(s16(rd16(%s))));", R(D).c_str(), eaD(w).c_str())); return true;
     case 33: case 35: case 41: case 43: {
+        // RL-NX (Stage124): Unchecked *S fast path for update-form r1 stack loads (lwzu/lbzu/lhzu/lhau).
+        if (g_stackFast && A == 1) {
+            const char* ld = op(w) == 33 ? "rd32S(M, ea)" : op(w) == 35 ? "rd8S(M, ea)" : op(w) == 41 ? "rd16S(M, ea)" : "u32(s32(s16(rd16S(M, ea))))";
+            line(fmt("{ u32 ea = %s + %s; %s = %s; %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), R(D).c_str(), ld, R(A).c_str()));
+            return true;
+        }
         const char* ld = op(w) == 33 ? "rd32(ea)" : op(w) == 35 ? "rd8(ea)" : op(w) == 41 ? "rd16(ea)" : "u32(s32(s16(rd16(ea))))";
         line(fmt("{ u32 ea = %s + %s; %s = %s; %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), R(D).c_str(), ld,
                  R(A).c_str()));
@@ -861,12 +867,25 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
     case 38: line(fmt("wr8(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
     case 44: line(fmt("wr16(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
     case 37: case 39: case 45: {
+        // RL-NX (Stage124): Unchecked *S fast path for update-form r1 stack stores (stwu r1, -N(r1) in every prologue!).
+        if (g_stackFast && A == 1) {
+            const char* st = op(w) == 37 ? "wr32S" : op(w) == 39 ? "wr8S" : "wr16S";
+            line(fmt("{ u32 ea = %s + %s; %s(M, ea, %s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), st, R(D).c_str(), R(A).c_str()));
+            return true;
+        }
         const char* st = op(w) == 37 ? "wr32" : op(w) == 39 ? "wr8" : "wr16";
         line(fmt("{ u32 ea = %s + %s; %s(ea, %s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), st, R(D).c_str(),
                  R(A).c_str()));
         return true;
     }
     case 46: {  // lmw
+        // RL-NX (Stage124): Unchecked stackPtr fast path when base is r1 (eliminates inArenaN + cold fallback in every epilogue).
+        if (g_stackFast && A == 1) {
+            std::string s = fmt("{ const u8* q_ = stackPtr(M, %s);", eaD(w).c_str());
+            for (u32 r = D; r < 32; r++) s += fmt(" %s = ld32be(q_ + %u);", R(r).c_str(), (r - D) * 4);
+            line(s + " }");
+            return true;
+        }
         // RL-NX (9.55): one arena test for the whole range (inArenaN), then plain loads; otherwise word by word
         std::string s = fmt("{ u32 ea = %s; if (inArenaN(ea, %u)) [[likely]] { const u8* q_ = arenaPtrM(M, ea);",
                             eaD(w).c_str(), (32 - D) * 4);
@@ -877,6 +896,13 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         return true;
     }
     case 47: {  // stmw
+        // RL-NX (Stage124): Unchecked stackPtr fast path when base is r1 (eliminates inArenaN + cold fallback in every prologue).
+        if (g_stackFast && A == 1) {
+            std::string s = fmt("{ u8* q_ = stackPtr(M, %s);", eaD(w).c_str());
+            for (u32 r = D; r < 32; r++) s += fmt(" st32be(q_ + %u, %s);", (r - D) * 4, R(r).c_str());
+            line(s + " }");
+            return true;
+        }
         std::string s = fmt("{ u32 ea = %s; if (inArenaN(ea, %u)) [[likely]] { u8* q_ = arenaPtrM(M, ea);",
                             eaD(w).c_str(), (32 - D) * 4);
         for (u32 r = D; r < 32; r++) s += fmt(" st32be(q_ + %u, %s);", (r - D) * 4, R(r).c_str());
@@ -888,8 +914,9 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
     // --- FP loads/stores ---
     case 48: line(fmt("%s = %s = %s(rd32(%s));", F(D).c_str(), P(D).c_str(), isFloatFpr(D) ? "bflt" : "s2d", eaD(w).c_str())); return true;
     case 49:
-        line(fmt("{ u32 ea = %s + %s; %s = %s = %s(rd32(ea)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), P(D).c_str(), isFloatFpr(D) ? "bflt" : "s2d", R(A).c_str()));
+        line(fmt("{ u32 ea = %s + %s; %s = %s = %s(%s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
+                 F(D).c_str(), P(D).c_str(), isFloatFpr(D) ? "bflt" : "s2d",
+                 (g_stackFast && A == 1) ? "rd32S(M, ea)" : "rd32(ea)", R(A).c_str()));
         return true;
     case 50:
         if (g_restoreInsn.count(pc) && isFloatFpr(D)) {  // RL-NX (9.58): the epilogue restore goes straight to Ctx
@@ -898,11 +925,16 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         }
         line(fmt("%s = bdbl(rd64(%s));", F(D).c_str(), eaD(w).c_str())); return true;
     case 51:
-        line(fmt("{ u32 ea = %s + %s; %s = bdbl(rd64(ea)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), R(A).c_str()));
+        line(fmt("{ u32 ea = %s + %s; %s = bdbl(%s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
+                 F(D).c_str(), (g_stackFast && A == 1) ? "rd64S(M, ea)" : "rd64(ea)", R(A).c_str()));
         return true;
     case 52: line(fmt("wr32(%s, %s(%s));", eaD(w).c_str(), isFloatFpr(D) ? "fbits" : "d2s", F(D).c_str())); return true;
     case 53:
+        if (g_stackFast && A == 1) {
+            line(fmt("{ u32 ea = %s + %s; wr32S(M, ea, %s(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
+                     isFloatFpr(D) ? "fbits" : "d2s", F(D).c_str(), R(A).c_str()));
+            return true;
+        }
         line(fmt("{ u32 ea = %s + %s; wr32(ea, %s(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
                  isFloatFpr(D) ? "fbits" : "d2s", F(D).c_str(), R(A).c_str()));
         return true;
@@ -913,6 +945,11 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         }
         line(fmt("wr64(%s, dbits(%s));", eaD(w).c_str(), F(D).c_str())); return true;
     case 55:
+        if (g_stackFast && A == 1) {
+            line(fmt("{ u32 ea = %s + %s; wr64S(M, ea, dbits(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
+                     F(D).c_str(), R(A).c_str()));
+            return true;
+        }
         line(fmt("{ u32 ea = %s + %s; wr64(ea, dbits(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
                  F(D).c_str(), R(A).c_str()));
         return true;
@@ -1742,9 +1779,13 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         ~NativeGqrScope() { g_nativeRuntimeGqr0 = prior; }
     } nativeGqrScope(cfg_.runtimeGqr0.count(f.entry)!=0);
     typeFprs(img_, f);  // RL-NX (9.58): float FPRs, prologue saves, epilogue restores
-    // RL-NX (Stage 4): does this function load the gather pipe's base (addis rD, 0, 0xCC01)?
-    g_fnPipe = false;
-    if (g_pipeFast)
+    // RL-NX (Stage 4/127): does this function load the gather pipe's base (addis rD, 0, 0xCC01), or is it a profiled
+    // explosion/particle pipe writer receiving 0xCC008000 via parameter/pointer?
+    static const std::set<u32> kExtraPipeFns = {
+        0x7FD2731Cu, 0x7FD27240u,  // Stage127: 95% of all wrSlow/wrSlowFull pipe_wr calls (8,928/f during M2 explosions!)
+    };
+    g_fnPipe = g_pipeFast && kExtraPipeFns.count(f.entry) != 0;
+    if (g_pipeFast && !g_fnPipe)
         for (const u32 pc : f.insns) {
             const u32 w = img_.word(pc);
             if ((w >> 26) == 15 && ((w >> 16) & 31) == 0 && (w & 0xFFFF) == 0xCC01) {
@@ -1781,10 +1822,26 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
             body += fmt("#if defined(RL_NX_ICOUNT)\n    icountAdd(%zu);\n#endif\n", j - i);
         }
         body += fmt("    // %08X: %08X\n", pc, w);
-        // RL-NX (Stage120): Inline VM fast-path (rd*V/wr*V) for the top 8 profiled VM/NonArena callers even under fastmem.
+        // RL-NX (Stage120/127/128): Inline VM fast-path (rd*V/wr*V) for the top profiled VM/NonArena callers even under fastmem.
         static const std::set<u32> kHotVmFns = {
             0x7FD5D6B0u, 0x7FCC0A00u, 0x7FCC068Cu, 0x7FCBE5F0u,
             0x7FD20118u, 0x7FC6E120u, 0x7FD25E08u, 0x7FD2F26Cu,
+            // Stage127: top 12 small rd32Vm callers on Heavy Hoth + Mission 2
+            0x7FD2EC74u, 0x7FD1FDF4u, 0x7FCC8E64u, 0x7FCBE108u,
+            0x7FC8FBECu, 0x7FCBDBD8u, 0x7FCBC054u, 0x7FCBAD28u,
+            0x7FD34F94u, 0x7FCBB73Cu, 0x7FC142E8u, 0x7FD2F168u,
+            // Stage128: next 20 hottest rd32Vm/rd32NonArena callers on Hoth + Mission 2
+            0x7FC12B74u, 0x7FD2CBA4u, 0x7FD24EF4u, 0x7FD34C3Cu,
+            0x7FC0C8E8u, 0x8004DDF8u, 0x7FC836DCu, 0x7FCAC1D0u,
+            0x7FC0E374u, 0x7FCC6E48u, 0x7FD2CA50u, 0x7FD2E924u,
+            0x7FC6E774u, 0x7FC0CC64u, 0x8003506Cu, 0x7FD2A2A8u,
+            0x7FC6E094u, 0x7FD2A4A0u, 0x7FD24970u, 0x7FD28AB0u,
+            // Stage129: next 18 hottest remaining rd32Vm/rd32NonArena callers on Heavy Hoth
+            0x7FC8332Cu, 0x7FC0C994u, 0x7FC82774u, 0x7FC8FA44u,
+            0x7FCB34ECu, 0x7FC11DDCu, 0x7FCC5B88u, 0x7FC91B7Cu,
+            0x80021668u, 0x7FCAC4ECu, 0x7FCAFCECu, 0x7FC12CA4u,
+            0x7FCD4E34u, 0x7FC12734u, 0x7FC3B358u, 0x7FCC89A0u,
+            0x7FCACD0Cu, 0x7FCE4774u,
         };
         g_vmSite = (g_vmInline && (cfg_.vmSites.count(pc) || (g_vmFns && cfg_.vmFns.count(f.entry)))) ||
                    kHotVmFns.count(f.entry);  // RL-NX (Stage 9/120); VMFNS: audit 2026-11-27
@@ -1838,6 +1895,8 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         if(f.entry==0x7FCC3494u)o += "    const bool qpsLoop = psqLoopEnter(c); // RL-NX: original independent QPS LOOP.\n";
         if(f.entry==0x7FCC37DCu)o += "    const bool qpsLoop = psqLoop37Enter(c); // RL-NX: QPS 37DC and entry GQRs.\n";
         if(f.entry==0x7FCC33C4u)o += "    const bool qpsLoop = psqLoop33Enter(c); // RL-NX: QPS 33C4 and entry GQRs.\n";
+        // RL-NX (Stage123): Sibling terrain strip emitters account for 98% of Core 1 psqLoadQF/psqStoreQF/rd16 (4.41 ms/f).
+        if(f.entry==0x7FCC3BC4u||f.entry==0x7FCC3D88u||f.entry==0x7FCC4748u)o += "    const bool qpsLoop = !RT_WATCHING(); // RL-NX (Stage123): per-site GQR guard.\n";
     }
     if (g_locals) {
         // RL-NX (9.55, locals v2): every slot the body mentions becomes a local loaded at entry; the spill
@@ -2010,10 +2069,11 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         }
         if (!g_live) body.swap(out);  // RL-NX (Stage 11): the liveness expansion swapped already
     }
-    // RL-NX: Stage 39 rewrites only selected quantized operations after liveness expansion; safepoints remain intact.
-    if((f.entry==0x7FCC3494u||f.entry==0x7FCC37DCu||f.entry==0x7FCC33C4u) && g_locals) {
+    // RL-NX: Stage 39/123 rewrites selected quantized operations after liveness expansion; safepoints remain intact.
+    if((f.entry==0x7FCC3494u||f.entry==0x7FCC37DCu||f.entry==0x7FCC33C4u||
+        f.entry==0x7FCC3BC4u||f.entry==0x7FCC3D88u||f.entry==0x7FCC4748u) && g_locals) {
         const char* words[]={"", "0x08070804u", "0x07070807u", "0x01040104u", "0x01060106u", "0x00040004u", "0x10050707u", "0x00060006u"};
-        const unsigned first=1u; // RL-NX (Stage111): 7FCC3494 also uses GQR1-4 (79.6% of psqLoadQF, 58.6% of psqStoreQF); each site checks current==G.
+        const unsigned first=1u; // RL-NX (Stage111/123): each site checks current==G and falls back if GQR differs.
         for(unsigned i=first;i<=7;++i)for(const char* operation:{"Ld","St"}) {
             const std::string old=fmt("psq%sF(c, M, ea, ",operation);
             size_t at=0;
@@ -2026,6 +2086,14 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
                     const std::string replacement=fmt("psqLoop%sF<%s>(c, M, ea, ",operation,words[i]);
                     body.replace(at,old.size(),replacement);at+=replacement.size();
                 }else at+=old.size();
+            }
+        }
+        // RL-NX (Stage123): Promote rd16(M, ...) in the 3 terrain strip loops to always_inline rd16F(M, ...) (0.55 ms/f).
+        if(f.entry==0x7FCC3BC4u||f.entry==0x7FCC3D88u||f.entry==0x7FCC4748u) {
+            const std::string oldRd16 = "rd16(M, ";
+            const std::string newRd16 = "rd16F(M, ";
+            for (size_t at = 0; (at = body.find(oldRd16, at)) != std::string::npos; at += newRd16.size()) {
+                body.replace(at, oldRd16.size(), newRd16);
             }
         }
     }
@@ -2385,48 +2453,57 @@ bool Emitter::write(const std::string& outDir, int files) {
         o.clear();
         return writeFile(outDir + fmt("/code_%03d.cpp", file++), full);
     };
-    // RL-NX (Stage120/121): 2-tier profile-guided .text.hot clustering.
-    // Tier 1 (.text.hot.1): top 20 Core 1 hot functions (~48 KB contiguous L1I block).
-    // Tier 2 (.text.hot.2): ranks 21..225 (~1.18 MB contiguous L2 block).
+    // RL-NX (Stage120/121/125): 2-tier profile-guided .text.hot clustering (Stage 124 top 300 = 84.1% of Core 1).
+    // Tier 1 (.text.hot.1): top 30 Core 1 hot functions (contiguous L1I/iTLB block).
+    // Tier 2 (.text.hot.2): ranks 31..300 (contiguous L2 block).
     static const std::set<u32> kHotTextL1Fns = {
-        0x7FCC068Cu, 0x7FD5D6B0u, 0x7FD25E08u, 0x7FCC0A00u, 0x7FCACB4Cu, 0x7FCBE5F0u, 0x7FD34F94u, 0x7FC8E070u,
-        0x7FD28AB0u, 0x80009FF8u, 0x7FC6E120u, 0x7FD24D1Cu, 0x7FCAC880u, 0x7FD34C3Cu, 0x7FCACD0Cu, 0x7FD2F26Cu,
-        0x8001D9ECu, 0x7FCA8EACu, 0x7FD24EF4u, 0x7FC836DCu,
+        0x7FCC068Cu, 0x7FD25E08u, 0x7FC6E120u, 0x8001D9ECu, 0x7FCC0A00u, 0x7FCBE5F0u, 0x7FCACB4Cu, 0x7FD5D6B0u,
+        0x7FC8E070u, 0x7FD28AB0u, 0x7FD2F26Cu, 0x7FD34F94u, 0x7FCB34ECu, 0x7FC836DCu, 0x7FCAD488u, 0x80009FF8u,
+        0x7FCF16E4u, 0x7FCAC880u, 0x7FD24D1Cu, 0x7FCBF5B4u, 0x7FD2EC74u, 0x7FCA91FCu, 0x7FCAF724u, 0x7FCACD0Cu,
+        0x8000F5A0u, 0x7FD24EF4u, 0x7FC8E954u, 0x7FCAF1D4u, 0x7FC8FA44u, 0x7FC0F094u,
     };
     static const std::set<u32> kHotTextFns = {
-        0x7FCA91FCu, 0x7FCB34ECu, 0x7FCAD488u, 0x7FD5B84Cu,
-        0x7FCBF5B4u, 0x8000F5A0u, 0x7FCF87B8u, 0x80035A40u, 0x7FCAF724u, 0x7FCBC054u, 0x7FC0F094u, 0x7FCF16E4u,
-        0x7FC0AB38u, 0x7FC0CC64u, 0x7FC0E374u, 0x7FC8E954u, 0x7FC84E6Cu, 0x7FD2EC74u, 0x7FD26994u, 0x7FC09B68u,
-        0x7FC8FA44u, 0x7FCAA094u, 0x7FC1D144u, 0x7FCAF1D4u, 0x7FCF3BECu, 0x7FC0ECE0u, 0x7FC8E518u, 0x80036468u,
-        0x7FC11DDCu, 0x7FD40B78u, 0x7FC6E774u, 0x7FCBB2B4u, 0x8003218Cu, 0x80023524u, 0x7FCBB73Cu, 0x80053884u,
-        0x7FCF34C8u, 0x80053A18u, 0x7FD28640u, 0x800364E8u, 0x7FCAFCECu, 0x7FC0C994u, 0x8003506Cu, 0x7FC12B74u,
-        0x7FCA8114u, 0x7FD24B74u, 0x7FD24970u, 0x7FCDEB50u, 0x7FC0C8E8u, 0x7FC8DCF4u, 0x7FD249C4u, 0x7FC8332Cu,
-        0x7FCE59D0u, 0x7FCAD288u, 0x7FC8FBECu, 0x8003662Cu, 0x800368B4u, 0x8003656Cu, 0x7FCAC1D0u, 0x7FD1FDF4u,
-        0x7FCA7980u, 0x7FD2F5C4u, 0x7FC852F8u, 0x7FC8FAD4u, 0x8004DDF8u, 0x7FC091F0u, 0x80021668u, 0x7FCB0E40u,
-        0x7FD2A2A8u, 0x7FD27BA8u, 0x8004F5DCu, 0x7FC0CD94u, 0x7FD357E8u, 0x7FC08AF8u, 0x7FCD4A2Cu, 0x800375ACu,
-        0x7FD2CBA4u, 0x7FC8E9E0u, 0x7FCC6E48u, 0x7FC8FC40u, 0x7FD20118u, 0x80033130u, 0x7FC8F94Cu, 0x80032AA4u,
-        0x800347C8u, 0x7FD27240u, 0x8000EDD4u, 0x80031CFCu, 0x800330A4u, 0x8001BB34u, 0x8001D8F0u, 0x7FCAB3F0u,
-        0x7FD2A4A0u, 0x7FCB4280u, 0x7FC09C7Cu, 0x7FD2CA50u, 0x80010030u, 0x7FD3D15Cu, 0x80053BECu, 0x7FC09960u,
-        0x7FC0CECCu, 0x7FC134DCu, 0x8005348Cu, 0x7FC0E194u, 0x8000D9C0u, 0x80036F74u, 0x8003785Cu, 0x80035284u,
-        0x80010018u, 0x7FC12734u, 0x80029324u, 0x80033438u, 0x8000A3A4u, 0x7FD1FB00u, 0x7FCE4774u, 0x7FD289D0u,
-        0x7FCBE108u, 0x7FCA8E24u, 0x7FCDE398u, 0x80053680u, 0x80036920u, 0x80020854u, 0x7FC0D8C8u, 0x8003761Cu,
-        0x7FC8F8B4u, 0x8000AB40u, 0x7FD3F54Cu, 0x7FCBDBD8u, 0x7FCDCAA0u, 0x7FCE0550u, 0x7FCAC4ECu, 0x7FC809A8u,
-        0x80034614u, 0x7FC75C98u, 0x7FCC71ACu, 0x7FD0875Cu, 0x7FCB6460u, 0x7FD276CCu, 0x7FCC7390u, 0x7FD5E528u,
-        0x7FC14CECu, 0x7FCF4398u, 0x8001A1F8u, 0x800242F4u, 0x7FC766ECu, 0x7FCABC78u, 0x7FC9025Cu, 0x7FC6EA40u,
-        0x800370F8u, 0x7FCD4E34u, 0x80022BFCu, 0x800367D4u, 0x7FD34A78u, 0x7FC140C8u, 0x7FD214F4u, 0x7FCB6840u,
-        0x7FC8EAD4u, 0x7FCB59C0u, 0x7FD2A9E8u, 0x8002F0FCu, 0x7FD2731Cu, 0x7FC0BBE4u, 0x7FCC8E64u, 0x7FD2F168u,
-        0x7FD1F248u, 0x80028AC0u, 0x8002C554u, 0x7FCC5B88u, 0x7FC23008u, 0x8002C0A4u, 0x7FC12CA4u, 0x80037980u,
-        0x800322F4u, 0x80024854u, 0x7FCBC910u, 0x7FCB2BE8u, 0x7FC9116Cu, 0x7FC141D8u, 0x7FCE54F8u, 0x8002522Cu,
-        0x80036C8Cu, 0x8000FDC8u, 0x7FC7F74Cu, 0x7FCB30BCu, 0x7FC6E094u, 0x7FD4E278u, 0x7FC142E8u, 0x7FC7BDACu,
-        0x7FC3B358u, 0x7FD2E924u, 0x7FD4F0B8u, 0x7FCBF1A8u, 0x80035DA8u, 0x7FC8DAFCu, 0x80037170u, 0x7FCC13E4u,
-        0x8003320Cu, 0x7FCBAD28u, 0x8001D560u, 0x80021DDCu, 0x8002C48Cu, 0x7FCCA630u, 0x8003477Cu, 0x7FD34F20u,
-        0x80035C48u,
+        0x7FC0CC64u, 0x80035A40u, 0x7FC0E374u, 0x7FC1D144u, 0x7FC8332Cu, 0x7FCF87B8u, 0x7FCF3BECu, 0x7FD34C3Cu,
+        0x7FD20118u, 0x7FCA8EACu, 0x80023524u, 0x7FC09B68u, 0x7FCAD288u, 0x7FC0AB38u, 0x7FC84E6Cu, 0x7FC6E774u,
+        0x7FC0ECE0u, 0x7FD24B74u, 0x800364E8u, 0x80053A18u, 0x7FCE59D0u, 0x7FC8FBECu, 0x7FCDEB50u, 0x7FCF34C8u,
+        0x7FCAFCECu, 0x8003218Cu, 0x7FC12B74u, 0x7FC11DDCu, 0x8003656Cu, 0x7FCA8114u, 0x80036468u, 0x80053884u,
+        0x7FC0C8E8u, 0x7FC091F0u, 0x80021668u, 0x7FD5B84Cu, 0x7FD40B78u, 0x7FCA7980u, 0x7FC8E518u, 0x7FC8DCF4u,
+        0x7FC8FAD4u, 0x7FCB0E40u, 0x7FCB4280u, 0x7FD27240u, 0x7FD24970u, 0x7FCAC1D0u, 0x7FD1FDF4u, 0x7FC0C994u,
+        0x7FD2F5C4u, 0x7FCBC054u, 0x8003662Cu, 0x7FCD4A2Cu, 0x7FC809A8u, 0x8001D8F0u, 0x7FC8F94Cu, 0x7FD249C4u,
+        0x80033130u, 0x80031CFCu, 0x8003506Cu, 0x7FD26994u, 0x800347C8u, 0x7FC0CD94u, 0x7FD357E8u, 0x8004DDF8u,
+        0x7FD28640u, 0x7FC9025Cu, 0x8000EDD4u, 0x800368B4u, 0x8004F5DCu, 0x80010030u, 0x7FC08AF8u, 0x7FCAA094u,
+        0x7FC8FC40u, 0x7FC9116Cu, 0x7FC09C7Cu, 0x7FCBB2B4u, 0x7FCC6E48u, 0x80032AA4u, 0x7FC852F8u, 0x7FCC13E4u,
+        0x8001BB34u, 0x7FC0E194u, 0x7FD1FB00u, 0x7FD2CBA4u, 0x7FD3D15Cu, 0x7FCC7390u, 0x8000D9C0u, 0x80053BECu,
+        0x80035284u, 0x7FCAC4ECu, 0x80053680u, 0x7FD2A2A8u, 0x8005348Cu, 0x7FCBE108u, 0x8003785Cu, 0x7FC0CECCu,
+        0x7FC8E9E0u, 0x7FCBB73Cu, 0x800330A4u, 0x7FCE4774u, 0x80020854u, 0x7FC6E094u, 0x7FCBDBD8u, 0x7FC09960u,
+        0x7FC12734u, 0x7FCDE398u, 0x7FC134DCu, 0x7FC8F8B4u, 0x800375ACu, 0x7FCDCAA0u, 0x7FD0875Cu, 0x7FCE0550u,
+        0x800242F4u, 0x7FCF4398u, 0x7FC23008u, 0x7FCB2BE8u, 0x7FD4E278u, 0x80036920u, 0x80010018u, 0x7FCB30BCu,
+        0x80036F74u, 0x7FCC71ACu, 0x80033438u, 0x8001A1F8u, 0x7FD2CA50u, 0x7FCD4E34u, 0x8003761Cu, 0x7FD2F168u,
+        0x80034614u, 0x8000AB40u, 0x80022BFCu, 0x7FD27BA8u, 0x80029324u, 0x7FC6EA40u, 0x7FC81020u, 0x7FD1F248u,
+        0x7FC0D8C8u, 0x7FD2E924u, 0x7FC14CECu, 0x7FC0BBE4u, 0x7FD214F4u, 0x7FD2A4A0u, 0x7FD34A78u, 0x7FCBF1A8u,
+        0x7FCC8E64u, 0x7FCCDAC8u, 0x7FC98BD4u, 0x7FD1FFA4u, 0x8003477Cu, 0x7FCC5B88u, 0x7FD057ECu, 0x7FCA8E24u,
+        0x7FCAB3F0u, 0x8000FDC8u, 0x7FCE54F8u, 0x8002C0A4u, 0x7FC1171Cu, 0x8002F0FCu, 0x7FD276CCu, 0x7FCBFDB4u,
+        0x8003320Cu, 0x7FCE0C9Cu, 0x80025A2Cu, 0x7FD4F0B8u, 0x7FD15A20u, 0x7FC8F304u, 0x7FCF0F24u, 0x7FD2A9E8u,
+        0x800322F4u, 0x7FC0E460u, 0x8002522Cu, 0x7FC75C98u, 0x80007450u, 0x80036C8Cu, 0x7FCBD92Cu, 0x7FD3F54Cu,
+        0x7FD5CD2Cu, 0x80024854u, 0x7FC8EAD4u, 0x80037980u, 0x7FC1074Cu, 0x8002C48Cu, 0x7FCAAB08u, 0x80028AC0u,
+        0x7FD27E54u, 0x80021DDCu, 0x7FC3B358u, 0x7FD365B4u, 0x7FC0099Cu, 0x7FC12CA4u, 0x7FCA7684u, 0x7FC08AF0u,
+        0x8002C554u, 0x7FC901CCu, 0x7FD165D0u, 0x80035DA8u, 0x7FD12B38u, 0x800370F8u, 0x80037170u, 0x80023D20u,
+        0x800343D0u, 0x7FD289D0u, 0x7FC0B66Cu, 0x7FC0E510u, 0x7FD14230u, 0x8001D560u, 0x7FC0A3C4u, 0x80036CC0u,
+        0x7FCCA630u, 0x8002546Cu, 0x7FD2731Cu, 0x7FC8DE10u, 0x800367D4u, 0x7FC6D814u, 0x7FCB6460u, 0x7FC140C8u,
+        0x7FC8DAFCu, 0x7FC923B8u, 0x7FC98468u, 0x7FC1180Cu, 0x8000FB18u, 0x800070C4u, 0x7FCABC78u, 0x7FD2F7F0u,
+        0x80053800u, 0x7FC0E764u, 0x7FC13E18u, 0x7FCF5418u, 0x7FC766ECu, 0x7FCF914Cu, 0x7FCBC910u, 0x7FC33F1Cu,
+        0x7FCE247Cu, 0x7FCB6840u, 0x7FD13AFCu, 0x80035C48u, 0x8000A3A4u, 0x7FCB59C0u, 0x80010170u, 0x8002BBF4u,
+        0x7FD4EE10u, 0x800350DCu, 0x80033D10u, 0x7FCEDB5Cu, 0x7FC139CCu, 0x7FC0ACE4u, 0x7FCAA750u, 0x7FC36D38u,
+        0x7FC0F31Cu, 0x8000A410u, 0x800333A4u, 0x7FD5E528u, 0x7FC3C910u, 0x7FC8F9F0u, 0x80036A18u, 0x800293BCu,
+        0x7FC37F08u, 0x7FC141D8u, 0x7FCBAD28u, 0x7FC8EBB0u, 0x8000AE78u, 0x8003395Cu, 0x80028A14u, 0x8000D74Cu,
+        0x7FC7BDACu, 0x7FC0CCD8u, 0x7FCAB100u, 0x7FC32440u, 0x7FD160A4u, 0x80019174u,
     };
     for (size_t idx = 0; idx < list.size(); ++idx) {
         auto* f = list[idx];
         std::string body = rewriteCalls(bodies[idx]);
-        // RL-NX (Stage116): Shrink oversized (>= ~30 KB) functions back into Cortex-A57's 48 KB L1I cache.
-        const bool l1iMinSize = f->insns.size() >= 550;
+        // RL-NX (Stage116/127/130): Only shrink genuinely huge (>= ~36 KB) functions back into Cortex-A57's 48 KB L1I cache.
+        // Lower threshold (380) hit 10-20 KB hot explosion loops (f_7FD25E08, f_7FD24EF4_reg, f_7FCBE5F0_reg) and forced rd32V/rd16V outlining.
+        const bool l1iMinSize = f->insns.size() >= 900;
         const bool hotTextL1 = kHotTextL1Fns.count(f->entry) != 0;
         const bool hotTextL2 = !hotTextL1 && kHotTextFns.count(f->entry) != 0;
         const std::string fnAttrs = std::string(hotTextL1 ? "RT_HOT_TEXT_L1 " : (hotTextL2 ? "RT_HOT_TEXT " : "")) +

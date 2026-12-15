@@ -53,11 +53,16 @@ ShadowMap<View> g_views;
 ShadowMap<Samp> g_samplers;
 ShadowMap<BindGroup> g_bindGroups;
 ObjectStats g_stats;  // under g_mutex
-// RL-NX (Stage101): Per-type erase epochs invalidate thread-local caches on any object destruction.
-std::atomic<uint64_t> g_texEpoch{1};
-std::atomic<uint64_t> g_viewEpoch{1};
-std::atomic<uint64_t> g_sampEpoch{1};
-std::atomic<uint64_t> g_bgEpoch{1};
+// RL-NX (Stage101/127): Split erase vs insert epochs so object creation only invalidates negative TLS entries,
+// never wiping live positive hits across Core 0 / Core 2.
+struct EpochPair {
+    std::atomic<uint64_t> erase{1};
+    std::atomic<uint64_t> insert{1};
+};
+EpochPair g_texEpoch;
+EpochPair g_viewEpoch;
+EpochPair g_sampEpoch;
+EpochPair g_bgEpoch;
 
 // descriptor slots of released views, retired by the render worker
 std::mutex g_slotMutex;
@@ -75,28 +80,32 @@ template <class T> T* find(ShadowMap<T>& map, const void* h) {
     auto it = map.find(h);
     return it == map.end() ? nullptr : it->second;
 }
-// RL-NX (Stage101/Stage117/Stage118): Lock-free 1024-entry TLS direct-mapped lookup for callers holding a live reference.
-// Heap-allocated lazily per thread so .tbss stays 8B/type (96 KB static .tbss overflowed prof_switch g_stack -> rc 0x559).
-// Safe because caller owns a live ref (so h cannot be freed concurrently) and any erase bumps epoch.
-template <class T> T* find_live(ShadowMap<T>& map, const std::atomic<uint64_t>& eraseEpoch, const void* h) {
+// RL-NX (Stage101/Stage117/Stage118/Stage127/128): Lock-free 4096-entry TLS direct-mapped lookup for live refs.
+// Positive hits check ep.erase only (never invalidated by concurrent inserts); negative hits check ep.insert.
+template <class T> T* find_live(ShadowMap<T>& map, const EpochPair& ep, const void* h) {
     if (!h) return nullptr;
     struct Slot { const void* h = nullptr; T* ptr = nullptr; uint64_t epoch = 0; };
     thread_local std::unique_ptr<Slot[]> cache;
-    if (!cache) [[unlikely]] cache = std::make_unique<Slot[]>(1024);
-    const uint64_t ep = eraseEpoch.load(std::memory_order_acquire);
+    if (!cache) [[unlikely]] cache = std::make_unique<Slot[]>(4096);
+    const uint64_t eraseEp = ep.erase.load(std::memory_order_acquire);
     const uintptr_t bits = reinterpret_cast<uintptr_t>(h);
-    const size_t idx = ((bits >> 5) ^ (bits >> 15)) & 1023u;
+    const size_t idx = ((bits >> 5) ^ (bits >> 15)) & 4095u;
     Slot& s = cache[idx];
-    if (s.h == h && s.epoch == ep) [[likely]] return s.ptr;
+    if (s.h == h) [[likely]] {
+        if (s.ptr != nullptr) {
+            if (s.epoch == eraseEp) [[likely]] return s.ptr;
+        } else {
+            if (s.epoch == ep.insert.load(std::memory_order_acquire)) [[likely]] return nullptr;
+        }
+    }
     T* ptr = nullptr;
     uint64_t epNow = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = map.find(h);
         if (it != map.end()) ptr = it->second;
-        epNow = eraseEpoch.load(std::memory_order_relaxed);
+        epNow = (ptr != nullptr) ? ep.erase.load(std::memory_order_relaxed) : ep.insert.load(std::memory_order_relaxed);
     }
-    // RL-NX (Stage119/Lever A2): Cache both positive AND negative hits (non-texture bind groups); epochs bump on insert+erase.
     s.h = h; s.ptr = ptr; s.epoch = epNow;
     return ptr;
 }
@@ -160,13 +169,14 @@ void destroy(BindGroup* g) {
 }
 
 // Drops one reference; at zero the shadow leaves its map and the caller destroys it (true).
-template <class T> bool drop(ShadowMap<T>& map, std::atomic<uint64_t>& eraseEpoch, T* obj, uint64_t ObjectStats::*alive) {
+template <class T> bool drop(ShadowMap<T>& map, EpochPair& ep, T* obj, uint64_t ObjectStats::*alive) {
     if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = map.find(obj->handle);
         if (it != map.end() && it->second == obj) map.erase(it);
-        eraseEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage101)
+        ep.erase.fetch_add(1, std::memory_order_release);  // RL-NX (Stage101/127)
+        ep.insert.fetch_add(1, std::memory_order_release);
         g_stats.*alive -= 1;
     }
     return true;
@@ -463,8 +473,8 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
         Tex* shadow = make_texture(t, *descriptor);
         std::lock_guard<std::mutex> lock(g_mutex);
         auto [it, inserted] = g_textures.emplace(t, shadow);
-        g_texEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
-        if (!inserted) { it->second = shadow; g_texEpoch.fetch_add(1, std::memory_order_release); }  // RL-NX (Stage101)
+        g_texEpoch.insert.fetch_add(1, std::memory_order_release); // RL-NX (Stage127): Invalidate negative TLS cache only.
+        if (!inserted) { it->second = shadow; g_texEpoch.erase.fetch_add(1, std::memory_order_release); }  // RL-NX (Stage101/127)
         g_stats.textures++;
         g_stats.texturesCreated++;
         if (shadow->valid) g_stats.imageBytes += shadow->mem.size;
@@ -534,7 +544,7 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureVie
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_views[v] = view;
-    g_viewEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
+    g_viewEpoch.insert.fetch_add(1, std::memory_order_release); // RL-NX (Stage127): Invalidate negative TLS cache only.
     g_stats.views++;
     return v;
 }
@@ -591,7 +601,7 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
     samp->key = fnv_bytes(&k, sizeof k);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_samplers[s] = samp;
-    g_sampEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
+    g_sampEpoch.insert.fetch_add(1, std::memory_order_release); // RL-NX (Stage127): Invalidate negative TLS cache only.
     g_stats.samplers++;
     return s;
 }
@@ -636,7 +646,7 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupD
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_bindGroups[g] = group;
-    g_bgEpoch.fetch_add(1, std::memory_order_release); // RL-NX (Stage119/Lever A2): Invalidate negative TLS cache.
+    g_bgEpoch.insert.fetch_add(1, std::memory_order_release); // RL-NX (Stage127): Invalidate negative TLS cache only.
     g_stats.bindGroups++;
     return g;
 }

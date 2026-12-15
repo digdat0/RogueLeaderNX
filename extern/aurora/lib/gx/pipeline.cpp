@@ -98,7 +98,15 @@ static void render_prepared(const DrawData& data, const wgpu::RenderPassEncoder&
     pass.SetBindGroup(2, scene->textureGroup);
   } else {
     pass.SetBindGroup(0, resources.staticBindGroup); // RL-NX: Restore after a mixed native draw.
-    if (data.bindGroups.textureBindGroup) pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+    if (data.bindGroups.textureBindGroup) {
+      pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+    }
+#ifdef AURORA_GFX_DEKO3D
+    else if (data.bindGroups.directTexSetId != 0) {
+      // RL-NX (Stage133): Fallback WebGPU path for mixed passes when DirectTexSet was recorded.
+      pass.SetBindGroup(2, fallback_bind_group_for_direct(data.bindGroups.directTexSetId));
+    }
+#endif
     pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
   }
   if (data.dstAlpha != UINT32_MAX) {

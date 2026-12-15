@@ -15,12 +15,12 @@ template<u32 G,bool Load> constexpr float psqLoopScale() {
 // RL-NX (Stage108): Keep only inArenaN inline; out-of-line locked-cache/VM lookup shrinks 7FCC3494/37DC/33C4 I-cache footprint.
 #if defined(__SWITCH__)
 RT_PRESERVE_MOST u8* psqLoopNonArena(u32 a,u32 n,bool write);
-[[clang::always_inline]] inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
+__attribute__((always_inline)) inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
     if(inArenaN(a,n)) [[likely]] return arenaPtrM(M,a);
     return psqLoopNonArena(a,n,write);
 }
 #else
-[[clang::always_inline]] inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
+__attribute__((always_inline)) inline u8* psqLoopPointer(u8* M,u32 a,u32 n,bool write) {
     if(inArenaN(a,n))return arenaPtrM(M,a);
     if(a-kLockedCacheBase<kLockedCacheLen && (a&(kLockedCacheLen-1))+n<=kLockedCacheLen)
         return lockedCachePtr()+(a&(kLockedCacheLen-1));
@@ -33,7 +33,7 @@ RT_PRESERVE_MOST u8* psqLoopNonArena(u32 a,u32 n,bool write);
 #endif
 
 // RL-NX: Template values are the formats installed by 7FCC02C0; guards also cover changes at safepoints.
-template<u32 G> [[clang::always_inline]] inline PsPairF psqLoopLdF(Ctx& c,u8* M,u32 a,bool w,u32 current,bool enabled) {
+template<u32 G> __attribute__((always_inline)) inline PsPairF psqLoopLdF(Ctx& c,u8* M,u32 a,bool w,u32 current,bool enabled) {
     constexpr u32 type=(G>>16)&7,one=(type==5||type==7)?2:1;
     static_assert(type>=4&&type<=7); // RL-NX: only the caller's proven integer formats.
     if(enabled && current==G && !RT_WATCHING()) {
@@ -58,7 +58,7 @@ template<u32 G> [[clang::always_inline]] inline PsPairF psqLoopLdF(Ctx& c,u8* M,
     return psqLdF(c,M,a,w,current);
 }
 
-template<u32 G> [[clang::always_inline]] inline void psqLoopStF(Ctx& c,u8* M,u32 a,bool w,u32 current,bool enabled,float x,float y) {
+template<u32 G> __attribute__((always_inline)) inline void psqLoopStF(Ctx& c,u8* M,u32 a,bool w,u32 current,bool enabled,float x,float y) {
     constexpr u32 type=G&7,one=(type==5||type==7)?2:1;
     static_assert(type>=4&&type<=7); // RL-NX: no reinterpretation of float/reserved formats.
     const u32 n=w?one:2*one;

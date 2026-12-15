@@ -5,7 +5,7 @@
 # Dawn Null backend with no picture. The deko3d renderer is then switched on with -DRL_NX_DEKO=ON,
 # which needs switch/deko ported to this Aurora's gfx::present/window seams (see §D.3).
 cmake_minimum_required(VERSION 3.25)
-project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.1)
+project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.2)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -207,7 +207,8 @@ add_library(rl_entry STATIC
   "${CMAKE_CURRENT_LIST_DIR}/src/menu_switch.cpp"  # RL-NX: the - menu (switch/src/menu_switch.cpp)
   "${CMAKE_CURRENT_LIST_DIR}/src/audio_switch.cpp")
 target_include_directories(rl_entry PRIVATE
-  "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src" "${RL_ROOT}/src/runtime")
+  "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/src" "${RL_ROOT}/src/runtime"
+  "${DEVKITPRO}/portlibs/switch/include")
 target_include_directories(rl_entry PRIVATE "${RL_ROOT}/build-switch")  # RL-NX: build_number.h (build.sh)
 target_compile_definitions(rl_entry PRIVATE RL_NX_VERSION="${PROJECT_VERSION}")  # RL-NX: the - menu version line
 target_compile_definitions(rl_entry PRIVATE TARGET_PC)  # Aurora headers: see the note on `runtime`
@@ -249,6 +250,13 @@ target_link_options(rl-nx PRIVATE
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join" "LINKER:--wrap=pthread_detach"
   "LINKER:--wrap=exit" "LINKER:--wrap=_exit" "LINKER:--wrap=abort"
   "LINKER:--gc-sections" "LINKER:--allow-multiple-definition")
+# RL-NX (Stage132): Optional profile-guided linker section ordering packs hot R0/R1/R5/R2 functions
+# contiguously at the front of .text (cuts 23 MB / 249-page iTLB scatter on Cortex-A57).
+set(RL_NX_SECTION_ORDER "" CACHE STRING "path to GNU ld --section-ordering-file")
+if(RL_NX_SECTION_ORDER AND EXISTS "${RL_NX_SECTION_ORDER}")
+  target_link_options(rl-nx PRIVATE "LINKER:--section-ordering-file=${RL_NX_SECTION_ORDER}")
+  message(STATUS "RL-NX: linker section ordering enabled (${RL_NX_SECTION_ORDER})")
+endif()
 set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group ${MELEE_GFX_LINK_LIBS} -lstdc++ -lnx -lm -lz -Wl,--end-group" CACHE STRING "" FORCE)
 
 set_target_properties(rl-nx PROPERTIES OUTPUT_NAME RL-NX)

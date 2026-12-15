@@ -615,12 +615,14 @@ void note(const char* phase,const Entry& entry){
     logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
          (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
 }
-void run(unsigned index,Ctx& c){
-    auto& entry=entries[index];
+// RL-NX (Stage131): Direct template dispatch eliminates 2 indirect function-pointer calls per
+// hot-rank invocation (including hle_BeginCleanHot inside hle_TerrainGrid1B8CHot) and allows inlining.
+template<bool (*Native)(Ctx&), void (*Orig)(Ctx&)>
+__attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c){
 #if defined(RL_NX_ORACLE)
     oracleProbe(entry.address,c);
 #endif
-    if(enabled(entry) && entry.native(c)){
+    if(enabled(entry) && Native(c)){
         if(g_oracleIo)logf("hot-oracle","%08X ran native",entry.address);
         else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
         return;
@@ -628,28 +630,28 @@ void run(unsigned index,Ctx& c){
     if(g_oracleIo && (entry.address==0x7fc0a8b4u || entry.address==0x7fc12848u) && c.gqr[0])
         logf("hot-oracle","%08X translated GQR fallback",entry.address); // RL-NX: Stage 51 proof of the guarded path.
     if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
-    entry.translated(c);
+    Orig(c);
 }
 } // namespace
 void hotRanksTotals(const char* phase){for(const auto& entry:entries)note(phase,entry);}
 void hotRanksBoot(bool on){for(auto& entry:entries)entry.disabled=hotFunctionDisabled(entry.address);groupOn.store(on);}
 void setHotRanks(bool on){groupOn.store(on);hotRanksTotals("ranks");}
 bool hotRanksOn(){return groupOn.load();}
-void hle_ScaledMatrixHot(Ctx& c){run(0,c);}
-void hle_MoveNodeFrontHot(Ctx& c){run(1,c);}
-void hle_AmbientColorHot(Ctx& c){run(2,c);}
-void hle_ObjectTagMatchHot(Ctx& c){run(3,c);}
-void hle_TevColorHot(Ctx& c){run(4,c);}
-void hle_BeginCleanHot(Ctx& c){run(5,c);}
-void hle_HandlePositionHot(Ctx& c){run(6,c);}
-void hle_TextureCoordScaleHot(Ctx& c){run(7,c);}
-void hle_ObjectPositionAccessorHot(Ctx& c){run(8,c);}
-void hle_VertexDescriptorHot(Ctx& c){run(9,c);}
-void hle_VertexAttributeFormatHot(Ctx& c){run(10,c);}
-void hle_TevOrderHot(Ctx& c){run(11,c);}
-void hle_TextureCoordGeneratorHot(Ctx& c){run(12,c);}
-void hle_AnimationCurveHot(Ctx& c){run(13,c);}
-void hle_OrientedSegmentBoxHot(Ctx& c){run(14,c);}
+void hle_ScaledMatrixHot(Ctx& c){runDirect<scaledObjectMatrix,f_7FC0A8B4_orig>(entries[0],c);}
+void hle_MoveNodeFrontHot(Ctx& c){runDirect<moveListNodeToHead,f_7FD43364_orig>(entries[1],c);}
+void hle_AmbientColorHot(Ctx& c){runDirect<setAmbientColor,f_800344AC_orig>(entries[2],c);}
+void hle_ObjectTagMatchHot(Ctx& c){runDirect<objectTagMatch,f_7FC0D820_orig>(entries[3],c);}
+void hle_TevColorHot(Ctx& c){runDirect<setTevColor,f_800366EC_orig>(entries[4],c);}
+void hle_BeginCleanHot(Ctx& c){runDirect<beginPrimitiveClean,f_80033130_orig>(entries[5],c);}
+void hle_HandlePositionHot(Ctx& c){runDirect<handleCachedPosition,f_7FC12848_orig>(entries[6],c);}
+void hle_TextureCoordScaleHot(Ctx& c){runDirect<textureCoordinateScale,f_80035974_orig>(entries[7],c);}
+void hle_ObjectPositionAccessorHot(Ctx& c){runDirect<objectPositionAccessor,f_7FC0E1E0_orig>(entries[8],c);}
+void hle_VertexDescriptorHot(Ctx& c){runDirect<vertexDescriptor,f_80031E54_orig>(entries[9],c);}
+void hle_VertexAttributeFormatHot(Ctx& c){runDirect<vertexAttributeFormat,f_80032340_orig>(entries[10],c);}
+void hle_TevOrderHot(Ctx& c){runDirect<tevOrder,f_80036AEC_orig>(entries[11],c);}
+void hle_TextureCoordGeneratorHot(Ctx& c){runDirect<textureCoordinateGenerator,f_800327D4_orig>(entries[12],c);}
+void hle_AnimationCurveHot(Ctx& c){runDirect<animationCurve,f_80009FF8_orig>(entries[13],c);}
+void hle_OrientedSegmentBoxHot(Ctx& c){runDirect<orientedSegmentBox,f_7FCA8EAC_orig>(entries[14],c);}
 
 
 

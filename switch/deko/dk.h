@@ -172,7 +172,9 @@ extern Conventions C;
 // binds the descriptor sets; submit sends what is recorded so far (the frame
 // goes on in the same slot); frame_present ends it.
 void frame_open();
-void submit(const char* why);
+// RL-NX (Stage131): Optional flush=false defers dkQueueFlush when frame_present follows immediately.
+void submit(const char* why, bool flush = true);
+void flush_if_unflushed();
 // A CPU wait/poll must not depend on a future presentation flushing the queue.
 void submit_readback(const char* why);
 // the game's picture (Aurora's present, switch/deko/aurora), or null: called with stage 0 before the

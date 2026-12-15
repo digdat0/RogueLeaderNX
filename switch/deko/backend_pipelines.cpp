@@ -36,6 +36,42 @@ void dump_failed_shader(const std::string &key, ShaderStage stage, const char *e
 // Returns the native stage for one entry point of a WGSL module. In order: this run's memo, the
 // persistent shader cache (seed or local, shader_cache.cpp), or Tint translation to GLSL followed by an
 // asynchronous uam compile.
+// RL-NX (Stage129): Partition Immediates/Uniform slots before static G0 Storage / G2 Sampler slots
+// so kd::bind_stage() can stop after dynamicSlotCount when group 0 and group 2 are unchanged.
+static void classify_stage_slots(Stage &s) {
+  std::vector<SlotBinding> dyn, rest;
+  dyn.reserve(s.slots.size());
+  rest.reserve(s.slots.size());
+  bool allG0G2 = true;
+  uint64_t h0 = 0x9E3779B97F4A7C15ull;
+  uint64_t h2 = 0xBF58476D1CE4E5B9ull;
+  for (const auto &slot : s.slots) {
+    if (slot.kind == SlotBinding::Kind::Immediates || slot.kind == SlotBinding::Kind::Uniform) {
+      dyn.push_back(slot);
+    } else {
+      const bool isG2Tex = (slot.kind == SlotBinding::Kind::Sampler && slot.group == 2 && slot.samplerGroup == 2);
+      const bool isG0Buf = (slot.kind == SlotBinding::Kind::Storage && slot.group == 0);
+      if (isG0Buf) {
+        h0 ^= (uint64_t(slot.slot) << 32) | uint64_t(slot.binding);
+        h0 *= 0x9E3779B97F4A7C15ull;
+      } else if (isG2Tex) {
+        h2 ^= (uint64_t(slot.slot) << 40) | (uint64_t(slot.binding) << 16) | uint64_t(slot.samplerBinding);
+        h2 *= 0x94D049BB133111EBull;
+      } else {
+        allG0G2 = false;
+      }
+      rest.push_back(slot);
+    }
+  }
+  s.dynamicSlotCount = static_cast<uint32_t>(dyn.size());
+  s.onlyG0G2Static = allG0G2;
+  s.g0LayoutHash = h0;
+  s.g2LayoutHash = h2;
+  s.slots.clear();
+  s.slots.insert(s.slots.end(), dyn.begin(), dyn.end());
+  s.slots.insert(s.slots.end(), rest.begin(), rest.end());
+}
+
 Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) {
   std::string source;
   {
@@ -56,11 +92,15 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
     std::lock_guard compilerLock(compilerMutex);
     if (auto it = stageCache.find(key); it != stageCache.end())
       return it->second;
-    if ((cached = shader_cache_named(key.c_str())))
-      stageCache.emplace(key, Stage{cached->entry, cached->bindings});
+    if ((cached = shader_cache_named(key.c_str()))) {
+      Stage cs{cached->entry, cached->bindings};
+      classify_stage_slots(cs);
+      stageCache.emplace(key, std::move(cs));
+    }
   }
   if (cached) {
     Stage s{cached->entry, cached->bindings};
+    classify_stage_slots(s);
     shader_note_stage(key, stage, s.shader->glslHash, s.slots);
     return s;
   }
@@ -73,6 +113,7 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
   }
   Stage s;
   s.slots = std::move(r.bindings);
+  classify_stage_slots(s);
   s.shader = shader_entry(stage, XXH3_64bits(r.glsl.data(), r.glsl.size()));
 #ifdef COS_DK_DEBUG_LIB
   if (FILE *flag = fopen("sdmc:/switch/SFA-NX/config/deko-capture.flag", "rb")) {
@@ -365,23 +406,69 @@ WGPURenderPipeline __wrap_wgpuDeviceCreateRenderPipeline(WGPUDevice d,
   kd::pipelines[h] = p;
   return h;
 }
+// RL-NX (Stage124): Lock-free lazy TLS cache + atomic refs eliminates kd::mutex + hash lookup on every AddRef/Release.
+namespace {
+std::atomic<uint32_t> g_pipeEraseEpoch{1};
+struct PipeRefSlot {
+  WGPURenderPipeline h = nullptr;
+  kd::Pipeline* p = nullptr;
+  uint32_t epoch = 0;
+};
+constexpr size_t kPipeRefSlots = 1024;
+inline kd::Pipeline* fast_find_pipeline(WGPURenderPipeline h, uint32_t& epOut) noexcept {
+  thread_local std::unique_ptr<PipeRefSlot[]> tls;
+  const uint32_t ep = g_pipeEraseEpoch.load(std::memory_order_acquire);
+  epOut = ep;
+  if (!tls) [[unlikely]] tls = std::make_unique<PipeRefSlot[]>(kPipeRefSlots);
+  const uintptr_t k = reinterpret_cast<uintptr_t>(h);
+  const size_t idx = ((k >> 4) ^ (k >> 14)) & (kPipeRefSlots - 1);
+  if (tls[idx].h == h && tls[idx].epoch == ep) [[likely]] return tls[idx].p;
+  return nullptr;
+}
+inline void fast_cache_pipeline(WGPURenderPipeline h, kd::Pipeline* p, uint32_t ep) noexcept {
+  thread_local std::unique_ptr<PipeRefSlot[]> tls;
+  if (!tls) [[unlikely]] tls = std::make_unique<PipeRefSlot[]>(kPipeRefSlots);
+  const uintptr_t k = reinterpret_cast<uintptr_t>(h);
+  const size_t idx = ((k >> 4) ^ (k >> 14)) & (kPipeRefSlots - 1);
+  tls[idx] = PipeRefSlot{h, p, ep};
+}
+}
 // Handles the adapter made are counted here; anything else is passed to Dawn.
 void __wrap_wgpuRenderPipelineAddRef(WGPURenderPipeline h) {
+  uint32_t ep = 0;
+  if (kd::Pipeline* p = fast_find_pipeline(h, ep)) [[likely]] {
+    int cur = p->refs.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      if (p->refs.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) return;
+    }
+  }
   {
     kd::Lock l(kd::mutex);
     if (auto it = kd::pipelines.find(h); it != kd::pipelines.end()) {
-      ++it->second->refs;
+      it->second->refs.fetch_add(1, std::memory_order_relaxed);
+      fast_cache_pipeline(h, it->second.get(), g_pipeEraseEpoch.load(std::memory_order_relaxed));
       return;
     }
   }
   __real_wgpuRenderPipelineAddRef(h);
 }
 void __wrap_wgpuRenderPipelineRelease(WGPURenderPipeline h) {
+  uint32_t ep = 0;
+  if (kd::Pipeline* p = fast_find_pipeline(h, ep)) [[likely]] {
+    int cur = p->refs.load(std::memory_order_relaxed);
+    while (cur > 1) {
+      if (p->refs.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) return;
+    }
+  }
   {
     kd::Lock l(kd::mutex);
     if (auto it = kd::pipelines.find(h); it != kd::pipelines.end()) {
-      if (!--it->second->refs)
+      if (it->second->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        g_pipeEraseEpoch.fetch_add(1, std::memory_order_release);
         kd::pipelines.erase(it);
+      } else {
+        fast_cache_pipeline(h, it->second.get(), g_pipeEraseEpoch.load(std::memory_order_relaxed));
+      }
       return;
     }
   }

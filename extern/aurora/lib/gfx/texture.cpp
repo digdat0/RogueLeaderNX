@@ -317,7 +317,8 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor(uint16_t forced,uint32_t con
   if (forced > maxAnisotropy && (minFilter == wgpu::FilterMode::Linear || magFilter == wgpu::FilterMode::Linear)) {
     maxAnisotropy = forced;
   }
-  if (ref && ref->isReplacement) {
+  const auto* r = get_ref();
+  if (r && r->isReplacement) {
     minLod = 0.f;
     maxLod = 1000.f;
     if (!mipsEnabled) {
@@ -327,7 +328,7 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor(uint16_t forced,uint32_t con
     minLod = 0.f;
     maxLod = 0.f;
   }
-  if ((ref && ref->hasArbitraryMips) || !mipsEnabled) {
+  if ((r && r->hasArbitraryMips) || !mipsEnabled) {
     maxAnisotropy = 1;
   } else if (maxAnisotropy > 1) {
     magFilter = wgpu::FilterMode::Linear;

@@ -435,10 +435,12 @@ bool discOpen(const std::string& path) {
     return s_image->size() > 0x440;
 }
 
-// RL-NX: timed and counted for the PERF LOG (disc reads run on the game thread).
+// RL-NX (Stage123): Guard s_image->read() with a mutex so async DVD worker & fallback/RVZ cache can never race.
+static std::mutex s_discReadMu;
 bool discRead(u64 off, void* dst, u32 len) {
     RlPmScope pmTimer(RLPM_DISC);
     rl_pm.discBytes += len;
+    std::lock_guard<std::mutex> lk(s_discReadMu);
     return s_image && s_image->read(off, dst, len);
 }
 

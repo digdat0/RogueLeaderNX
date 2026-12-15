@@ -119,6 +119,10 @@ void setAudioSpeed(double speed, bool mute) {
 void setDvdBoost(double boost) { s_dvdBoost = boost < 1.0 ? 1.0 : boost; }
 
 void viSetRate(int fps) {
+#if defined(__SWITCH__)
+    // RL-NX (Stage125): Lock Switch ceiling at 60 Hz (NTSC 59.94 Hz); game never exceeds 60 FPS on hardware.
+    if (fps > 60) fps = 60;
+#endif
     s_viHz = fps == 60 ? 60000.0 / 1001.0 : double(fps);
     kViPeriod = u64(double(kTbClock) / s_viHz + 0.5);
     logf("vi", "retrace rate %.2f Hz", s_viHz);
@@ -207,7 +211,12 @@ void onVi() {
     static double lateEma = 0.0;
     const u64 late = due && now > due ? now - due : 0;
     if (late < kViPeriod / 4) lateEma = lateEma * 0.9 + double(late) * 0.1;
+#if defined(__SWITCH__)
+    // RL-NX (Stage125): Clamp early-fire compensation to ~0.08 ms so menus/light scenes lock at 60.0 FPS instead of spiking 61-68 FPS.
+    const u64 early = std::min(u64(lateEma), kViPeriod / 200);
+#else
     const u64 early = std::min(u64(lateEma), kViPeriod / 8);
+#endif
     s_viDueTb = s_viFrameStartTb + kViPeriod - early;
     schedule(EV_VI, s_viDueTb);
 }
@@ -329,9 +338,9 @@ struct DiAsyncReader {
 
     bool consume(u64 reqOff, u8* dst, u32 reqLen, bool& outOk) {
         std::unique_lock lk(mu);
-        if (!pending && (!ready || off != reqOff || len != reqLen)) return false;
-        if (off != reqOff || len != reqLen) return false;
-        doneCv.wait(lk, [this] { return !pending; });
+        // RL-NX (Stage123): Always wait for any in-flight worker read to finish before falling back to sync discRead().
+        if (pending) doneCv.wait(lk, [this] { return !pending; });
+        if (!ready || off != reqOff || len != reqLen) return false;
         outOk = ok;
         if (ok && reqLen) memcpy(dst, buf.data(), reqLen);
         ready = false;
@@ -1335,6 +1344,8 @@ void peWrite(u32 off, u16 v) {
         c &= u16(~ack);
         piSetIrq(PI_PE_TOKEN, (c & 0x04) && (c & 0x01));
         piSetIrq(PI_PE_FINISH, (c & 0x08) && (c & 0x02));
+        // RL-NX (Stage134): Once the guest acks PE_FINISH (or enables its IRQ), immediately deliver the next queued gpFinish() so back-to-back GXSetDrawDone frames on level-quit never coalesce and stall inFlightFrames.
+        if ((ack & 0x08) || (v & 0x02)) gxGpPoll();
         return;
     }
     pe[(off & 0x1F) / 2] = v;
@@ -1383,6 +1394,9 @@ void peFinish() {
     gxPeBarrier((pe[0x0A / 2] & 0x02) ? 1 : 0);  // RL-NX (9.53): as peToken
     pe[0x0A / 2] |= 0x08;
     piSetIrq(PI_PE_FINISH, pe[0x0A / 2] & 0x02);
+}
+bool peFinishPending() {
+    return (pe[0x0A / 2] & 0x08) != 0;
 }
 
 // --- PI helpers (runtime.h) --------------------------------------------------------------

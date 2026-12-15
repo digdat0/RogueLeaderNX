@@ -24,4 +24,8 @@ const clear::DrawData& clear_draw_payload(DrawCommand& draw) noexcept; // RL-NX:
 void encode_op(wgpu::CommandEncoder& encoder, FramePacket& frame, const FrameOp& op);
 }
 
+#ifdef AURORA_GFX_DEKO3D
+const ::kd::direct::DirectTexSet* fallback_direct_tex_set(uint32_t id) noexcept;
+#endif
+
 } // namespace aurora::gfx

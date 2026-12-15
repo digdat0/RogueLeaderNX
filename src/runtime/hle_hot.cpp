@@ -51,6 +51,28 @@ bool selectCachedLights(Ctx& c) {
     };
     const u8* indices = count > 0 ? readable(lights + 20508, u32(count)) : nullptr;
     if (count > 0 && !indices) return false;
+    // RL-NX (Stage128/129): Hoist cached light-ID table lookup out of inner loop & handle cache misses natively.
+    // lights + 12 = 0x7FE05FF4 crosses the 4 KB page boundary at 0x7FE06000 (12 B for slots 0..5 + 4 B for slots 6..7),
+    // so resolve the two single-page spans separately instead of one 16 B nativeSpan that always fails.
+    u8* cachedLoW = nativeSpan(lights + 12u, 12u, true);
+    if (cachedLoW && (nativeOverlap(cachedLoW, 12u, frame, 72) || nativeOverlap(cachedLoW, 12u, shared + 12, 12))) {
+        cachedLoW = nullptr;
+    }
+    const u8* cachedLoR = cachedLoW ? cachedLoW : readable(lights + 12u, 12u);
+    if (!cachedLoR) return false;
+    u8* cachedHiW = nullptr;
+    const u8* cachedHiR = nullptr;
+    if (limit > 6) {
+        cachedHiW = nativeSpan(lights + 24u, 4u, true);
+        if (cachedHiW && (nativeOverlap(cachedHiW, 4u, frame, 72) || nativeOverlap(cachedHiW, 4u, shared + 12, 12))) {
+            cachedHiW = nullptr;
+        }
+        cachedHiR = cachedHiW ? cachedHiW : readable(lights + 24u, 4u);
+        if (!cachedHiR) return false;
+    }
+    struct LightMiss { u32 slot; u16 id; u32 bit; };
+    LightMiss misses[8];
+    u32 nMiss = 0;
     const u32 filter = ld32be(shared);
     const float multiplier = bflt(ld32be(scale));
     const float radius = bflt(d2s(c.f[1]));
@@ -85,8 +107,12 @@ bool selectCachedLights(Ctx& c) {
             if (distance >= reach * reach) continue;
             rangeMask |= bit;
         }
-        const u8* cached = readable(lights + 12 + 2u * slot, 2);
-        if (!cached || memcmp(cached, record + 12, 2) != 0) return false;
+        const u8* cached = (slot < 6) ? (cachedLoR + 2u * u32(slot)) : (cachedHiR + 2u * u32(slot - 6));
+        if (cached[0] != record[12] || cached[1] != record[13]) {
+            if ((slot < 6 && !cachedLoW) || (slot >= 6 && !cachedHiW)) return false;
+            const u16 recId = u16((u32(record[12]) << 8) | u32(record[13]));
+            misses[nMiss++] = LightMiss{u32(slot), recId, bit};
+        }
         if (ld32be(record + 4) & 1u) lastFlagged = u32(slot);
         arg4 = bit;
         allMask |= bit;
@@ -103,6 +129,16 @@ bool selectCachedLights(Ctx& c) {
     st32be(shared + 16, rangeMask);
     st32be(shared + 20, lastFlagged);
     c.r[1] = stack - 64;
+    for (u32 m = 0; m < nMiss; ++m) {
+        c.r[3] = misses[m].id;
+        c.r[4] = misses[m].bit;
+        c.lr = 0x7fd2f388u;
+        f_800343D0(c);
+        u8* dst = (misses[m].slot < 6u) ? (cachedLoW + 2u * misses[m].slot) : (cachedHiW + 2u * (misses[m].slot - 6u));
+        dst[0] = u8(misses[m].id >> 8);
+        dst[1] = u8(misses[m].id);
+        if (misses[m].bit == arg4) arg4 = c.r[4];
+    }
     c.r[4] = arg4;
     c.lr = 0x7fd2f3b8u;
     f_7FD2A4A0(c);

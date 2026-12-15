@@ -55,8 +55,13 @@ void shader_cache_init(uint32_t gxConfigVersion) {
     std::vector<uint8_t> data;
     const char* seed = getenv("SFA_SHADER_SEED");
     if (seed == nullptr || seed[0] == '\0') {
-        if (FILE* sf = fopen(COS_SWITCH_DATA_DIR "/initial_dksh_cache.bin", "rb")) {
+        // RL-NX (Stage133): Prefer extracted cache/seed/initial_dksh_cache.bin (from initial_cache.bin),
+        // falling back to loose root initial_dksh_cache.bin next to the NRO.
+        if (FILE* sf = fopen(COS_SWITCH_DATA_DIR "/cache/seed/initial_dksh_cache.bin", "rb")) {
             fclose(sf);
+            seed = COS_SWITCH_DATA_DIR "/cache/seed/initial_dksh_cache.bin";
+        } else if (FILE* sf2 = fopen(COS_SWITCH_DATA_DIR "/initial_dksh_cache.bin", "rb")) {
+            fclose(sf2);
             seed = COS_SWITCH_DATA_DIR "/initial_dksh_cache.bin";
         }
     }

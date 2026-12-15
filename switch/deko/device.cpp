@@ -440,24 +440,29 @@ void empty_image_init() {
 }
 
 uint64_t g_frameOpenNs = 0;
+bool g_unflushedCommands = false;  // RL-NX (Stage131): tracks deferred dkQueueFlush before present
 
 // the commands recorded so far to the GPU (the fences they signal are written under fence_mutex)
-void submit_list(const char* why) {
+void submit_list(const char* why, bool flush = true) {
     check_queue("a submit");
     diag_split(why);
     const DkCmdList list = dkCmdBufFinishList(R.cmd);
-    std::lock_guard<std::mutex> lock(fence_mutex());
-    dkQueueSubmitCommands(R.queue, list);
-    fence_submitted();
-    g_submits.submits++;
-    g_entriesInList = 0;
-    // deko3d kicks its GPFIFO entries off only when the queue flushes.
-    // RL-NX: kick off after *every* submit. The old policy (flush once 128 entries are pending) never
-    // fired in practice: the channel counted a few entries per frame, so the ring filled slowly and
-    // deko3d's Queue::appendGpfifoEntries raised after ~28 s of play. A flush per submit costs one
-    // syscall (there are one or two submits a frame) and keeps the ring empty.
-    dkQueueFlush(R.queue);
-    g_submits.entryFlushes++;
+    {
+        std::lock_guard<std::mutex> lock(fence_mutex());
+        dkQueueSubmitCommands(R.queue, list);
+        fence_submitted();
+        g_submits.submits++;
+        g_entriesInList = 0;
+    }
+    // RL-NX (Stage131): Call dkQueueFlush outside fence_mutex so R1 frame_done() does not stall in
+    // svcArbitrateLock during nvIoctl2; also allow deferring flush right before dkQueuePresentImage.
+    if (flush) {
+        dkQueueFlush(R.queue);
+        g_submits.entryFlushes++;
+        g_unflushedCommands = false;
+    } else {
+        g_unflushedCommands = true;
+    }
 }
 
 }  // namespace
@@ -483,9 +488,16 @@ void frame_open() {
 }
 
 // Sends everything recorded so far to the GPU (without waiting); `why` documents the call site.
-void submit(const char* why) {
+void submit(const char* why, bool flush) {
     if (!R.frameOpen) return;
-    submit_list(why);
+    submit_list(why, flush);
+}
+
+void flush_if_unflushed() {
+    if (!g_unflushedCommands || R.queue == nullptr) return;
+    dkQueueFlush(R.queue);
+    g_submits.entryFlushes++;
+    g_unflushedCommands = false;
 }
 
 SubmitStats submit_stats() { return g_submits; }
@@ -702,7 +714,9 @@ uint32_t burst_env(const char* name, uint32_t fallback) {
 }
 void gpfifo_entries_recorded(uint32_t entries) {
     // read on first use: boot.cfg reaches the environment after static constructors
-    static const uint32_t batchEntries = std::max<uint32_t>(16, burst_env("R2_GPU_BATCH_ENTRIES", 128));
+    // RL-NX (Stage131): Raised default R2_GPU_BATCH_ENTRIES 128 -> 384 (2345-0002 seen at 644 entries)
+    // to eliminate ~0.7-1.1 mid-frame GPU submit+flush IPCs/frame on Hoth.
+    static const uint32_t batchEntries = std::max<uint32_t>(16, burst_env("R2_GPU_BATCH_ENTRIES", 384));
     static const uint32_t waitEvery = burst_env("R2_GPU_BURST_WAIT", 4);
     static bool logged = false;
     if (!logged) {
@@ -760,10 +774,9 @@ void burst_frame_end(uint64_t frame) {
 }
 
 // Submits and flushes at once, for a CPU wait on a fence that follows (readbacks, diagnostics).
+// RL-NX (Stage124): submit() already calls dkQueueFlush(R.queue); remove redundant second flush.
 void submit_readback(const char* why) {
     submit(why);
-    std::lock_guard<std::mutex> lock(fence_mutex());
-    dkQueueFlush(R.queue);
 }
 
 // ---- RL-NX: capture the frame that breaks from its neighbours (R2_CAPTURE_ON_BREAK=1) -------------
@@ -1283,8 +1296,11 @@ bool present_acquire(PresentImage* image) {
 namespace {
 // RL-NX: the counter's clock (overlay_fps). One sample a present, smoothed over about ten of them so
 // the number is readable, and reset after a gap so a loading screen does not drag it down for seconds.
+// RL-NX (Stage128): Count presents over a 0.5s window after swapchain acquire (VSync) and clamp to 60 FPS,
+// matching [pm] and preventing pre-VSync burst frames from inflating the overlay above 60 in menus.
 float g_fpsAvg = 0.0f;
-uint64_t g_fpsLastNs = 0;
+uint64_t g_fpsWinStartNs = 0;
+uint32_t g_fpsWinFrames = 0;
 }  // namespace
 
 // RL-NX: frames actually presented per second. Not the guest's 59.9 - the game paces itself on the
@@ -1321,20 +1337,6 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired, 
     // A console with a swapchain never reaches this branch.
     if (!g_swapchain) return;
     frame_open();
-    // RL-NX: one sample of the presented frame rate for the counter (overlay_fps).
-    {
-        const uint64_t fpsNow = now_ns();
-        if (g_fpsLastNs != 0) {
-            const float dt = float(fpsNow - g_fpsLastNs) / 1e9f;
-            if (dt >= 5.0f) {
-                g_fpsAvg = 0.0f;  // a load, not a frame: start again rather than average across it
-            } else if (dt > 0.0f) {
-                const float inst = 1.0f / dt;
-                g_fpsAvg = g_fpsAvg > 0.0f ? g_fpsAvg * 0.9f + inst * 0.1f : inst;
-            }
-        }
-        g_fpsLastNs = fpsNow;
-    }
     const uint64_t frame = R.frame + 1;
     // An image acquired before the lock is presented at the size it was acquired for; a mode change
     // since then resizes at the next present.
@@ -1356,6 +1358,29 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired, 
         slot = dkQueueAcquireImage(R.queue, g_swapchain);
     }
     const uint64_t t2 = now_ns();
+    // RL-NX (Stage128): Update overlay FPS after swapchain acquire (post-VSync) using a 0.5s window, clamped <= 60.
+    {
+        if (g_fpsWinStartNs == 0) {
+            g_fpsWinStartNs = t2;
+            g_fpsWinFrames = 0;
+        } else {
+            const uint64_t elapsedNs = t2 - g_fpsWinStartNs;
+            if (elapsedNs >= 5000000000ull) {
+                g_fpsWinStartNs = t2;
+                g_fpsWinFrames = 0;
+                g_fpsAvg = 0.0f;
+            } else {
+                ++g_fpsWinFrames;
+                if (elapsedNs >= 500000000ull) {
+                    float fps = float(g_fpsWinFrames) * 1e9f / float(elapsedNs);
+                    if (fps > 60.0f) fps = 60.0f;
+                    g_fpsAvg = fps;
+                    g_fpsWinStartNs = t2;
+                    g_fpsWinFrames = 0;
+                }
+            }
+        }
+    }
     if (picture && !g_testPattern) picture(user, 0);
     DkImageView color, depth;
     dkImageViewDefaults(&color, &g_swapImages[slot]);
@@ -1398,10 +1423,11 @@ void frame_present(PictureFn picture, void* user, const PresentImage* acquired, 
     if (capture_frame()) capture_image(color, R.width, R.height, DkImageFormat_RGBA8_Unorm, "swapchain");
     frame_end();
     const uint64_t t3 = now_ns();
-    submit_list(nullptr);  // the frame's own final submit: not a cut (diag_split)
+    submit_list(nullptr, false);  // RL-NX (Stage124): dkQueuePresentImage below flushes the queue; skip redundant flush.
     burst_frame_end(frame);  // RL-NX: the frame's batch submits and GPU waits (gpfifo_entries_recorded)
     check_queue("the present");
     dkQueuePresentImage(R.queue, g_swapchain, slot);
+    g_unflushedCommands = false;  // RL-NX (Stage131): dkQueuePresentImage flushes the queue
     const uint64_t t4 = now_ns();
     diag_frame_report();
     R.frame = frame;

@@ -472,12 +472,14 @@ void sweep_object_caches() {
     return s_frameCount > lastUsedFrame && s_frameCount - lastUsedFrame > texture::ObjectCacheIdleFrames;
   };
 
+  bool evicted = false;
   for (auto it = s_textureObjectCaches.begin(); it != s_textureObjectCaches.end();) {
     if (expired(it->second.lastUsedFrame)) {
       const u32 texObjId = it->first;
       const CachedTextureEntry entry = it->second;
       s_textureObjectCaches.erase(it++);
       clear_texture_dependency(texObjId, entry);
+      evicted = true;
     } else {
       ++it;
     }
@@ -488,6 +490,7 @@ void sweep_object_caches() {
     for (auto it = cache.dynamicPaletteTextures.begin(); it != cache.dynamicPaletteTextures.end();) {
       if (expired(it->second.lastUsedFrame)) {
         cache.dynamicPaletteTextures.erase(it++);
+        evicted = true;
       } else {
         ++it;
       }
@@ -497,6 +500,9 @@ void sweep_object_caches() {
     } else {
       ++cacheIt;
     }
+  }
+  if (evicted) {
+    texture::invalidate_bindings(); // RL-NX (Stage124): safe cross-frame sBindMru/sPreparedBindings retention.
   }
 }
 
@@ -801,6 +807,7 @@ void evict_texture_object(u32 texObjId) noexcept {
     const CachedTextureEntry entry = it->second;
     s_textureObjectCaches.erase(it);
     clear_texture_dependency(texObjId, entry);
+    texture::invalidate_bindings(); // RL-NX (Stage124): safe cross-frame sBindMru/sPreparedBindings retention.
   }
   // If there is a loaded slot with this ID, mark it as no_cache to avoid inserting it when it's resolved.
   // This also handles the case where the texture was created, loaded, and immediately destroyed before we resolved it.
@@ -850,7 +857,35 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
   ZoneScoped;
   apply_pending_invalidations();
 
-  // RL-NX (Stage117): Iterate only set bits of sampledTextures & borrow const ref on cache-hit fast path.
+  // RL-NX (Stage131/132/134): 512-entry direct-mapped O(1) hash cache covering BOTH regular and palette textures
+  // across all slots (replaces 8-entry linear scan that thrashed on Hoth's 50-150 textures/frame),
+  // with per-entry lastTouchedFrame so touch_bound_texture() runs at most once per frame per unique texture.
+  struct TexMruEntry {
+    u32 texObjId = 0;
+    u32 texDataVersion = 0;
+    u32 tlutObjId = 0;
+    u32 tlutDataVersion = 0;
+    u64 generation = 0;
+    u64 lastTouchedFrame = UINT64_MAX;
+    GXTexObj_ obj{};
+    gfx::TextureHandle ref;
+  };
+  static constexpr size_t kTexMruSlots = 512;
+  static std::array<TexMruEntry, kTexMruSlots> s_texMru{};
+  static std::vector<gfx::TextureHandle> s_genPinnedRefs; // RL-NX (Stage133): Pins MRU TextureRefs for s_bindGeneration.
+  static u32 s_slotMruGen = 0;
+  if (s_slotMruGen != s_bindGeneration) {
+    s_slotMruGen = s_bindGeneration;
+    s_genPinnedRefs.clear();
+    if (s_genPinnedRefs.capacity() < 1024) s_genPinnedRefs.reserve(1024);
+    for (auto& e : s_texMru) {
+      e.texObjId = 0;
+      e.ref.reset();
+    }
+  }
+
+  // RL-NX (Stage117/133/134): Iterate only set bits of sampledTextures; O(1) direct-mapped lookup covers regular + palette textures,
+  // and MRU hits use non-owning rawRef (zero std::shared_ptr _M_add_ref / _M_release atomic traffic).
   unsigned mask = static_cast<unsigned>(info.sampledTextures.to_ulong());
   while (mask != 0) {
     const u32 i = static_cast<u32>(__builtin_ctz(mask));
@@ -858,8 +893,22 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
 
     const GXTexObj_& loadedObj = g_gxState.loadedTextures[i];
     auto& textureBind = g_gxState.textures[i];
-    if (textureBind.generation == s_bindGeneration && loadedObj.texObjId != 0 &&
-        loadedObj.texObjId == textureBind.texObj.texObjId && loadedObj.texDataVersion == textureBind.texObj.texDataVersion) [[likely]] {
+    const bool isPal = is_palette_format(loadedObj.format());
+    u32 palTlutId = 0, palTlutVer = 0;
+    bool canMru = (loadedObj.texObjId != 0);
+    if (isPal) {
+      const auto tlutIdx = static_cast<size_t>(loadedObj.tlut);
+      if (tlutIdx < g_gxState.loadedTluts.size() && g_gxState.loadedTluts[tlutIdx].data != nullptr) {
+        palTlutId = g_gxState.loadedTluts[tlutIdx].tlutObjId;
+        palTlutVer = g_gxState.loadedTluts[tlutIdx].tlutDataVersion;
+      } else {
+        canMru = false;
+      }
+    }
+    if (canMru && textureBind.generation == s_bindGeneration &&
+        loadedObj.texObjId == textureBind.texObj.texObjId &&
+        loadedObj.texDataVersion == textureBind.texObj.texDataVersion &&
+        (!isPal || (textureBind.tlutObjId == palTlutId && textureBind.tlutDataVersion == palTlutVer))) [[likely]] {
       // RL-NX (Stage106): Touch LRU timestamp at most once per frame per bound texture slot.
       if (s_slotTouchId[i] != loadedObj.texObjId || s_slotTouchFrame[i] != s_frameCount) {
         s_slotTouchId[i] = loadedObj.texObjId;
@@ -869,11 +918,35 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
       continue;
     }
 
+    const size_t mruIdx = static_cast<size_t>(((loadedObj.texObjId * 2654435761u) ^ (palTlutId * 2246822519u)) & (kTexMruSlots - 1));
+    if (canMru) {
+      auto& e = s_texMru[mruIdx];
+      if (e.texObjId == loadedObj.texObjId && e.texDataVersion == loadedObj.texDataVersion &&
+          e.tlutObjId == palTlutId && e.tlutDataVersion == palTlutVer && e.generation == s_bindGeneration) [[likely]] {
+        textureBind.texObj = e.obj;
+        textureBind.rawRef = e.ref.get();
+        textureBind.tlutObjId = palTlutId;
+        textureBind.tlutDataVersion = palTlutVer;
+        textureBind.generation = s_bindGeneration;
+        if (e.lastTouchedFrame != s_frameCount) {
+          e.lastTouchedFrame = s_frameCount;
+          touch_bound_texture(loadedObj);
+        }
+        continue;
+      }
+    }
+
     GXTexObj_ obj = loadedObj;
     gfx::TextureHandle handle;
-    const auto copyIt = g_gxState.copyTextures.find(obj.data);
-    const GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
-    if (is_palette_format(obj.format())) {
+    // RL-NX (Stage124): Skip copyTextures hash lookup when no copy textures exist.
+    const GXState::CopyTextureRef* copyRef = nullptr;
+    if (!g_gxState.copyTextures.empty()) {
+      const auto copyIt = g_gxState.copyTextures.find(obj.data);
+      if (copyIt != g_gxState.copyTextures.end()) {
+        copyRef = &copyIt->second;
+      }
+    }
+    if (isPal) {
       const auto tlutIdx = static_cast<size_t>(obj.tlut);
       if (tlutIdx < g_gxState.loadedTluts.size()) {
         const auto& tlut = g_gxState.loadedTluts[tlutIdx];
@@ -892,7 +965,11 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     obj.mFormat = resolved_format_for_handle(handle);
-    textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration};
+    if (canMru && handle) {
+      s_genPinnedRefs.push_back(handle);
+      s_texMru[mruIdx] = TexMruEntry{obj.texObjId, obj.texDataVersion, palTlutId, palTlutVer, s_bindGeneration, s_frameCount, obj, handle};
+    }
+    textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration, palTlutId, palTlutVer};
   }
 }
 } // namespace aurora::gx

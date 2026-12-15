@@ -7,11 +7,14 @@
 #include <cstdlib>  // RL-NX: getenv/atoi for R2_PROFILE
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
 #include <switch.h>
 #include <sys/stat.h>
 #include <unistd.h>  // RL-NX: write/dup for the boot report (banner goes to the screen, not to stdout)
+#include <zlib.h>    // RL-NX (Stage133): crc32 for initial_cache.bin verification
+#include <zstd.h>    // RL-NX (Stage133): streaming zstd extraction of initial_cache.bin
 
 #include "hw/musyx_dsp.h"  // rt::audio::init (the MusyX/DSP interface this file provides)
 #include "log_switch.h"  // melee_nx_log_capture_stdio: stdout/stderr -> logs/log.txt on the SD card
@@ -91,7 +94,7 @@ static constexpr const char kDefaultSettingsCfg[] =
     "R2_INVERT_FLIGHT=0\n"
     "R2_RUMBLE=1\n"
     "R2_GAME_LOG=0\n"
-    "R2_FM_RO_ALIAS=0\n"
+    "R2_FM_RO_ALIAS=1\n"
     "R2_FM_DIRTY_FILL=0\n"
     "R2_VM_CHECK=1\n"
 #ifdef RL_NX_FASTMEM_PROBE
@@ -101,7 +104,7 @@ static constexpr const char kDefaultSettingsCfg[] =
 #endif
     "R2_STALL_TRACE=0\n"
     "R2_BRIDGE_TIMING=0\n"
-    "R2_FM_VM_ALIAS=0\n"
+    "R2_FM_VM_ALIAS=1\n"
     "R2_VTX_LAYOUT_CACHE=1\n"
     "R2_TEX_JOBS=1\n"
     "R2_NATIVE_GX=1\n"
@@ -202,6 +205,153 @@ extern "C" __attribute__((noreturn)) void kartpad_exit_to_loader(void);
 extern "C" void rlUpdaterSetNroPath(const char* path);  // RL-NX (2026-11-27): updater_switch.cpp
 extern "C" void rlUpdaterApplyPending(void);
 
+// RL-NX (Stage133): One-time boot auto-extractor for single-file zstd-compressed initial_cache.bin.
+// Extracts initial_dksh_cache.bin and initial_pipeline_cache.db into cache/seed/ atomically on first launch
+// (or whenever packId changes), verified via CRC-32. Existing loose root files still work as fallback.
+namespace {
+#pragma pack(push, 1)
+struct RlCacheBundleHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t packId;
+    uint64_t dkshUncomp;
+    uint64_t dkshComp;
+    uint32_t dkshCrc;
+    uint64_t pipeUncomp;
+    uint64_t pipeComp;
+    uint32_t pipeCrc;
+};
+#pragma pack(pop)
+static_assert(sizeof(RlCacheBundleHeader) == 64, "RlCacheBundleHeader size");
+
+bool fileExistsNonEmpty(const char* path) {
+    struct stat st{};
+    return stat(path, &st) == 0 && st.st_size > 0;
+}
+
+bool extractZstdPayload(FILE* in, uint64_t compSize, uint64_t expectedUncomp, uint32_t expectedCrc,
+                        const char* dstPath) {
+    if (compSize == 0 || expectedUncomp == 0) return true;
+    std::string tmpPath = std::string(dstPath) + ".tmp";
+    FILE* out = fopen(tmpPath.c_str(), "wb");
+    if (!out) return false;
+
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (!dstream) {
+        fclose(out);
+        remove(tmpPath.c_str());
+        return false;
+    }
+    ZSTD_initDStream(dstream);
+
+    constexpr size_t kBufSize = 131072;
+    std::vector<uint8_t> inBuf(kBufSize);
+    std::vector<uint8_t> outBuf(kBufSize);
+    uint64_t rem = compSize;
+    uint64_t written = 0;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    bool ok = true;
+
+    while (rem > 0 && ok) {
+        size_t toRead = rem < kBufSize ? static_cast<size_t>(rem) : kBufSize;
+        size_t got = fread(inBuf.data(), 1, toRead, in);
+        if (got != toRead) {
+            ok = false;
+            break;
+        }
+        rem -= got;
+        ZSTD_inBuffer zin{inBuf.data(), got, 0};
+        while (zin.pos < zin.size) {
+            ZSTD_outBuffer zout{outBuf.data(), outBuf.size(), 0};
+            size_t ret = ZSTD_decompressStream(dstream, &zout, &zin);
+            if (ZSTD_isError(ret)) {
+                ok = false;
+                break;
+            }
+            if (zout.pos > 0) {
+                if (fwrite(outBuf.data(), 1, zout.pos, out) != zout.pos) {
+                    ok = false;
+                    break;
+                }
+                crc = crc32(crc, outBuf.data(), static_cast<uInt>(zout.pos));
+                written += zout.pos;
+            }
+        }
+    }
+
+    ZSTD_freeDStream(dstream);
+    fclose(out);
+
+    if (!ok || written != expectedUncomp || static_cast<uint32_t>(crc) != expectedCrc) {
+        printf("[seed] extract failed for %s (ok=%d wrote=%llu/%llu crc=%08x/%08x)\n",
+               dstPath, ok ? 1 : 0, (unsigned long long)written, (unsigned long long)expectedUncomp,
+               static_cast<uint32_t>(crc), expectedCrc);
+        remove(tmpPath.c_str());
+        return false;
+    }
+    remove(dstPath);
+    if (rename(tmpPath.c_str(), dstPath) != 0) {
+        remove(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+void extractInitialCacheBundle() {
+    const char* bundlePath = RL_SD_ROOT "/initial_cache.bin";
+    FILE* f = fopen(bundlePath, "rb");
+    if (!f) return;
+
+    RlCacheBundleHeader hdr{};
+    if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        memcmp(hdr.magic, "RLCACHE1", 8) != 0 || hdr.version != 1 || hdr.flags != 1) {
+        printf("[seed] %s: invalid header, ignoring\n", bundlePath);
+        fclose(f);
+        return;
+    }
+
+    mkdir(RL_SD_ROOT "/cache/seed", 0777);
+    const char* stampPath = RL_SD_ROOT "/cache/.seed_id";
+    const char* dkshOut = RL_SD_ROOT "/cache/seed/initial_dksh_cache.bin";
+    const char* pipeOut = RL_SD_ROOT "/cache/seed/initial_pipeline_cache.db";
+
+    char expectedStamp[32];
+    snprintf(expectedStamp, sizeof(expectedStamp), "%016llx", (unsigned long long)hdr.packId);
+    if (FILE* sf = fopen(stampPath, "rb")) {
+        char haveStamp[32]{};
+        size_t n = fread(haveStamp, 1, sizeof(haveStamp) - 1, sf);
+        fclose(sf);
+        while (n > 0 && (haveStamp[n - 1] == '\n' || haveStamp[n - 1] == '\r' || haveStamp[n - 1] == ' '))
+            haveStamp[--n] = '\0';
+        const bool dkshOk = (hdr.dkshUncomp == 0) || fileExistsNonEmpty(dkshOut);
+        const bool pipeOk = (hdr.pipeUncomp == 0) || fileExistsNonEmpty(pipeOut);
+        if (strcmp(haveStamp, expectedStamp) == 0 && dkshOk && pipeOk) {
+            printf("[seed] initial_cache.bin (id=%s) already extracted\n", expectedStamp);
+            fclose(f);
+            return;
+        }
+    }
+
+    printf("[seed] extracting initial_cache.bin (id=%s, dksh=%llu->%llu, pipe=%llu->%llu)...\n",
+           expectedStamp, (unsigned long long)hdr.dkshComp, (unsigned long long)hdr.dkshUncomp,
+           (unsigned long long)hdr.pipeComp, (unsigned long long)hdr.pipeUncomp);
+    const bool ok1 = extractZstdPayload(f, hdr.dkshComp, hdr.dkshUncomp, hdr.dkshCrc, dkshOut);
+    const bool ok2 = ok1 && extractZstdPayload(f, hdr.pipeComp, hdr.pipeUncomp, hdr.pipeCrc, pipeOut);
+    fclose(f);
+
+    if (ok1 && ok2) {
+        if (FILE* sf = fopen(stampPath, "wb")) {
+            fprintf(sf, "%s\n", expectedStamp);
+            fclose(sf);
+        }
+        printf("[seed] extraction complete -> %s/cache/seed/\n", RL_SD_ROOT);
+    } else {
+        printf("[seed] extraction failed; falling back to existing cache files\n");
+    }
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     // RL-NX (2026-11-27): no text console any more. It showed a boot report for a moment before the renderer took the
     // screen (a flash on every start) and was where "no disc image" was said. The first thing on screen is now the
@@ -226,6 +376,9 @@ int main(int argc, char** argv) {
     }
     else
         printf("warning: no log file at %s\n", RL_LOG_PATH);
+
+    // RL-NX (Stage133): Extract single-file initial_cache.bin into cache/seed/ once before GFX init.
+    extractInitialCacheBundle();
 
     // Title takeover: applet mode has too little memory for the 256 MiB guest arena.
     const AppletType applet = appletGetAppletType();

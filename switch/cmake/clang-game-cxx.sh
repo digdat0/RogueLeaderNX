@@ -27,6 +27,14 @@ done
 # Clang is a Windows binary, so this is a Windows path even when CMake runs under devkitPro's msys2
 # (where DEVKITPRO is /opt/devkitpro). Override with RL_NX_SYSROOT for a non-default install.
 SYS="${RL_NX_SYSROOT:-C:/devkitPro/devkitA64/aarch64-none-elf/include}"
+# RL-NX (Stage130): Optional Clang Sample-PGO from real Switch hardware profiles (RL_NX_SAMPLE_PGO=<path.prof>).
+PGO_FLAGS=""
+if [ -n "${RL_NX_SAMPLE_PGO:-}" ] && [ -f "$RL_NX_SAMPLE_PGO" ]; then
+  exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything \
+    -fprofile-sample-use="$RL_NX_SAMPLE_PGO" -fdebug-info-for-profiling \
+    -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
+    "$@"
+fi
 exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything \
   -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
   "$@"

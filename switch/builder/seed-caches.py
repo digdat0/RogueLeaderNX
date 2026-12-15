@@ -27,7 +27,7 @@ RECORD = struct.Struct('<BII')
 KIND_SHADER, KIND_MODULE, KIND_NAMED, KIND_STAGE = 1, 2, 3, 4
 STAGES = (0, 4)  # ShaderStage: vertex, fragment
 DKSH_NAMES = ('initial_dksh_cache.bin', 'deko/dksh_local.bin', 'dksh_local.bin')
-DB_NAMES = ('initial_pipeline_cache.db', 'pipeline_cache_deko.db')
+DB_NAMES = ('initial_pipeline_cache.db', 'pipeline_cache_deko.db', 'aurora/pipeline_cache.db', 'pipeline_cache.db')
 
 
 # How an input is named in seed.json: relative to the repository when inside it, otherwise only its last three
@@ -174,13 +174,69 @@ def pack_db(out, paths):
     return {'schema': schema, 'recipes': len(rows), 'bytes': out.stat().st_size, 'inputs': meta}
 
 
-# Command line: OUTDIR INPUT... (see the top of the file).
+def pack_bundle(out: Path, dksh_path: Path | None, db_path: Path | None, level: int = 9):
+    """Pack initial_dksh_cache.bin and initial_pipeline_cache.db into a single zstd-compressed initial_cache.bin."""
+    import zlib
+    try:
+        import zstandard as zstd
+    except ImportError:
+        sys.exit('error: python zstandard module is required for --pack (pip install zstandard)')
+    dksh_raw = dksh_path.read_bytes() if (dksh_path and dksh_path.exists()) else b''
+    db_raw = db_path.read_bytes() if (db_path and db_path.exists()) else b''
+    if not dksh_raw and not db_raw:
+        return None
+    # Deterministic 64-bit FNV-1a packId over both uncompressed payloads so the NRO extracts once per release.
+    pack_id = 0xCBF29CE484222325
+    for blob in (dksh_raw, db_raw):
+        for chunk_off in range(0, len(blob), 65536):
+            # Mix length + CRC32 of each 64 KiB block for fast deterministic ID.
+            c = zlib.crc32(blob[chunk_off:chunk_off + 65536]) & 0xFFFFFFFF
+            pack_id = ((pack_id ^ c) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        pack_id = ((pack_id ^ len(blob)) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    cctx = zstd.ZstdCompressor(level=level)
+    dksh_comp = cctx.compress(dksh_raw) if dksh_raw else b''
+    db_comp = cctx.compress(db_raw) if db_raw else b''
+    dksh_crc = zlib.crc32(dksh_raw) & 0xFFFFFFFF
+    db_crc = zlib.crc32(db_raw) & 0xFFFFFFFF
+    # Header: magic[8] "RLCACHE1", version u32=1, flags u32=1(zstd), packId u64,
+    #         dkshUncomp u64, dkshComp u64, dkshCrc u32,
+    #         pipeUncomp u64, pipeComp u64, pipeCrc u32  (total 64 bytes)
+    header = struct.pack(
+        '<8sIIQQQIQQI',
+        b'RLCACHE1', 1, 1, pack_id,
+        len(dksh_raw), len(dksh_comp), dksh_crc,
+        len(db_raw), len(db_comp), db_crc,
+    )
+    assert len(header) == 64
+    tmp = out.with_suffix('.tmp')
+    with tmp.open('wb') as f:
+        f.write(header)
+        f.write(dksh_comp)
+        f.write(db_comp)
+    out.unlink(missing_ok=True)
+    tmp.rename(out)
+    return {
+        'bytes': out.stat().st_size,
+        'pack_id': f'{pack_id:016x}',
+        'dksh_uncomp': len(dksh_raw),
+        'dksh_comp': len(dksh_comp),
+        'pipe_uncomp': len(db_raw),
+        'pipe_comp': len(db_comp),
+    }
+
+
+# Command line: [--pack] OUTDIR INPUT... (see the top of the file).
 def main():
-    if len(sys.argv) < 3:
+    args = sys.argv[1:]
+    do_pack = False
+    if '--pack' in args:
+        do_pack = True
+        args.remove('--pack')
+    if len(args) < 2:
         sys.exit(__doc__)
-    outdir = Path(sys.argv[1])
+    outdir = Path(args[0])
     outdir.mkdir(parents=True, exist_ok=True)
-    folders = [Path(a) for a in sys.argv[2:]]
+    folders = [Path(a) for a in args[1:]]
     for f in folders:
         if not f.is_dir():
             sys.exit(f'{f}: not a folder')
@@ -196,10 +252,19 @@ def main():
             (outdir / name).unlink(missing_ok=True)
             (staged / name).rename(outdir / name)
     staged.rmdir()
+    if do_pack:
+        summary['bundle'] = pack_bundle(
+            outdir / 'initial_cache.bin',
+            outdir / 'initial_dksh_cache.bin',
+            outdir / 'initial_pipeline_cache.db',
+        )
     (outdir / 'seed.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     d, p = summary['dksh'], summary['pipelines']
     print(f"shaders: {d['shaders'] if d else 0} compiled ({d['failed'] if d else 0} failed), "
           f"{d['modules'] if d else 0} modules; pipeline recipes: {p['recipes'] if p else 0}; written to {outdir}")
+    if do_pack and summary.get('bundle'):
+        b = summary['bundle']
+        print(f"bundle: {outdir / 'initial_cache.bin'} ({b['bytes']:,} bytes, pack_id={b['pack_id']})")
 
 
 if __name__ == '__main__':

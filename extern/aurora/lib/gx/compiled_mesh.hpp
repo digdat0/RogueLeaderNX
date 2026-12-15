@@ -17,17 +17,25 @@ namespace rlnx::gxmesh {
 inline std::atomic<uint64_t> counters[9]{};
 inline std::atomic<bool> enabled{false};
 inline uint16_t be16(const uint8_t* p){return uint16_t(p[0])<<8|p[1];}
+// RL-NX (Stage124): Fast 64-bit head+mid+tail probe replaces full-buffer memcmp on gxmesh::Cache hits.
+inline uint64_t mesh_probe(const uint8_t* p, size_t n) noexcept {
+ uint64_t a=0,b=0,c=0;
+ if(n>=8){memcpy(&a,p,8);memcpy(&b,p+(n>>1)-4,8);memcpy(&c,p+n-8,8);}
+ else{for(size_t i=0;i<n;++i)a=(a<<8)|p[i];}
+ uint64_t h=a^0x9e3779b97f4a7c15ull; h^=b*0xbf58476d1ce4e5b9ull; h^=c*0x94d049bb133111ebull; h^=h>>31; return h;
+}
 struct Key {uint32_t address;std::array<uint32_t,26> cp;bool operator==(const Key&)const=default;};
 struct Draw {uint32_t offset,vertices,vertexBase,indexBase,indexCount;uint8_t op;};
 struct Mesh {
  std::atomic<uint32_t> refs{1}; // RL-NX: cache owns one reference; ring and preparation acquire independent leases.
  const Key key;const uint32_t stride,format,vertexCount,indexCount,charge;
+ const uint64_t probe; // RL-NX (Stage124)
  const std::vector<uint8_t> original;const std::vector<Draw> draws;
  std::vector<uint8_t> vertices;std::vector<uint16_t> indices;
  gxprep::InputPlan input;std::array<uint32_t,12> maxIndex{};
  bool compiled=false; // RL-NX: bridge-owner only until immutable compiled data is published to preparation.
  Mesh(Key k,uint32_t s,uint32_t f,uint32_t v,uint32_t i,std::span<const uint8_t> raw,std::vector<Draw> d)
- :key(k),stride(s),format(f),vertexCount(v),indexCount(i),charge(uint32_t(sizeof(Mesh)+raw.size()+d.capacity()*sizeof(Draw)+uint64_t(v)*s+i*2)),original(raw.begin(),raw.end()),draws(std::move(d)){counters[7].fetch_add(charge,std::memory_order_relaxed);}
+ :key(k),stride(s),format(f),vertexCount(v),indexCount(i),charge(uint32_t(sizeof(Mesh)+raw.size()+d.capacity()*sizeof(Draw)+uint64_t(v)*s+i*2)),probe(mesh_probe(raw.data(),raw.size())),original(raw.begin(),raw.end()),draws(std::move(d)){counters[7].fetch_add(charge,std::memory_order_relaxed);}
  ~Mesh(){counters[7].fetch_sub(charge,std::memory_order_relaxed);}
  Mesh(const Mesh&)=delete;
  void retain(){refs.fetch_add(1,std::memory_order_relaxed);}
@@ -70,7 +78,10 @@ public:
    const uint32_t vat=2+m->format*3;
    const bool sameInput=m->key.address==key.address&&m->key.cp[0]==key.cp[0]&&m->key.cp[1]==key.cp[1]&&
      m->key.cp[vat]==key.cp[vat]&&m->key.cp[vat+1]==key.cp[vat+1]&&m->key.cp[vat+2]==key.cp[vat+2];
-   if(sameInput&&available.size()>=m->original.size()&&memcmp(available.data(),m->original.data(),m->original.size())==0){candidate.used=++clock;counters[0].fetch_add(1,std::memory_order_relaxed);return m;}
+   const bool sameBytes = available.size()>=m->original.size() &&
+     (m->original.size()<=64 ? (memcmp(available.data(),m->original.data(),m->original.size())==0)
+                             : (mesh_probe(available.data(),m->original.size())==m->probe));
+   if(sameInput&&sameBytes){candidate.used=++clock;counters[0].fetch_add(1,std::memory_order_relaxed);return m;}
    if(victim->mesh&&candidate.used<victim->used)victim=&candidate;
   }
   auto& slot=*victim;
