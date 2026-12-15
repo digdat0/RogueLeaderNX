@@ -8,11 +8,11 @@ recompilation of the game.
 
 This repo and NRO do not include any Nintendo assets. You need your own legally obtained copy of Star Wars Rogue Squadron II: Rogue Leader, dumped to an .iso file or compressed to an .rvz file with Dolphin. We do not condone piracy and will not respond to requests for game image files!
 
-> Status: **v0.2.0** — playable on retail Switch hardware in handheld mode at 720p. Significant CPU,
-> fastmem, GX mesh caching, and shader pre-baking improvements over v0.1.0, plus a fix for level-load
-> hangs. Menus and lighter missions run at or near 60 fps; heavy ground battles (e.g. Hoth) are still
-> being optimized toward steady 60 fps. Installing the release shader cache zip eliminates most first-run
-> shader compile stutter.
+> Status: **v0.2.3** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
+> Major CPU, fastmem, GX mesh caching, multi-core, lock-free allocator, and deko3d optimizations over
+> earlier releases, plus fixes for level-load and quit-level hangs. Menus and medium missions run at
+> 55–60 fps; heavy ground battles (e.g. Hoth) run at 40–50 fps and are being optimized toward a steady
+> 60 fps. Placing `initial_cache.bin` next to the NRO eliminates most first-run shader compile stutter.
 ## What you need
 
 - A Nintendo Switch running custom firmware with the Homebrew Menu (hbmenu).
@@ -23,24 +23,22 @@ This repo and NRO do not include any Nintendo assets. You need your own legally 
 
 ## Installing
 
-1. Download **`RogueLeader-NX.nro`** and **`RogueLeader-NX-v0.2.0-shaders.zip`** from the [Releases](https://github.com/digdat0/RogueLeaderNX/releases) page.
-2. Copy `RogueLeader-NX.nro`, your legally dumped disc image, and the extracted contents of `RogueLeader-NX-v0.2.0-shaders.zip` into the same folder on your SD card:
+1. Download **`RogueLeader-NX.nro`** and **`initial_cache.bin`** from the [Releases](https://github.com/digdat0/RogueLeaderNX/releases) page.
+2. Copy `RogueLeader-NX.nro`, `initial_cache.bin`, and your legally dumped disc image into the same folder on your SD card:
 
 ```
 sdmc:/switch/RogueLeader-NX/RogueLeader-NX.nro
+sdmc:/switch/RogueLeader-NX/initial_cache.bin                 (pre-compiled shader + pipeline cache seed)
 sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one image only)
-sdmc:/switch/RogueLeader-NX/initial_dksh_cache.bin            (from shaders zip — 4,532 pre-compiled shaders)
-sdmc:/switch/RogueLeader-NX/initial_pipeline_cache.db         (from shaders zip — 3,468 pre-seeded pipelines)
-sdmc:/switch/RogueLeader-NX/config/settings.cfg               (from shaders zip — or auto-created on first boot)
 ```
 
 3. Start **RogueLeader-NX** from the Homebrew Menu under **title takeover** (hold **R** while launching any game).
 
-### First launch & upgrading from v0.1.0
+### First launch & upgrading
 
-- **Optimized settings (automatic on fresh install):** If `config/settings.cfg` does not exist yet, v0.2.0 automatically extracts its verified optimized settings on first boot.
-- **Upgrading from v0.1.0:** Replace your old `config/settings.cfg` with the one from the zip (or delete `config/settings.cfg` so v0.2.0 generates a fresh one). To pick up the full 4,532-shader seed cleanly, also delete any old `cache/deko/dksh_local.bin` and `cache/aurora/pipeline_cache.db` before launching.
-- **Pre-compiled shader cache:** Placing `initial_dksh_cache.bin` and `initial_pipeline_cache.db` next to `RogueLeader-NX.nro` pre-loads **4,532 compiled Maxwell shaders** (~350 ms) and **3,468 pipelines** on startup, eliminating almost all in-mission shader compilation stutter. The game creates its other folders itself:
+- **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
+- **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
+- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so v0.2.3 generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
 
 | Folder | What is in it |
 |---|---|
