@@ -449,9 +449,11 @@ void bind_stage(Stage &s, DkStage stage) {
       texBatchCount = 0;
     }
   };
-  // RL-NX (Stage129): When G0 & G2 are unchanged and all remaining slots are G0 storage / G2 samplers,
-  // iterate only the leading dynamicSlotCount (Immediates/Uniform) slots.
+  // RL-NX (Stage129/135): When G0 & G2 are unchanged and all remaining slots are G0 storage / G2 samplers,
+  // iterate only the leading dynamicSlotCount (Immediates/Uniform) slots; early-out when 0.
   const size_t slotEnd = (skipG0 && skipG2 && s.onlyG0G2Static) ? s.dynamicSlotCount : s.slots.size();
+  if (sameStage && slotEnd == 0) [[likely]]
+    return;
   for (size_t si = 0; si < slotEnd; ++si) {
     auto &slot = s.slots[si];
     if (slot.kind == SlotBinding::Kind::Immediates) {

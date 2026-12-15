@@ -428,9 +428,20 @@ uint32_t view_slot(View* v) {
 }
 
 // The combined image + sampler handle a shader binds.
+// RL-NX (Stage135): Cache sampler descriptor slot on Samp (validated against sampler_eviction_epoch).
 DkResHandle texture_handle(View* v, Samp* s) {
     const uint32_t image = view_slot(v);
-    const uint32_t sampler = s ? swdk::sampler_slot(s->sampler, s->key) : uint32_t(swdk::kSamplerNearestClamp);
+    uint32_t sampler = uint32_t(swdk::kSamplerNearestClamp);
+    if (s) {
+        const uint64_t ep = swdk::sampler_eviction_epoch();
+        if (s->cachedSlot != UINT32_MAX && s->cachedEpoch == ep) [[likely]] {
+            sampler = s->cachedSlot;
+        } else {
+            sampler = swdk::sampler_slot(s->sampler, s->key);
+            s->cachedSlot = sampler;
+            s->cachedEpoch = ep;
+        }
+    }
     return dkMakeTextureHandle(image, sampler);
 }
 
@@ -464,11 +475,16 @@ using namespace aurora::gfx::dk;
 
 extern "C" {
 
-// Creation wrappers: call Dawn, then build the shadow under the API lock. Dawn may hand out an address it
+// Creation wrappers: call Dawn, then build the shadow outside the API lock. Dawn may hand out an address it
 // used before, so an existing map entry is replaced.
+// RL-NX (Stage135): Perform GPU image allocation (make_texture) outside kartpad_deko_object_mutex(),
+// matching Stage133's CreateBuffer optimization to eliminate R1/R2 svcArbitrateLock contention.
 WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescriptor const* descriptor) {
-    std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
-    WGPUTexture t = __real_wgpuDeviceCreateTexture(device, descriptor);
+    WGPUTexture t;
+    {
+        std::lock_guard<std::recursive_mutex> apiLock(kartpad_deko_object_mutex());
+        t = __real_wgpuDeviceCreateTexture(device, descriptor);
+    }
     if (t && descriptor && R.device) {
         Tex* shadow = make_texture(t, *descriptor);
         std::lock_guard<std::mutex> lock(g_mutex);

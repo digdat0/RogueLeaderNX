@@ -92,9 +92,99 @@ static void sample_caller(uintptr_t caller) {
   // neighbourhood full: drop the sample (the report is for the big callers, not all of them)
 }
 
+// ---- per-thread small-block tcache (RL-NX Stage135) -------------------------------------------------
+// Eliminates global dlmalloc Mutex (svcArbitrateLock) contention across R0/R1/R2/R5/Audio on small
+// allocations (<= 1024 B: std::deque, std::string, std::shared_ptr, absl::flat_hash_map, etc.).
+// Only an 8-byte pointer lives in .tbss; each thread's RlTcache struct is allocated lazily from dlmalloc.
+#define TCACHE_BINS 16
+#define TCACHE_MAX_BIN 32
+static const uint16_t kTcacheSizes[TCACHE_BINS] = {
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 384, 512, 768, 1024
+};
+struct RlTcache {
+  void* head[TCACHE_BINS];
+  uint16_t count[TCACHE_BINS];
+  uint32_t allocBatch;
+  uint32_t freeBatch;
+};
+static __thread struct RlTcache* t_tcache = NULL;
+
+static inline struct RlTcache* tcache_get(void) {
+  struct RlTcache* tc = t_tcache;
+  if (__builtin_expect(tc == NULL, 0)) {
+    tc = (struct RlTcache*)dlmalloc(sizeof(struct RlTcache));
+    if (tc != NULL) {
+      memset(tc, 0, sizeof(*tc));
+      t_tcache = tc;
+    }
+  }
+  return tc;
+}
+
+static inline int tcache_class_alloc(size_t n) {
+  if (n == 0 || n > 1024) return -1;
+  if (n <= 128) return (int)((n - 1) >> 4);
+  if (n <= 256) return 8 + (int)((n - 129) >> 5);
+  if (n <= 512) return 12 + (int)((n - 257) >> 7);
+  return 14 + (int)((n - 513) >> 8);
+}
+
+static inline int tcache_class_free(size_t u) {
+  if (u < 16 || u > 1040) return -1;
+  if (u < 144) return (int)((u >> 4) - 1);
+  if (u < 160) return 7;
+  if (u < 288) return 8 + (int)((u - 160) >> 5);
+  if (u < 384) return 11;
+  if (u < 512) return 12;
+  if (u < 768) return 13;
+  if (u < 1024) return 14;
+  return 15;
+}
+
+void* rl_tcache_alloc(size_t n) {
+  const int c = tcache_class_alloc(n);
+  if (c >= 0) {
+    struct RlTcache* tc = tcache_get();
+    if (__builtin_expect(tc != NULL, 1)) {
+      void* p = tc->head[c];
+      if (__builtin_expect(p != NULL, 1)) {
+        tc->head[c] = *(void**)p;
+        tc->count[c]--;
+        return p;
+      }
+    }
+    return dlmalloc(kTcacheSizes[c]);
+  }
+  return dlmalloc(n);
+}
+
+static inline void rl_tcache_free(void* p) {
+  if (__builtin_expect(p == NULL, 0)) return;
+  const size_t u = dlmalloc_usable_size(p);
+  const int c = tcache_class_free(u);
+  if (c >= 0) {
+    struct RlTcache* tc = tcache_get();
+    if (__builtin_expect(tc != NULL && tc->count[c] < TCACHE_MAX_BIN, 1)) {
+      *(void**)p = tc->head[c];
+      tc->head[c] = p;
+      tc->count[c]++;
+      return;
+    }
+  }
+  dlfree(p);
+}
+
 // Counts one allocation made for `caller` (also used by the operator new replacements).
 void rl_heap_note_alloc(uintptr_t caller) {
-  __atomic_fetch_add(&sMallocCalls, 1, __ATOMIC_RELAXED);
+  struct RlTcache* tc = t_tcache;
+  if (__builtin_expect(tc != NULL, 1)) {
+    if (++tc->allocBatch >= 64u) {
+      __atomic_fetch_add(&sMallocCalls, tc->allocBatch, __ATOMIC_RELAXED);
+      tc->allocBatch = 0;
+    }
+  } else {
+    __atomic_fetch_add(&sMallocCalls, 1, __ATOMIC_RELAXED);
+  }
   sample_caller(caller);
 }
 
@@ -264,21 +354,36 @@ void rl_heap_stats(struct RlHeapStats* out) {
 // Each allocating entry point counts the call, samples the caller, and offers the block to the leak finder.
 void* malloc(size_t n) {
   rl_heap_note_alloc(CALLER);
-  void* p = dlmalloc(n);
+  void* p = rl_tcache_alloc(n);
   rl_heap_track(p, n, CALLER);
   return p;
 }
 void free(void* p) {
   if (p != NULL) {
-    __atomic_fetch_add(&sFreeCalls, 1, __ATOMIC_RELAXED);
-    track_forget(p);
+    struct RlTcache* tc = t_tcache;
+    if (__builtin_expect(tc != NULL, 1)) {
+      if (++tc->freeBatch >= 64u) {
+        __atomic_fetch_add(&sFreeCalls, tc->freeBatch, __ATOMIC_RELAXED);
+        tc->freeBatch = 0;
+      }
+    } else {
+      __atomic_fetch_add(&sFreeCalls, 1, __ATOMIC_RELAXED);
+    }
+    if (__builtin_expect(rl_log_extra(), 0)) track_forget(p);
+    rl_tcache_free(p);
   }
-  dlfree(p);
 }
 void* calloc(size_t count, size_t size) {
   rl_heap_note_alloc(CALLER);
-  void* p = dlcalloc(count, size);
-  rl_heap_track(p, count * size, CALLER);
+  const size_t total = count * size;
+  void* p;
+  if (count != 0 && total / count == size && total <= 1024) {
+    p = rl_tcache_alloc(total);
+    if (p != NULL) memset(p, 0, total);
+  } else {
+    p = dlcalloc(count, size);
+  }
+  rl_heap_track(p, total, CALLER);
   return p;
 }
 // realloc may move the block: the old pointer is forgotten first, the result is offered again.
@@ -338,7 +443,7 @@ void malloc_stats(void) {}  // NO_MALLOC_STATS: the "[dk] heap" line reports ins
 void* _malloc_r(struct _reent* r, size_t n) {
   (void)r;
   rl_heap_note_alloc(CALLER);
-  void* p = dlmalloc(n);
+  void* p = rl_tcache_alloc(n);
   rl_heap_track(p, n, CALLER);
   return p;
 }
@@ -348,10 +453,7 @@ void _free_r(struct _reent* r, void* p) {
 }
 void* _calloc_r(struct _reent* r, size_t count, size_t size) {
   (void)r;
-  rl_heap_note_alloc(CALLER);
-  void* p = dlcalloc(count, size);
-  rl_heap_track(p, count * size, CALLER);
-  return p;
+  return calloc(count, size);
 }
 void* _realloc_r(struct _reent* r, void* p, size_t n) {
   (void)r;

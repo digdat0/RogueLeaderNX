@@ -917,6 +917,12 @@ struct PsPair {
 };
 __attribute__((always_inline)) inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
     if (((gqr >> 16) & 7) < 4) [[likely]] {
+        // RL-NX (Stage135): On Switch hardware fastmem, rd32F is already a 2-insn direct load for MEM1+LC+VM;
+        // skip the redundant inArenaN(addr, 8) branch and duplicate load sequence.
+#if defined(__SWITCH__) && defined(RL_NX_FASTMEM)
+        const double p0 = s2d(rd32F(M, addr));
+        return {p0, w ? 1.0 : s2d(rd32F(M, addr + 4))};
+#else
         if (inArenaN(addr, 8)) [[likely]] {  // one test for the pair
             const u8* q = arenaPtrM(M, addr);
             return {s2d(ld32be(q)), w ? 1.0 : s2d(ld32be(q + 4))};
@@ -924,6 +930,7 @@ __attribute__((always_inline)) inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool
         // RL-NX (Stage103): use hybrid fastmem rd32F so locked-cache & VM loads never hit rdSlow.
         const double p0 = s2d(rd32F(M, addr));
         return {p0, w ? 1.0 : s2d(rd32F(M, addr + 4))};
+#endif
     }
     double t[2];
     psqLoadQv(c, addr, w, gqr, t);
@@ -962,12 +969,17 @@ struct PsPairF {
 // through compact L1-resident psqLoadQF/psqStoreQF to stop 50-183 KB I-cache bloat in QPS terrain loops.
 __attribute__((always_inline)) inline PsPairF psqLdF(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
     if (__builtin_constant_p(gqr) && ((gqr >> 16) & 7) < 4) {
+#if defined(__SWITCH__) && defined(RL_NX_FASTMEM)
+        const float p0 = bflt(rd32F(M, addr));
+        return {p0, w ? 1.0f : bflt(rd32F(M, addr + 4))};
+#else
         if (inArenaN(addr, 8)) [[likely]] {
             const u8* q = arenaPtrM(M, addr);
             return {bflt(ld32be(q)), w ? 1.0f : bflt(ld32be(q + 4))};
         }
         const float p0 = bflt(rd32F(M, addr));
         return {p0, w ? 1.0f : bflt(rd32F(M, addr + 4))};
+#endif
     }
     return psqLoadQF(c, M, addr, w, gqr);
 }
@@ -1025,6 +1037,63 @@ inline u8* vmHitW(u32, u32) { return nullptr; }
 #ifndef RT_PRESERVE_MOST
 #define RT_PRESERVE_MOST
 #endif
+// RL-NX (Stage135): With hardware VM fastmem (R2_FM_VM_ALIAS=1 + R2_FM_RO_ALIAS=1), rd*F is a 2-insn
+// zero-branch direct load covering MEM1+LC+VM, and wr*F routes VM stores to out-of-line wr*Vm.
+// Forwarding rd*V/wr*V/psq*V to *F removes ~245 KiB of legacy software-TLB bloat from .text.hot.1
+// (shrinking f_7FD24EF4_reg 47K, f_7FD25E08 39.8K, f_7FCBE5F0_reg 27.8K, f_7FCC0A00_orig 25.5K into L1i).
+#if defined(__SWITCH__) && defined(RL_NX_FASTMEM)
+__attribute__((always_inline)) inline u32 rd8V(u8* M, u32 a) { return rd8F(M, a); }
+__attribute__((always_inline)) inline u32 rd16V(u8* M, u32 a) { return rd16F(M, a); }
+__attribute__((always_inline)) inline u32 rd32V(u8* M, u32 a) { return rd32F(M, a); }
+__attribute__((always_inline)) inline u64 rd64V(u8* M, u32 a) { return rd64F(M, a); }
+__attribute__((always_inline)) inline void wr8V(u8* M, u32 a, u32 v) { wr8F(M, a, v); }
+__attribute__((always_inline)) inline void wr16V(u8* M, u32 a, u32 v) { wr16F(M, a, v); }
+__attribute__((always_inline)) inline void wr32V(u8* M, u32 a, u32 v) { wr32F(M, a, v); }
+__attribute__((always_inline)) inline void wr64V(u8* M, u32 a, u64 v) { wr64F(M, a, v); }
+RT_PRESERVE_MOST inline void wr8PV(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) [[likely]] {
+        *d = u8(v);
+        g_gpCur = d + 1;
+        if (d + 1 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr8F(M, a, v);
+}
+RT_PRESERVE_MOST inline void wr16PV(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) [[likely]] {
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(d, &s, 2);
+        g_gpCur = d + 2;
+        if (d + 2 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr16F(M, a, v);
+}
+RT_PRESERVE_MOST inline void wr32PV(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) [[likely]] {
+        st32be(d, v);
+        g_gpCur = d + 4;
+        if (d + 4 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr32F(M, a, v);
+}
+[[clang::always_inline]] inline PsPair psqLdV(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+    return psqLd(c, M, addr, w, gqr);
+}
+[[clang::always_inline]] inline void psqStV(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, double f0, double f1) {
+    psqSt(c, M, addr, w, gqr, f0, f1);
+}
+[[clang::always_inline]] inline PsPairF psqLdFV(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+    return psqLdF(c, M, addr, w, gqr);
+}
+[[clang::always_inline]] inline void psqStFV(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
+    psqStF(c, M, addr, w, gqr, f0, f1);
+}
+#else
 // RL-NX (Stage117): preserve_most on VM accessors so RT_MINSIZE callers that outline rd32V/rd16V/wr*V
 // do not spill/reload caller-saved registers across calls (non-minsize callers still inline freely).
 RT_PRESERVE_MOST inline u32 rd8V(u8* M, u32 a) {
@@ -1141,6 +1210,7 @@ RT_PRESERVE_MOST inline void wr64V(u8* M, u32 a, u64 v) {
         }
     psqStF(c, M, addr, w, gqr, f0, f1);
 }
+#endif
 
 // --- system ---------------------------------------------------------------------------
 using GuestFn = void (*)(Ctx&);

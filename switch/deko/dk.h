@@ -135,6 +135,7 @@ void image_slot_free(uint32_t slot);
 // A sampler slot for this sampler (key: a hash of it), written now if new; slots are kept by key and
 // the least recently used one is reused when all are taken (kSamplerNearestClamp if none can be).
 uint32_t sampler_slot(const DkSampler& sampler, uint64_t key);
+uint64_t sampler_eviction_epoch(); // RL-NX (Stage135): Epoch bumped only on sampler eviction, for Samp::cachedSlot.
 struct DescriptorStats {
     uint64_t imageWrites = 0, samplerWrites = 0, samplerEvictions = 0;
     uint32_t imagesUsed = 0, samplersUsed = 0;

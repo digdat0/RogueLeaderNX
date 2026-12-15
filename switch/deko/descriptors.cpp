@@ -152,5 +152,6 @@ uint32_t sampler_slot(const DkSampler& sampler, uint64_t key) {
 }
 
 DescriptorStats descriptor_stats() { return g_stats; }
+uint64_t sampler_eviction_epoch() { return g_stats.samplerEvictions; } // RL-NX (Stage135)
 
 }  // namespace swdk

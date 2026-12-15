@@ -1738,7 +1738,8 @@ extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
     qm.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio |
                (R.zcull ? DkQueueFlags_EnableZcull : DkQueueFlags_DisableZcull);
     qm.commandMemorySize = kQueueCommandMemory;
-    qm.flushThreshold = qm.commandMemorySize / 8;
+    // RL-NX (Stage135): Raise flushThreshold from 1/8 (128 KiB) to 1/2 (512 KiB) to cut mid-frame nvIoctl2 submits.
+    qm.flushThreshold = qm.commandMemorySize / 2;
     dklog("creating the queue");
     log_flush();
     R.queue = dkQueueCreate(&qm);

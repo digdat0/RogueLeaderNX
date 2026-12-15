@@ -685,9 +685,68 @@ inline void execFast(const u8* p, size_t len) {
 void parseChunk(const u8* src, size_t n) {
     size_t pos = 0;
     const bool fastSink = !s_cmdLog && !s_log && s_sink != nullptr;
-    if (s_cmd.empty()) {
-        // RL-NX (Stage131): Single-switch decode + dispatch in parseChunk eliminates redundant op checks.
-        if (fastSink) [[likely]] {
+    // RL-NX (Stage135): Fix sticky s_cmd copy-and-erase when a command straddles a chunk boundary.
+    // Complete ONLY the one straddling command from `src` into `s_cmd`, dispatch it, clear `s_cmd`,
+    // and then fall through to the zero-copy single-switch `src` loop for the remainder of the chunk.
+    if (!s_cmd.empty()) {
+        size_t lead = 0;
+        while (lead < s_cmd.size() && s_cmd[lead] == 0x00) lead++;
+        if (lead) s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(lead));
+        if (!s_cmd.empty()) {
+            size_t len = cmdLengthFast(s_cmd.data(), s_cmd.size(), s_vtx);
+            if (!len) {
+                const size_t hdrNeed = std::min<size_t>(n, 16u);
+                s_cmd.insert(s_cmd.end(), src, src + hdrNeed);
+                src += hdrNeed;
+                n -= hdrNeed;
+                len = cmdLengthFast(s_cmd.data(), s_cmd.size(), s_vtx);
+            }
+            if (!len || len > s_cmd.size() + n) {
+                if (n) s_cmd.insert(s_cmd.end(), src, src + n);
+                return;
+            }
+            if (len > s_cmd.size()) {
+                const size_t take = len - s_cmd.size();
+                s_cmd.insert(s_cmd.end(), src, src + take);
+                src += take;
+                n -= take;
+            }
+            if (s_cmd.size() == len) {
+                execFast(s_cmd.data(), len);
+                s_cmd.clear();
+            } else {
+                size_t sp = 0;
+                while (sp < s_cmd.size()) {
+                    if (s_cmd[sp] == 0x00) { sp++; continue; }
+                    const size_t sl = cmdLengthFast(&s_cmd[sp], s_cmd.size() - sp, s_vtx);
+                    if (!sl || sp + sl > s_cmd.size()) break;
+                    execFast(&s_cmd[sp], sl);
+                    sp += sl;
+                }
+                if (sp == s_cmd.size()) {
+                    s_cmd.clear();
+                } else {
+                    if (sp) s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(sp));
+                    if (n) {
+                        s_cmd.insert(s_cmd.end(), src, src + n);
+                        size_t rp = 0;
+                        while (rp < s_cmd.size()) {
+                            if (s_cmd[rp] == 0x00) { rp++; continue; }
+                            const size_t rl = cmdLengthFast(&s_cmd[rp], s_cmd.size() - rp, s_vtx);
+                            if (!rl || rp + rl > s_cmd.size()) break;
+                            execFast(&s_cmd[rp], rl);
+                            rp += rl;
+                        }
+                        if (rp) s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(rp));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (!n) return;
+    // RL-NX (Stage131): Single-switch decode + dispatch in parseChunk eliminates redundant op checks.
+    if (fastSink) [[likely]] {
             while (pos < n) {
                 const u8 op = src[pos];
                 if (op == 0x00) { pos++; continue; }
@@ -773,17 +832,6 @@ void parseChunk(const u8* src, size_t n) {
             }
         }
         if (pos < n) s_cmd.assign(src + pos, src + n);
-    } else {
-        s_cmd.insert(s_cmd.end(), src, src + n);
-        while (pos < s_cmd.size()) {
-            if (s_cmd[pos] == 0x00) { pos++; continue; }
-            const size_t len = cmdLengthFast(&s_cmd[pos], s_cmd.size() - pos, s_vtx);
-            if (!len || pos + len > s_cmd.size()) break;
-            execFast(&s_cmd[pos], len);
-            pos += len;
-        }
-        if (pos) s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(pos));
-    }
 }
 
 // RL-NX (9.57): the GP thread's walker, on the game thread. It finds where each command ends (which needs the
@@ -1368,6 +1416,34 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             wrote = true;
         }
         if (wrote && (s_cpCr & (CR_OVFINT | CR_UNFINT))) cpUpdateIrq();
+    }
+    // RL-NX (Stage135): bulk MEM1 copy for unlinked Display List recording (!(s_cpCr & CR_LINK)).
+    // Replaces 36-112 per-32B burst32() calls per terrain strip with one NEON copy32xN, preserving MEM1 copy.
+    if (length >= 32 && !(s_cpCr & CR_LINK) && s_piEnd && s_piEnd >= s_piBase) {
+        while (length >= 32) {
+            const u32 wp = s_piWp & 0x03FFFFE0u;
+            if (wp > s_piEnd) break;
+            const u32 avail = (s_piEnd + 32u) - wp;
+            const u32 run = std::min(length & ~31u, avail);
+            if (run < 32) break;
+#if defined(__SWITCH__)
+            u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
+#else
+            u8* dst = physPtr(wp, run);
+#endif
+            if (!dst) break;
+            copy32xN(dst, bytes, run);
+            u32 nwp = wp + run;
+            u32 wrap = s_piWp & 0x20000000u;
+            if (nwp >= s_piEnd + 32u) {
+                nwp = s_piBase;
+                wrap ^= 0x20000000u;
+            }
+            s_piWp = nwp | wrap;
+            s_stats.bytes += run;
+            bytes += run;
+            length -= run;
+        }
     }
     while (length >= 32) {
         s_stats.bytes += 32;

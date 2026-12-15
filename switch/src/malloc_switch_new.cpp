@@ -8,7 +8,7 @@
 #include <new>
 
 extern "C" void rl_heap_note_alloc(std::uintptr_t caller);  // malloc_switch.c
-extern "C" void* dlmalloc(std::size_t n);                    // dlmalloc 2.8.6, built into malloc_switch.c
+extern "C" void* rl_tcache_alloc(std::size_t n);             // RL-NX (Stage135): lock-free per-thread small-block tcache
 extern "C" void rl_heap_track(void* p, std::size_t n, std::uintptr_t caller);  // malloc_switch.c leak finder
 
 namespace {
@@ -17,7 +17,7 @@ inline void* allocate(std::size_t n, std::uintptr_t caller) noexcept {
   if (n == 0) n = 1;  // operator new must return a unique pointer for 0 bytes
   rl_heap_note_alloc(caller);
   for (;;) {
-    if (void* p = dlmalloc(n)) {
+    if (void* p = rl_tcache_alloc(n)) {
       rl_heap_track(p, n, caller);  // offered to the leak finder like malloc's blocks
       return p;
     }

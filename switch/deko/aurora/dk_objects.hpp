@@ -61,6 +61,8 @@ struct Samp {
     WGPUSampler handle = nullptr;
     DkSampler sampler{};
     uint64_t key = 0;
+    uint32_t cachedSlot = UINT32_MAX;   // RL-NX (Stage135): O(1) cached descriptor slot (render worker)
+    uint64_t cachedEpoch = UINT64_MAX;  // RL-NX (Stage135): Validated against swdk::sampler_eviction_epoch()
 };
 
 struct BindGroup {

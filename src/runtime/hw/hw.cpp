@@ -336,10 +336,15 @@ struct DiAsyncReader {
         reqCv.notify_one();
     }
 
-    bool consume(u64 reqOff, u8* dst, u32 reqLen, bool& outOk) {
+    // RL-NX (Stage135): Non-blocking consume for onDi(); if the async SD read is still in flight on Core 0,
+    // return stillPending=true so Core 1 reschedules EV_DI (+0.5ms) instead of stalling in doneCv.wait().
+    bool tryConsume(u64 reqOff, u8* dst, u32 reqLen, bool& outOk, bool& stillPending) {
+        stillPending = false;
         std::unique_lock lk(mu);
-        // RL-NX (Stage123): Always wait for any in-flight worker read to finish before falling back to sync discRead().
-        if (pending) doneCv.wait(lk, [this] { return !pending; });
+        if (pending) {
+            stillPending = true;
+            return false;
+        }
         if (!ready || off != reqOff || len != reqLen) return false;
         outOk = ok;
         if (ok && reqLen) memcpy(dst, buf.data(), reqLen);
@@ -356,8 +361,14 @@ void onDi() {
         if (!dst) fatal("DVD read to bad address %08X len %X", s_diOp.mar, s_diOp.len);
         const u64 off = (s_diOp.cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
         bool readOk = false;
-        if (!s_diAsync.consume(off, dst, s_diOp.len, readOk))
+        bool stillPending = false;
+        if (!s_diAsync.tryConsume(off, dst, s_diOp.len, readOk, stillPending)) {
+            if (stillPending) {
+                schedule(EV_DI, tbNow() + kTbClock / 2000);  // +0.5 ms retry without blocking Core 1
+                return;
+            }
             readOk = discRead(off, dst, s_diOp.len);
+        }
         if (!readOk) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
         watchHost(s_diOp.mar, s_diOp.len, "DVD read");
         di[DIMAR] = s_diOp.mar + s_diOp.len;

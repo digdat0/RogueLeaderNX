@@ -2058,7 +2058,7 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
     }
     const u32 fmt = (image0 >> 20) & 0xF, w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
     const u32 bytes = textureBytes(fmt, w, h, levels);
-    if (!physPtr(addr, bytes)) return;
+    if (!physPtrFast(addr, bytes)) return;
     TexInfo& t = (fe.key == key && fe.ptr != nullptr) ? *fe.ptr : s_texInfo[key];
     if (!t.id) t.id = s_nextTexId++;
     // RL-NX (9.34): the content hash is cached, not retaken every frame. At level 1's frame rate (60-90 ms a
@@ -2179,6 +2179,8 @@ void prepareTextures() {
 #ifdef __SWITCH__
     BridgeWorkScope timing(BridgeWork::Texture);  // RL-NX: exclude texture preparation from its caller.
 #endif
+    // RL-NX (Stage135): Cache texdump::directory() once instead of calling it twice per dirty texture slot (0.17 ms/f).
+    static const bool s_texDumpOn = (texdump::directory() != nullptr);
     u8 mask = s_texDirtyMask;
     s_texDirtyMask = 0;
     while (mask) {
@@ -2202,9 +2204,9 @@ void prepareTextures() {
         const bool mips = (minFilter == 1 || minFilter == 2 || minFilter == 5 || minFilter == 6) && ((mode1 >> 8) & 0xFF) > 0;
         const u32 levels = mips ? ((mode1 >> 8) & 0xFF) / 16 + 1 : 1;
         const bool hasCopy = hasCopyDest(addr);
-        // RL-NX (Stage99B/117/121): if this slot already sent identical image/mips/levels/tlut this frame
+        // RL-NX (Stage99B/117/121/135): if this slot already sent identical image/mips/levels/tlut this frame
         // (and is not an EFB copy), skip — wrap/filter/LOD-bias changes in mode0/mode1 do not affect outTexture().
-        if (!hasCopy && !s_strictOn && !s_flatOn && !s_statsOn && !texdump::directory() &&
+        if (!hasCopy && !s_strictOn && !s_flatOn && !s_statsOn && !s_texDumpOn &&
             t.lastSentFrame == s_frames &&
             t.lastImage0 == image0 && t.lastImage3 == image3 && t.lastMips == mips && t.lastLevels == levels &&
             (!isPalette(fmt) || (t.lastSentTlutGen == s_tlutGen && t.lastTlutReg == tlutReg))) {
@@ -2276,7 +2278,7 @@ void prepareTextures() {
             buttonIconsNoteTexture(fmt, w, h, physPtr(addr, bytes0), bytes0);
         }
 #endif  // RL-NX:
-        if (texdump::directory() && !s_copyDests.count(addr)) {  // R2_TEX_DUMP (tex_dump.cpp)
+        if (s_texDumpOn && !s_copyDests.count(addr)) {  // R2_TEX_DUMP (tex_dump.cpp)
             const u8* all = physPtr(addr, textureBytes(fmt, w, h, 1));
             const u8* pal = nullptr;
             u32 entries = 0, palFmt = 0;
