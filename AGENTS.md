@@ -4,17 +4,19 @@ Updated 2026-12-19 for **Stage 146 development** on v0.2.4. This file governs pr
 
 **Goal — sustained 60 game frames per second in every mission.** Keep handheld 720p output, retail CPU 1020 MHz, GPU 460.8 MHz handheld profile and EMC 1331 MHz. Preserve game speed, graphics, menu videos, `BP 0x66`, audio and controls. Track display cadence separately from game updates.
 
-## Stage 146 hardware candidate
+## Stage 146 hardware results
 
 [Build 4865 prerelease](https://github.com/digdat0/RogueLeaderNX/releases/tag/stage146-4865) | [Local NRO](build-switch/tmp/stage146/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage146/RL-NX-stage146-console.elf). NRO 25,842,518 bytes, SHA-256 `1a125d6191b0f90505b860876d97ac7a62b0c8cdf8212d78d4cdb3c6d2646320`, ELF ID `e27e6cbe1abc9f244a4dd2526ba4602c7df96ce4`. Same initial_cache.bin as v0.2.4.
 
-Build **4865** keeps the 4846 sample PGO and section order, deko3d and FASTMEM with the probe off. [Technical handoff, measurements, priorities and rollback](60FPS-PLAN.md#stage-146-handoff-for-build-4865). Read it before acting on older sections. No 4865 hardware FPS claim.
+Build **4865** keeps the 4846 sample PGO and section order, deko3d and FASTMEM with the probe off. [Technical handoff, measurements, priorities and rollback](60FPS-PLAN.md#stage-146-handoff-for-build-4865). Read it before acting on older sections. 4865 is installed and verified on 192.168.4.24. [Deployment receipt](build-switch/tmp/stage146/deployment.json). The prior 4864 NRO is backed up locally in build-switch/tmp/pre-stage146 and on SD as RogueLeader-NX.4864.bak.
 
 Game has six rows ending in Update. Debug starts with PERF LOG then PROFILER. All timing, optimization and tape rows are on Debug. Preserve the existing R2_DEBUG_MENU gate and preferences. Use the current replay runner, which checks the selected action before pressing A on 4865+. The old shortcut could select Update.
 
-The two CPU changes avoid an equal matrix store and write the uniform header directly when a full hit is impossible. Host checks include test_stage146.py (menu and 100,000 randomized cases), test_stage138_replay.py (200,000 simulated uniform draws), the Stage 139–145 suites and the report parser. No live replay or 4865 hardware validation yet.
+The two CPU changes avoid an equal matrix store and write the uniform header directly when a full hit is impossible. Host checks include test_stage146.py (menu and 100,000 randomized cases), test_stage138_replay.py (200,000 simulated uniform draws), the Stage 139–145 suites and the report parser. The hardware run was manual. Automated replay remains unverified on hardware.
 
-4864 at stock clocks averaged 59.36 FPS on Death Star, 49.75 on Hoth and 47.40 on heavy Hoth. Use the archived log ending 125221/log-000001.txt. The later session has zero action windows. Next measure repeated mesh work and uniform/texture preparation. Keep the 4862 recovery and resource safeguards.
+**Start Stage 147 from 4865.** Stock handheld `LOGS 12192026-132328/log.txt` averaged 58.30 FPS on Death Star, 49.74 on Hoth and 47.69 on heavy Hoth. Matched heavy Hoth improved 0.26 ms versus 4864, with slower game CPU and faster FIFO. One flight cannot establish causality. No further 4865 flight required to start. See [results and next steps](60FPS-PLAN.md#4865-hardware-results).
+
+4864 at stock clocks averaged 59.36 FPS on Death Star, 49.75 on Hoth and 47.40 on heavy Hoth. Use the archived log ending 125221/log-000001.txt. Only the 125925 session has zero action windows. Next measure repeated mesh work and uniform/texture preparation. Keep the 4862 recovery and resource safeguards.
 
 ## Stage 145 workload measurements and automated replay
 
@@ -1803,4 +1805,4 @@ Names below: `S=0x7FDF5E60`, `C=u32[0x80096208]`, `G=u32[0x80095B60]`, `B=0x7FE0
 | **140 (12-18)** | Combined state and geometry jobs, direct vertex append, single-strip eligibility, in-place tile headers and restored object prefetch. | Default on, same saved preference. Hardware timing pending. |
 <!-- RL-NX: Stage77 terrain target audit retains function addresses only; user disc/emulator files were read without modification. -->
 
-- 2026-12-19 Stage 146 (4865). Simplified Game tab, moved performance rows and tape actions to Debug, guarded replay navigation and reduced redundant uniform stores. See the Stage 146 handoff in 60FPS-PLAN.md.
+- 2026-12-19 Stage 146 (4865). Simplified Game tab, moved performance rows and tape actions to Debug, guarded replay navigation and reduced redundant uniform stores. Installed and measured 4865. See the Stage 146 handoff in 60FPS-PLAN.md.

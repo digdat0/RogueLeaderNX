@@ -4,7 +4,25 @@ Stage 146 development retains the v0.2.4 Stage 137 performance baseline. [AGENTS
 
 ## Stage 146 handoff for build 4865
 
-Start here. This section supersedes earlier proposed sequencing and menu locations. Build 4865 is a hardware candidate. No hardware result yet. Use 4846 as the long-term baseline, 4862 as the last working comparison before the extra counters and 4864 as the immediate reference with identical sampling. Retain the 4846 sample profile and section order. See [build inputs](switch/profiles/4846/README.md).
+Start here. This section supersedes earlier proposed sequencing and menu locations. Build 4865 is installed, verified and measured. Use it as the working reference for Stage 147. Use 4846 as the long-term baseline, 4862 as the last working comparison before the extra counters and 4864 as the pre-146 reference with identical sampling. Retain the 4846 sample profile and section order. See [build inputs](switch/profiles/4846/README.md).
+
+### 4865 hardware results
+
+Use `E:/ROGUELEADER-NXLOGS/LOGS 12192026-132328/log.txt`. Stock handheld, PERF LOG on, profiler and GPU timing off. Death Star first, Hoth second. This was a live flight without a matched tape.
+
+| Action selection | 4864 FPS | 4865 FPS | 4865 frames | 4865 ms/frame |
+|---|---:|---:|---:|---:|
+| Death Star | 59.36 | 58.30 | 3,220 | 17.15 |
+| Hoth | 49.75 | 49.74 | 6,278 | 20.11 |
+| Hoth 2,600+ | 47.40 | 47.69 | 4,965 | 20.97 |
+| Hoth 3,200+ | 41.67 | 44.78 | 2,085 | 22.33 |
+| Hoth 3,600+ | 38.68 | 40.06 | 486 | 24.96 |
+
+Heavy Hoth needs about 4.30 ms per frame and the 3,600+ band needs 8.29 ms to reach 60. The latter had 12 windows averaging 3,917 draws versus 19 averaging 4,001 on 4864. Hoth frames over 33 ms fell from five to one. Death Star had three windows below 50 FPS versus zero. Keep explosions in regression coverage.
+
+At matched heavy loads 4865 won 17/29 groups versus 4864 (46.79 to 47.36 FPS, 0.26 ms faster). Game CPU rose 0.83 ms, FIFO fell 0.56 ms and render fell 0.18 ms. Sampled uniform time was essentially unchanged at 1.301 versus 1.295 microseconds per draw. Against 4862 the matched heavy mean improved 0.15 ms but only 12/31 groups improved. Death Star matched by GX cost 0.28 ms more versus 4864 and was flat versus 4862. Group membership changes with the reference. These results do not isolate the copy changes.
+
+**Decision.** Retain 4865. Begin 147 with the game-thread measurements and mesh work below. Confirm repeated inputs before caching. Keep the 4865 log for like-for-like comparison and report both raw and matched timings. No further baseline flight needed.
 
 ### What changed
 
@@ -57,7 +75,7 @@ These are path counts, not unique models. Stable tile count does not imply const
 From the repository root in PowerShell, replace the candidate path with the downloaded session.
 
 ```powershell
-$reference = 'E:/ROGUELEADER-NXLOGS/LOGS 12192026-125221/log-000001.txt'
+$reference = 'E:/ROGUELEADER-NXLOGS/LOGS 12192026-132328/log.txt'
 python switch/tools/benchmark145.py 'path/to/candidate/log.txt' --previous $reference
 python switch/tools/test_stage146.py
 python switch/tools/test_stage145.py
@@ -66,7 +84,7 @@ python switch/tools/test_stage138_replay.py
 python -m unittest discover -s switch/tools -p test_perf_report.py
 ```
 
-Do not compare a profile run to a normal run. Require action, stable configuration, at least 1,000 Aurora draws and matched craft. Compare shared groups of 500 GX and 200 Aurora draws at 2,600+ Aurora and GX-only groups when batching changes. Report the number of groups won and available. Retain the matching ELF and SHA-256 for each NRO. If a candidate regresses, restore the archived 4864 NRO from build-switch/tmp/stage145 and leave settings, logs and saves alone. For a source rollback of just the 4865 CPU edits, restore the unconditional matrix assignment and scratch header from the local pre-edit shader_info.cpp in build-switch/tmp/stage146. Do not revert the full Git change containing Stages 138–146.
+Do not compare a profile run to a normal run. Require action, stable configuration, at least 1,000 Aurora draws and matched craft. Compare shared groups of 500 GX and 200 Aurora draws at 2,600+ Aurora and GX-only groups when batching changes. Report the number of groups won and available. Retain the matching ELF and SHA-256 for each NRO. If a Stage 147 candidate regresses, restore the verified 4865 NRO from build-switch/tmp/stage146 and leave settings, logs and saves alone. For a source rollback of just the 4865 CPU edits, restore the unconditional matrix assignment and scratch header from the local pre-edit shader_info.cpp in build-switch/tmp/stage146. Do not revert the full Git change containing Stages 138–146.
 
 ## Stage 145 workload measurements and automated replay
 
