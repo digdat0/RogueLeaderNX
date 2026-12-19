@@ -68,14 +68,13 @@ game sees no controller input.
 | RUMBLE | controller vibration on or off (on by default) |
 | HD TEXTURES | uses the HD texture pack, if one is installed (below) |
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
-| UBO SPLIT | reuses unchanged material data (on) |
-| QUEUE FAST | reduces locking when submitting render work (on) |
-| QUEUE WAKE | signals the render worker when work arrives (on) |
-| RENDER CORE2 | requests CPU core 2 for the render worker (on) |
-| OPT PACK | enables faster geometry, texture and uniform handling (on) |
-| PERF LOG | records performance summaries for troubleshooting |
-| PROFILER, GPU TIMING, BRIDGE TIMING, 136 DETAIL, QUEUE TIMING | diagnostic tools, normally off |
 | UPDATE | looks for a newer release on GitHub and installs it |
+
+**Debug tab (build 4865 and later)**
+
+With `R2_DEBUG_MENU=1` in `config/settings.cfg`, press L/R or left/right to change tabs.
+PERF LOG and PROFILER are first. All performance controls and timing diagnostics live here.
+INPUT RECORD and INPUT REPLAY are last. The move preserves saved choices and defaults.
 
 Settings are remembered between runs. Delete `config/settings.cfg` to go back to the defaults.
 

@@ -40,6 +40,10 @@ inline void source_command() noexcept {
 }
 void source_commands(uint32_t); // RL-NX: Stage75 account original commands replaced by a mesh.
 void mesh(rlnx::gxmesh::Mesh*);
+#ifdef __SWITCH__
+// RL-NX (Stage139): one ordered snapshot job, never a borrowed FIFO pointer.
+void grid_strips(std::span<const uint8_t>,uint32_t rows,uint32_t vertices);
+#endif
 void scene_pass(const aurora::gx::scene::NativePassPayload* payload); // RL-NX (Stage87): takes ownership.
 // RL-NX (Stage89): Plain-POD Core 1 -> Core 0 Hoth pass bucket (no Dawn/Abseil headers in runtime).
 struct NativeHothTevStage {

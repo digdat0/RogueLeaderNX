@@ -1,6 +1,9 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../deko/stage136.h"
+#include "../deko/stage145.h"
+extern "C" uint64_t rlReplayProgress145();
+#include <algorithm>
 #endif
 // RL-NX: the PERF LOG reporter (PERF_HANDOFF 10.x, "Step 1: log everything"). Switched from the - menu's
 // PERF LOG row (on by default; boot.cfg R2_PERFLOG=0 starts it off).
@@ -263,6 +266,74 @@ bool g_envRead = false;
 RlPmCounters g_winStart, g_prevFrame;
 RlPmDkTotals g_dkStart, g_dkPrevFrame;
 uint64_t g_winStartNs = 0, g_frames = 0, g_gameSum = 0, g_gameMax = 0, g_presentSum = 0, g_presentMax = 0;
+// Reporter thread only. Nearest-rank quantiles, independent of the optional profiler.
+struct Window138 {
+    unsigned tape=0,firstPoll=0,lastPoll=0;
+    void replay(uint64_t progress) {
+        const unsigned id=unsigned(progress>>32);
+        if (!count) { tape=id; firstPoll=unsigned(progress); }
+        if (id!=tape) tape=0;
+        lastPoll=unsigned(progress);
+    }
+    void workload(double t) {
+        using namespace s145;
+        unsigned long long x[Count];
+        for (unsigned i=0;i<Count;++i)
+            x[i]=totals[i].exchange(0,std::memory_order_relaxed);
+        pc_log_line("[pm-145] t=%.1f draws=%llu arrays=%llu pipeline=%llu textures=%llu uniform=%llu command=%llu chains=%llu chain_ticks=%llu grids=%llu grid_ticks=%llu tape=%u first=%u last=%u",
+            t,x[Draws],x[Arrays],x[Pipeline],x[Textures],x[Uniform],x[Command],
+            x[Tiles],x[TileTicks],x[Grids],x[GridTicks],tape,tape?firstPoll:0,tape?lastPoll:0);
+        pc_log_line("[pm-geo] t=%.1f packets=%llu verts=%llu indices=%llu storage=%llu ubo=%llu reused=%llu sent=%llu candidate=%llu grid_v=%llu grid_i=%llu",
+            t,x[Frames],x[Vert],x[Index],x[Storage],x[Ubo],x[Reused],x[Sent],x[Candidate],x[GridVert],x[GridIndex]);
+    }
+    uint64_t ns[256]{}, active[256]{}, previous[s136::Events138]{};
+    unsigned count=0, over[5]{}, streak=0, longest=0;
+    void reset(bool first) {
+        count=0;
+        if (first) {
+            streak=0;
+            for (auto& a:s145::totals) a.exchange(0,std::memory_order_relaxed);
+        }
+        longest=0;
+        for (auto& n:over) n=0;
+        for (unsigned i=0;i<s136::Events138;++i)
+            previous[i]=s136::totals138[i].published.load(std::memory_order_relaxed);
+    }
+    void sample(uint64_t elapsed,uint64_t idle) {
+        if(count<256) {
+            ns[count]=elapsed;
+            active[count++]=elapsed>idle ? elapsed-idle : 0;
+        }
+        constexpr uint64_t limits[]={16666667,20000000,25000000,33400000,50000000};
+        for(unsigned i=0;i<5;++i) over[i]+=elapsed>limits[i];
+        streak=elapsed>limits[0] ? streak+1 : 0;
+        longest=std::max(longest,streak);
+    }
+    void report(double t) {
+        if(!count) return;
+        std::sort(ns,ns+count);
+        std::sort(active,active+count);
+        auto q=[&](unsigned p){return (count*p+99)/100-1;};
+        pc_log_line("[pm-pace] t=%.1f n=%u p50=%.3f p95=%.3f p99=%.3f max=%.3f nonidle50=%.3f nonidle99=%.3f over16=%u over20=%u over25=%u over33=%u over50=%u streak=%u",
+          t,count,ns[q(50)]/1e6,ns[q(95)]/1e6,ns[q(99)]/1e6,ns[count-1]/1e6,
+          active[q(50)]/1e6,active[q(99)]/1e6,over[0],over[1],over[2],over[3],over[4],longest);
+        unsigned long long v[s136::Events138];
+        for(unsigned i=0;i<s136::Events138;++i)
+            v[i]=s136::totals138[i].published.load(std::memory_order_relaxed)-previous[i];
+        pc_log_line("[pm-138] t=%.1f enabled=%d grid=%llu grid_fallback=%llu cull=%llu objects=%llu meshes=%llu indices=%llu prefix_bytes=%llu array_hits=%llu tex_skips=%llu packet_bytes=%llu grid_hits=%llu grid_new=%llu",
+          t,int(s136::on(s136::Stage138)),v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11]);
+        // Stage139. Rows queued and rows merged are separate pipeline stages.
+        pc_log_line("[pm-139] t=%.1f emit4=%llu emit6=%llu emit10=%llu emit18=%llu direct=%llu stride=%llu split=%llu single=%llu state=%llu layout=%llu runs=%llu queued=%llu bulk=%llu replay=%llu tile=%llu",
+          t,v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26]);
+        pc_log_line("[pm-140] t=%.1f draw=%llu grid=%llu mesh=%llu",
+          t,v[s136::FusedDraw],v[s136::FusedGrid],v[s136::FusedMesh]);
+        pc_log_line("[pm-141] t=%.1f chain=%llu small_draw=%llu small_grid=%llu blocks=%llu",
+          t,v[s136::ChainTiles],v[s136::PackedDraw],v[s136::PackedGrid],v[s136::PackedBlocks]);
+        pc_log_line("[pm-142] t=%.1f strip_x=%llu strip_z=%llu blended=%llu shadow_fast=%llu shadow_scalar=%llu bp_space=%llu halted_bytes=%llu unlinked_bytes=%llu",
+          t,v[s136::StripX],v[s136::StripZ],v[s136::Blended],v[s136::ShadowFast],v[s136::ShadowScalar],
+          v[s136::BpSpace],v[s136::Halted],v[s136::Unlinked]);
+    }
+} window138;
 uint64_t g_hist[4] = {};  // frames up to 16.7 ms, 33.3 ms, 50 ms, longer
 uint64_t g_hitches = 0, g_hitchesPrinted = 0, g_costTicks = 0, g_frameNo = 0;
 Handle g_thrHandle[kThreads];
@@ -376,6 +447,8 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
                 double(c.lcDmaBytes - s.lcDmaBytes) / 1024.0 / f,
                 msF(RLPM_GXSYNC), perF(c.timerCalls[RLPM_GXSYNC], s.timerCalls[RLPM_GXSYNC]),  // RL-NX (9.53)
                 double(armTicksToNs(g_costTicks)) / 1e3 / f, secs); // RL-NX: retain precise elapsed time.
+    window138.report(t);
+    window138.workload(t);
     s136::report(t,f);
     // RL-NX (audit 2026-11-27): the gxsync wait by cause: ms per game frame / calls per game frame. gpsync, gpall,
     // cpread, ring, bigcmd, menu and state add up to the gxsync= field of [pm]; fifo is the wait for Aurora's FIFO
@@ -559,6 +632,7 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
 void window_reset(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) {
     g_winStart = c;
     g_dkStart = d;
+    window138.reset(!g_winStartNs);
     g_winStartNs = nowNs;
     g_frames = g_gameSum = g_gameMax = g_presentSum = g_presentMax = 0;
     std::memset(g_hist, 0, sizeof g_hist);
@@ -588,6 +662,7 @@ extern "C" void rlnxGpuTimingSet(int on) {
 
 extern "C" void rlPmSetEnabled(int on) {
     if(!on) { uint64_t discard[4]; rl136heap(0,discard); }
+    s145::enabled.store(on!=0,std::memory_order_relaxed);
     g_on.store(on != 0, std::memory_order_relaxed);
     g_resetWant.store(true, std::memory_order_release);  // RL-NX (Stage 13): the reporter thread starts a fresh window
     pc_log_line("[pm] PERF LOG %s", on ? "on" : "off");
@@ -598,6 +673,7 @@ extern "C" int rlPmEnabled(void) {
         g_envRead = true;
         const char* e = getenv("R2_PERFLOG");
         if (e != nullptr && *e == '0') g_on.store(false, std::memory_order_relaxed);
+        s145::enabled.store(g_on.load(std::memory_order_relaxed),std::memory_order_relaxed);
     }
     return g_on.load(std::memory_order_relaxed) ? 1 : 0;
 }
@@ -610,7 +686,7 @@ extern "C" int rlPmEnabled(void) {
 // and logs a "[pm] reporter dropped N frames" line.
 namespace {
 struct FrameRec {
-    uint64_t gameNs, presentNs, nowNs, id136, flush136; unsigned phase;
+    uint64_t gameNs, presentNs, nowNs, id136, flush136, replay145; unsigned phase;
     RlPmCounters c;
 };
 constexpr unsigned kRing = 64;
@@ -642,6 +718,7 @@ void reporter_main() {
                    (unsigned long long)((r.gameNs+r.presentNs)/1000),s136::label(1u<<r.phase),elapsed(RLPM_IDLE),elapsed(RLPM_GXSYNC),
                    (unsigned long long)(armTicksToNs(r.flush136)/1000),(unsigned long long)(r.nowNs/1000));
             }
+            window138.replay(r.replay145);
             report_frame(r.gameNs, r.presentNs, r.nowNs, r.c);
             g_tail.store(++t, std::memory_order_release);
         }
@@ -670,6 +747,7 @@ extern "C" void rlPmFrame(uint64_t gameNs, uint64_t presentNs) {
         return;
     }
     FrameRec& r = g_ring[h % kRing];
+    r.replay145 = rlReplayProgress145();
     r.gameNs = gameNs;
     r.presentNs = presentNs;
     r.nowNs = armTicksToNs(armGetSystemTick());
@@ -714,6 +792,7 @@ void report_frame(uint64_t gameNs, uint64_t presentNs, uint64_t nowNs, const RlP
     if(s136::on(s136::Detail)) {
         s136::timelines();
     }
+    window138.sample(total,armTicksToNs(c.timerTicks[RLPM_IDLE]-g_prevFrame.timerTicks[RLPM_IDLE]));
     ++g_frames;
     g_gameSum += gameNs;
     g_presentSum += presentNs;

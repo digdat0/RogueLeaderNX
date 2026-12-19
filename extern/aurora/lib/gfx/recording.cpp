@@ -1,3 +1,7 @@
+
+#ifdef __SWITCH__
+#include "stage145.h"
+#endif
 #include "recording.hpp"
 
 #include "encoding.hpp"
@@ -794,6 +798,10 @@ RecordedFrame end_recording() {
   auto& frame = g_recorder.frame();
   frame.stats.drawCallCount = g_recorder.drawCallCount;
   frame.stats.mergedDrawCallCount = g_recorder.mergedDrawCallCount;
+
+#ifdef __SWITCH__
+  s145::traffic.publish(frame.verts.size(),frame.indices.size(),frame.storage.size(),frame.uniforms.size());
+#endif
   frame.stats.lastVertSize = frame.verts.size();
   frame.stats.lastUniformSize = frame.uniforms.size();
   frame.stats.lastIndexSize = frame.indices.size();
@@ -885,9 +893,9 @@ bool is_offscreen_cached(uint32_t width, uint32_t height, wgpu::TextureFormat co
 
 } // namespace testing
 
-void increment_merged_draw_count() noexcept {
+void increment_merged_draw_count(unsigned count) noexcept {
   if (g_recorder.active()) {
-    ++g_recorder.mergedDrawCallCount;
+    g_recorder.mergedDrawCallCount+=count;
   }
 }
 
@@ -1759,6 +1767,18 @@ Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
     return {};
   }
   return push(current_frame_packet().verts, data, length, alignment);
+}
+
+// RL-NX (Stage140): append_grid has checked room and committed its indices.
+// A grid always continues the previous vertex stream with no padding.
+uint8_t* append_grid_vertices(size_t length, Range& range) {
+  auto& target = current_frame_packet().verts;
+  const auto begin = target.size();
+  if (target.owned()) target.reserve_extra(length);
+  CHECK(begin <= target.capacity() && length <= target.capacity()-begin, "grid vertex overflow");
+  target.commit_written(length);
+  range = {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+  return target.data()+begin;
 }
 
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) {

@@ -345,15 +345,15 @@ bool vmCheckOn() {
     vmCheckLoad();
     return __atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED);
 }
-void vmCheckFrame() {
+static void checkTranslations(bool full) {
     vmCheckLoad();
-    if (!__atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED) || !s_sdr1) return;
-    s_vmCheckRuns++;
+    if (!s_sdr1 || (!full && !__atomic_load_n(&s_vmCheck, __ATOMIC_RELAXED))) return;
+    if (!full) ++s_vmCheckRuns;
     u8* const base = physPtr(0, 1);
     // RL-NX (Stage124): Rolling 512-slot sweep per vblank (full 8192-slot coverage every 16 frames = 0.27s; 16x cheaper).
     constexpr u32 kSlice = 512u;
-    const u32 start = u32((s_vmCheckRuns - 1) & 15u) * kSlice;
-    const u32 end = start + kSlice;
+    const u32 start = full ? 0 : u32((s_vmCheckRuns - 1) & 15u) * kSlice;
+    const u32 end = full ? 16u*kSlice : start + kSlice;
     for (u32 idx = start; idx < end; idx++) {
         u8* const r = g_vmRead[idx];
         u8* const wp = g_vmWrite[idx];
@@ -395,6 +395,28 @@ void vmCheckFrame() {
              (unsigned long long)s_vmCheckRuns);
         s_vmCheckLogged = s_vmCheckBad;
     }
+}
+
+void vmCheckFrame() { checkTranslations(false); }
+
+// RL-NX (Stage143): correlate stale translations and alias changes with
+// resource boundaries before parsing can obscure the initial failure.
+#if defined(RL_NX_FASTMEM)
+extern "C" void rlnx_fm_vm_ro_stats(unsigned*, unsigned*, unsigned*);
+extern "C" unsigned rlnx_fm_vm_ro_pending(unsigned*);
+#endif
+void vmResourceCheck(bool failed) {
+    unsigned mapped=0, changed=0, first=~0u, pending=0, live=~0u;
+#if defined(RL_NX_FASTMEM)
+    rlnx_fm_vm_ro_stats(&mapped,&changed,&first);
+    if (failed) pending=rlnx_fm_vm_ro_pending(&live);
+#endif
+    const u64 before=s_vmCheckBad;
+    checkTranslations(true);
+    logf("resource", "%s stale=%llu prior=%llu ro=%u changed=%u firstPage=%08X pending=%u livePage=%08X",
+         failed?"checksum failure":"shared data loaded",
+         (unsigned long long)(s_vmCheckBad-before),(unsigned long long)before,
+         mapped,changed,first,pending,live);
 }
 
 // R2_RWATCH=<addr>,<len> (hex, VM region): log guest reads of that range, by function (with

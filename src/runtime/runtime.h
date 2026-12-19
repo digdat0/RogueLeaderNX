@@ -52,6 +52,7 @@ bool vmFrameOn(); // RL-NX: architectural pager epilogue.
 void setVmFrame(bool on); // RL-NX: VM FRAME saved debug row.
 void setVmCheck(bool on);  // RL-NX (Stage 16h): VM CHECK - live VM translations checked against the page table (vm.cpp)
 bool vmCheckOn();
+void vmResourceCheck(bool failed); // Stage143, game thread only
 void vmCheckFrame();       // RL-NX (Stage 16h): game thread, once per vblank (vmCensusFrame)       // RL-NX (Stage 16c): game thread, once per vblank: applies a switch of the row (vm.cpp)
 constexpr u32 kMem1Size = 0x01800000;
 constexpr u32 kVmBase = 0x7E000000, kVmSize = 0x02000000;

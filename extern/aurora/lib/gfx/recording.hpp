@@ -24,7 +24,7 @@ webgpu::TextureWithSampler xfb_present_source();
 void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
 RecordedFrame end_recording();
 void shutdown_recording();
-void increment_merged_draw_count() noexcept;
+void increment_merged_draw_count(unsigned count=1) noexcept;
 #ifdef AURORA_GFX_DEKO3D
 // RL-NX (Stage133): Register a deduplicated DirectTexSet in the active recording FramePacket (returns 1-based ID).
 uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureView, 8>& views,
@@ -97,6 +97,7 @@ struct ConvRequest;
 void queue_palette_conv(tex_palette_conv::ConvRequest req);
 
 Range push_verts(const uint8_t* data, size_t length, size_t alignment);
+uint8_t* append_grid_vertices(size_t length, Range& range);
 template <typename T>
 Range push_verts(ArrayRef<T> data, size_t alignment) {
   return push_verts(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);

@@ -225,3 +225,7 @@ hle TerrainGrid1B8CHot
 abi TerrainGrid1B8CHot
 hle TerrainShadowFilterHot
 abi TerrainShadowFilterHot
+
+# RL-NX Stage139 guarded tile submission
+hle TerrainTile139
+abi TerrainTile139

@@ -1,6 +1,7 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../../../switch/deko/stage136.h"
+#include "../hw/grid_run.h"
 #endif
 // Renders the game's GX command stream with Aurora.
 //
@@ -3969,11 +3970,33 @@ bool onMesh(rlnx::gxmesh::Mesh* mesh){
         mesh->finish_compile();
     }
     screenSpace2D();fillScreen();
-    for(u32 i=0;i<mesh->input.count;++i){const auto& ref=mesh->input.refs[i];const auto stride=s_arrays[ref.array].stride?s_arrays[ref.array].stride:16;sendArray(ref.array,(mesh->maxIndex[i]+1)*stride+16);}
-    prepareTextures();
+    bool fast138=false;
+#ifdef __SWITCH__
+    fast138=s136::on(s136::Stage138);
+    if (fast138) s136::note138(s136::Mesh);
+#endif
+    for(u32 i=0;i<mesh->input.count;++i) {
+        const auto slot=mesh->input.refs[i].array;
+        const auto& array=s_arrays[slot];
+        const auto need=(mesh->maxIndex[i]+1)*(array.stride?array.stride:16)+16;
+        if(fast138 && array.sentSize>=need) {
+#ifdef __SWITCH__
+            s136::note138(s136::ArrayHit);
+#endif
+            continue;
+        }
+        sendArray(slot,need);
+    }
+    if(!fast138 || s_texLastFrame!=s_frames || s_texDirtyMask) prepareTextures();
+#ifdef __SWITCH__
+    else s136::note138(s136::TexSkip);
+#endif
     s_frameDraws+=u32(mesh->draws.size());rl_pm.draws+=mesh->draws.size();
     u32 commands=u32(mesh->draws.size()); // RL-NX: source draw count; NOPs are accounted below.
-    u32 payloadBytes=0;for(const auto& d:mesh->draws)payloadBytes+=3+d.vertices*mesh->stride;
+    // Mesh construction sums the original vertex counts, including each primitive header.
+    u32 payloadBytes=0;
+    if(fast138) payloadBytes=commands*3+mesh->vertexCount*mesh->stride;
+    else for(const auto& d:mesh->draws) payloadBytes+=3+d.vertices*mesh->stride;
     native::source_commands(commands+u32(mesh->original.size())-payloadBytes);
     native::mesh(mesh);fifo::finish_draw();return true;
 }
@@ -4013,6 +4036,76 @@ inline void ensureOnCmdFlags() {
         s_onCmdFlags.inited = true;
     }
 }
+
+#ifdef __SWITCH__
+// RL-NX (Stage139): one bridge visit per uninterrupted strip run. Only the
+// ordinary perspective draw path is eligible. Inspect all four BE indices
+// independently, including indexed normals. Never assume equal indices.
+extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
+    ensureOnCmdFlags();
+    if (!s_inFrame || s_dumpAtTb || s_dump || s_dumpFrame!=~0ull ||
+        !s_onCmdFlags.fastDrawOk || !s_onCmdFlags.natActive || !rlnxGxScheduledActive() ||
+        !s_projKnown || s_xfProj[6] || cinematicSkip() || s_seamPending || s_drawListOn ||
+        s_statsOn || s_boundsOn || s_menuTiling || s_screenSpaceWindow ||
+        s_screenSpaceAllWindow || s_fillWindow || rlnxNativeSceneActive()) {
+        s136::note138(s136::StateReject);
+        return false;
+    }
+    const std::array<u32,5> regs={s_vcdLo,s_vcdHi,s_vatA[0],s_vatB[0],s_vatC[0]};
+    auto& cached=s_arrayLayouts[0];
+    if (!cached.valid || cached.registers!=regs) {
+        decodeArrayLayout(cached.layout,regs);
+        cached.registers=regs;
+        cached.valid=true;
+    }
+    const auto& layout=cached.layout;
+    if (layout.stride!=8 || layout.count!=4 || layout.posType!=3 ||
+        (((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9)))) {
+        s136::note138(s136::LayoutReject);
+        return false;
+    }
+    for (unsigned i=0;i<4;++i) {
+        const auto& ref=layout.refs[i];
+        if (ref.offset!=2*i || ref.bytes!=2 || ref.count!=1) {
+            s136::note138(s136::LayoutReject);
+            return false;
+        }
+    }
+    auto peak=vdupq_n_u16(0);
+    const u8* row=src;
+    for (unsigned i=0;i<run.rows;++i) {
+        unsigned n=row[2];
+        row+=3;
+        for (unsigned j=0;j<n;j+=2,row+=16)
+            peak=vmaxq_u16(peak,vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(row))));
+    }
+    u16 maxima[4];
+    vst1_u16(maxima,vmax_u16(vget_low_u16(peak),vget_high_u16(peak)));
+    u32 need[4];
+    for (unsigned i=0;i<4;++i) {
+        const auto& a=s_arrays[layout.refs[i].array];
+        need[i]=(u32(maxima[i])+1)*(a.stride?a.stride:16)+16;
+        if (!a.base || a.base>=kMem1Mapped || need[i]>kMem1Mapped-a.base) {
+            s136::note138(s136::LayoutReject);
+            return false;
+        }
+    }
+    // No observable effects before every precondition passes.
+    for (unsigned i=0;i<4;++i) {
+        const unsigned slot=layout.refs[i].array;
+        if (s_arrays[slot].sentSize<need[i]) sendArray(slot,need[i]);
+    }
+    if (s_texLastFrame!=s_frames || s_texDirtyMask) prepareTextures();
+    s_frameDraws+=run.rows;
+    rl_pm.draws+=run.rows;
+    native::source_commands(run.rows);
+    native::grid_strips({src,run.bytes},run.rows,run.vertices);
+    fifo::finish_draw();
+    s136::note138(s136::Runs);
+    s136::note138(s136::Batched,run.rows);
+    return true;
+}
+#endif
 
 void onCommand(const u8* p,u32 len) {
     // RL-NX (Stage99B/117/133): Hot fast-path for active-frame non-dumping BP/CP/XF/LOAD_INDX/DRAW/INV_VTX commands.

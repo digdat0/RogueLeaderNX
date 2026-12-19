@@ -1,6 +1,8 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../../../switch/deko/stage136.h"
+#include "grid_run.h"
+extern "C" bool rlnxGridRun(const uint8_t*, rlnx::grid::Run);
 #endif
 #include "../../../extern/aurora/lib/gx/decoded_stream.hpp" // RL-NX: Stage 67.
 extern "C" int rlnxGxTranslatorActive(); // RL-NX: Stage71 retains producer snapshot lengths.
@@ -542,7 +544,7 @@ void runDisplayList(u32 addr, u32 size, int depth) {
             if (auto* mesh = s_meshCache.find_or_admit(key, {base + pos, size - pos}, strides)) {
                 if (s_meshExecute(mesh)) {
                     s_stats.draws += mesh->draws.size();
-                    for (const auto& d : mesh->draws) s_stats.vertices += d.vertices;
+                    s_stats.vertices += mesh->vertexCount;
                     pos += mesh->original.size();
                     continue;
                 }
@@ -795,6 +797,37 @@ void parseChunk(const u8* src, size_t n) {
                         len = cmdLength(src + pos, avail, s_vtx);
                     }
                     if (!len || len > avail) break;
+#ifdef __SWITCH__
+                    // RL-NX (Stage139): no hash, heap, mesh lookup or speculative replay.
+                    // A state command, partial strip or ring boundary ends this run.
+                    if (op==0x98 && s_gpParsing && s_gpRaw && s136::on(s136::Stage138) &&
+                        !g_oracleIo && !g_trace && !RT_WATCHING()) {
+                        const auto* row=src+pos;
+                        if (s_vtx.vs[0]!=8) s136::note138(s136::StrideReject);
+                        else if (!row[1] && rlnx::grid::shape(row[2])) {
+                            const auto run=rlnx::grid::scan(row,avail);
+                            if (run.rows<2) s136::note138(avail-len<3 || row[len]==0x98 ?
+                                s136::SplitStrip : s136::SingleStrip);
+                            // Stage140: a complete isolated row can use the same guarded
+                            // bridge and ordered state job, including at a ring split.
+                            if (run.rows) {
+                                // RL-NX (Stage139): rejected runs also take one pass.
+                                // Do not retry the same layout on every shorter suffix.
+                                if (!rlnxGridRun(row,run)) {
+                                    for (unsigned i=0;i<run.rows;++i) {
+                                        const u32 bytes=3+8*row[2];
+                                        callSinkFast(row,bytes);
+                                        row+=bytes;
+                                    }
+                                }
+                                s_stats.draws+=run.rows;
+                                s_stats.vertices+=run.vertices;
+                                pos+=run.bytes;
+                                continue;
+                            }
+                        }
+                    }
+#endif
                     s_stats.draws++;
                     s_stats.vertices += be16(src + pos + 1);
                     callSinkFast(src + pos, u32(len));
@@ -1286,19 +1319,22 @@ void burst() { burst32(s_gp); }
 // RL-NX: Caller checks readiness before its first side effect. Debug caller attribution uses the original.
 bool gxNativeFifoReady() { return g_oracleIo || (s_fastPipe && !s_callerOn); }
 // Stage137: the uncommitted raw window owns the packet until finish. Require
-// a single linear run in both rings, no breakpoint mode, and room even
+// a single linear run in both rings, no breakpoint in the run, and room even
 // for the partial tail. A failed leaf leaves the producer cursor untouched.
 u8* gxPacketSpace(u8* scratch, u32 bytes) {
 #ifdef __SWITCH__
     if (!g_oracleIo && s136::on(s136::Pack) && bytes>=32 && bytes<=16384 &&
-        (s_cpCr & (CR_LINK|CR_READ|CR_BP))==(CR_LINK|CR_READ) &&
+        (s_cpCr & (CR_LINK|CR_READ))==(CR_LINK|CR_READ) &&
         s_gpAsync && s_gpRaw && s_chunkSink && s_piEnd && s_cpEnd==s_piEnd &&
         s_cpBase==s_piBase && s_cpEnd>s_cpBase) {
         const u32 wp=s_piWp & 0x03FFFFE0u, prefix=gpLen();
         auto* cur=g_rlnxRawFast.cur;
         if (prefix<32 && cur && g_rlnxRawFast.limit>=cur && size_t(g_rlnxRawFast.limit-cur)>=bytes+prefix &&
             s_cpRp==wp && s_cpWp==wp && wp>=s_piBase &&
-            wp+bytes+prefix<=s_piEnd && wp+bytes+prefix<=kGuestRamSize) {
+            wp+bytes+prefix<=s_piEnd && wp+bytes+prefix<=kGuestRamSize &&
+            (!(s_cpCr & CR_BP) || (s136::on(s136::Stage138) && !s_bpHit &&
+              (s_cpBp<wp || s_cpBp>=wp+bytes+prefix)))) {
+            if (s_cpCr & CR_BP) s136::note138(s136::BpSpace);
             if (prefix) memcpy(cur,s_gp,prefix);
             return cur+prefix;
         }
@@ -1307,7 +1343,42 @@ u8* gxPacketSpace(u8* scratch, u32 bytes) {
     return scratch;
 }
 void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
-    if (packet==scratch) return gxNativeFifoAppend(packet,bytes);
+    if (packet==scratch) {
+#ifdef __SWITCH__
+        // Stage 142. Only committed scratch packets can take this path.
+        // Combine the pending prefix and packet straight into a linear MEM1
+        // run. Never expose an uncommitted reservation to guest memory.
+        const bool linked = (s_cpCr & CR_LINK) != 0;
+        const u32 wp = s_piWp & 0x03FFFFE0u;
+        const u32 prefix = gpLen();
+        const u32 run = (prefix+bytes) & ~31u;
+        if (!g_oracleIo && bytes>=32 && bytes<=16384 && prefix<32 &&
+            s_piEnd>s_piBase && wp>=s_piBase && wp+run<=s_piEnd && wp+run<=kGuestRamSize &&
+            (!linked || (s_cpBase==s_piBase && s_cpEnd==s_piEnd && s_cpWp==wp &&
+             !(s_cpCr & (CR_OVFINT|CR_UNFINT)) &&
+             (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp==s_cpBp)))) &&
+            s136::on(s136::Stage138) && s136::on(s136::Pack)) {
+            u8* dst = g_ram+wp;
+            if (prefix) {
+                copySmall32(dst,s_gp,prefix);
+                copySmall32(dst+prefix,packet,32-prefix);
+                if (run>32) copy32xN(dst+32,packet+32-prefix,run-32);
+            } else {
+                copy32xN(dst,packet,run);
+            }
+            const u32 tail = bytes+prefix-run;
+            if (tail) copySmall32(s_gp,packet+run-prefix,tail);
+            gpSetLen(tail);
+            s_piWp = (s_piWp & 0x20000000u) | (wp+run);
+            if (linked) s_cpWp = wp+run;
+            s_stats.bytes += run;
+            s136::add(s136::FifoBytes,bytes);
+            s136::note138(linked ? s136::Halted : s136::Unlinked,run);
+            return;
+        }
+#endif
+        return gxNativeFifoAppend(packet,bytes);
+    }
 #ifdef __SWITCH__
     const u32 total=gpLen()+bytes, run=total & ~31u;
     auto* cur=g_rlnxRawFast.cur;

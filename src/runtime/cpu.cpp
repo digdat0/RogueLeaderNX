@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "runtime.h"
+#ifdef __SWITCH__
+#include "../../switch/deko/stage136.h"
+#endif
 #include "table.h"
 #include "hw/gx_fifo.h"
 #include "perfmon.h"  // RL-NX: PERF LOG counters (quantized psq, locked cache DMA)
@@ -102,7 +105,25 @@ RT_COLD RT_PRESERVE_MOST void soBad(u32 v) {
     logf("cpu", "XER set to %08X with SO, but the recompiled compares assume SO = 0: regenerate with R2RECOMP_SO0=0", v);
 }
 
+#ifdef __SWITCH__
+void hle_GridStrip8x18Hot(Ctx&);
+void hle_GridStrip4x10Hot(Ctx&);
+void hle_GridStrip2x6Hot(Ctx&);
+void hle_GridStrip1x4Hot(Ctx&);
+#endif
 void dispatch(Ctx& c, u32 addr) {
+#if defined(__SWITCH__) && !defined(RL_NX_ORACLE)
+    // Only the tile caller. Use the actual guest table target, never infer it from LOD.
+    if (c.lr==0x7FCC09E4u && s136::on(s136::Stage138) && !g_trace && !RT_WATCHING()) {
+        switch (addr) {
+        case 0x7FCC20A4u: return hle_GridStrip8x18Hot(c);
+        case 0x7FCC21B4u: return hle_GridStrip4x10Hot(c);
+        case 0x7FCC2264u: return hle_GridStrip2x6Hot(c);
+        case 0x7FCC22E4u: return hle_GridStrip1x4Hot(c);
+        default: s136::note138(s136::GridFallback); break;
+        }
+    }
+#endif
     if (GuestFn f = lookupFn(addr)) [[likely]] {
         f(c);
         return;

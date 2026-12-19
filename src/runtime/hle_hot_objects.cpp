@@ -1,4 +1,7 @@
 // RL-NX: Stage 45 resident object helpers and original fallbacks.
+#ifdef __SWITCH__
+#include "../../switch/deko/stage136.h"
+#endif
 #include "funcs.h"
 #include "runtime.h"
 #include "native_span.h"
@@ -82,6 +85,12 @@ bool nextLiveObject(Ctx& c) {
     const bool oracle = g_oracleIo;
     // RL-NX (Stage117/134): Fast MEM1-resident inner loop with prefetch and periodic IRQ check.
     if (linksBase && objectsBase && !oracle) [[likely]] {
+#ifdef __SWITCH__
+        const bool fast138=s136::on(s136::Stage138);
+        if(fast138) s136::note138(s136::Objects);
+#else
+        constexpr bool fast138=false;
+#endif
         while (next!=0xffffu) {
             if (((++visited & 7u) == 0u) && (g_irqPending || visited>65536)) [[unlikely]] return false;
             const u8* node = linksBase + 8u * (next & 0xffffu);
@@ -90,9 +99,11 @@ bool nextLiveObject(Ctx& c) {
             const u32 handle = ld32be(node + 4);
             if (handle != 0xffffffffu) {
                 arg4 = 8u * (handle & 0xffffu);
-                const u32 objOff = 4u * (ld32be(linksBase + arg4 + 4) & 0x3fffu);
+                // Self-referencing handles already have their complete entry in registers.
+                const u32 id = fast138 && (handle & 0xffffu)==next ? handle : ld32be(linksBase + arg4 + 4);
+                const u32 objOff = 4u * (id & 0x3fffu);
                 arg4 = ld32be(objectsBase + objOff);
-                const u8* flag = inArena(arg4 + 122u) ? arenaPtr(arg4 + 122u) : fastReadSpan(arg4 + 122u, 2);
+                const u8* flag = inArenaN(arg4 + 122u,2) ? arenaPtr(arg4 + 122u) : fastReadSpan(arg4 + 122u, 2);
                 if (!flag) [[unlikely]] return false;
                 if (hotHalf(flag) == 0) { result = handle; break; }
             }

@@ -24,6 +24,9 @@ std::atomic<int> state{Idle};
 std::unique_ptr<Sample[]> samples;
 uint32_t count=0, cursor=0;
 bool rateWarned=false;
+// RL-NX (Stage145). The game-thread reporter snapshots replay progress at
+// frame boundaries. Zero is live input, including aborted/completed tapes.
+uint32_t replayId=0;
 constexpr const char* directory="sdmc:/switch/RogueLeader-NX/logs";
 // RL-NX: scan only our versioned names; no deletion or replacement of previous recordings.
 unsigned latest() {
@@ -85,8 +88,13 @@ void load() {
     if(ok)ok=valid(h.data(),headerBytes+std::size_t(n)*sampleBytes,reinterpret_cast<const uint8_t*>(samples.get()));
     if(!ok){state=Error;logf("input-tape","invalid/truncated recording rejected: %s",path);return;}
     count=n;cursor=0;rateWarned=false;state=Replay;
-    logf("input-tape","armed replay %s samples=%u crc=%08X source=%.64s",path,count,get32(h.data()+16),h.data()+24);
+    ++replayId;
+    logf("input-tape","armed replay %s samples=%u crc=%08X id=%u source=%.64s",path,count,get32(h.data()+16),replayId,h.data()+24);
 }
+}
+extern "C" uint64_t rlReplayProgress145() {
+    if (state.load(std::memory_order_relaxed)!=Replay || !cursor || rateWarned) return 0;
+    return (uint64_t(replayId)<<32)|cursor;
 }
 void tapeAction(bool replay) {
     // RL-NX: called only by menu actions, so allocation/file I/O stays outside measured gameplay.

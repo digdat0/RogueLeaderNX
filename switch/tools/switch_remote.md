@@ -189,13 +189,12 @@ Normal matrix/profiling cases must **not reboot**. Close the game, archive its c
 ### Record a physical-controller route
 
 Build 4656 has no recorder. Use the Stage 36 input-tape build after its validation.
-No sys-botbase or sys-ftpd change is required. The Game tab always contains two
-action rows after UPDATE: **INPUT RECORD**, **INPUT REPLAY**. These are actions,
+No sys-botbase or sys-ftpd change is required. From build 4865, enable the Debug tab with `R2_DEBUG_MENU=1` in `config/settings.cfg`. Its last two rows are **INPUT RECORD**, **INPUT REPLAY**. These are actions,
 not settings.cfg keys, and always start inactive after a title launch.
 
 1. Launch the same mission, craft and checkpoint; use +/START to pause at the
    agreed starting position. Keep PROFILER off for a speed test and PERF LOG on.
-2. Open minus, Game tab, choose INPUT RECORD and press A. `REC/STOP` means armed.
+2. Open minus, Debug tab, choose INPUT RECORD and press A. `REC/STOP` means armed.
    Close minus and release menu buttons. Capture begins on the first unblocked
    runtime input poll. Press + to unpause, then pilot the tower route and destroy
    each tower with A. Ending with + records the pause press too.
@@ -221,7 +220,7 @@ recording as a normal file in logs; explicitly verify it appears in the manifest
 ### Replay and abort
 
 Return to the same mission/craft/start and pause with +. Set only the intended
-A/B option, then open minus, choose INPUT REPLAY and press A. It loads the highest
+A/B option, then open minus, select Debug, choose INPUT REPLAY and press A. It loads the highest
 numbered recording from logs, validates length/version/disc/CRC and shows
 `PLAY/STOP`. Close minus and release menu buttons. Do not press + manually:
 the recorded + unpauses at the captured sample. Physical game inputs are replaced

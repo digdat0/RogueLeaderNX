@@ -103,6 +103,36 @@ RogueLeader-NX v0.2.3 4839, build Dec 18
             for marker in ('max_lag_us=220.', 'mean_lag_us=30.00000', 'mean_contended_us=50.00000'):
                 self.assertIn(marker, out.getvalue())
 
+    def test_stage138(self):
+        data = """[  0.01 136   ] R2_STAGE138=1
+[pm] t=1.0 lvl=22 frames=50 duration=1
+[pm-138] t=1.0 enabled=1 grid=500
+[pm-139] t=1.0 runs=90 queued=320 bulk=300 replay=20
+[pm-140] t=1.0 draw=90 grid=180 mesh=45
+[pm-142] t=1.0 strip_x=90 strip_z=45 blended=45 shadow_fast=450 shadow_scalar=90
+[pm-141] t=1.0 chain=450 small_draw=90 small_grid=180 blocks=45
+[pm-pace] t=1.0 n=50 p99=28 max=31 over20=5
+[pm] t=2.0 lvl=22 frames=40 duration=1
+[pm-138] t=2.0 enabled=1 grid=40
+[pm-139] t=2.0 runs=90 queued=220 bulk=150 replay=70
+[pm-140] t=2.0 draw=90 grid=90 mesh=45
+[pm-142] t=2.0 strip_x=90 strip_z=45 blended=45 shadow_fast=450 shadow_scalar=90
+[pm-141] t=2.0 chain=450 small_draw=90 small_grid=90 blocks=45
+[pm-pace] t=2.0 n=40 p99=30 max=37 over20=20
+[  3.01 menu  ] R2_STAGE138=0
+[pm] t=3.0 lvl=22 frames=50 duration=1
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'log.txt'
+            path.write_text(data)
+            _, rows, _ = report.parse(path)
+            self.assertEqual([r['config136'] for r in rows], ['stage138','stage138','changing'])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report.summary(rows, [])
+            for marker in ('shadow_fast=10.00','blended=1.00','chain=10.00','small_grid=3.00','grid=6.00','draw=2.00','grid=3.00','mesh=1.00','runs=2.00','queued=6.00','bulk=5.00','replay=1.00','over20=25','worst_window_p99=30.000','max=37.000'):
+                self.assertIn(marker, out.getvalue())
+
     def test_4846_baseline_and_pack_toggle(self):
         # Use the active settings after migration, then exclude the transition window.
         data = """[    0.000 opts  ] R2_136_SPLIT=0

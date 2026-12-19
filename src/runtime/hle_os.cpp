@@ -4,6 +4,9 @@
 #include <string>
 
 #include "runtime.h"
+#ifdef __SWITCH__
+#include "resource_retry.h"
+#endif
 
 namespace rt {
 
@@ -88,7 +91,20 @@ void report(const std::string& text) {
 }
 }  // namespace
 
-void hle_OSReport(Ctx& c) { report(guestFormat(c, c.r[3], 4)); }
+void hle_OSReport(Ctx& c) {
+    const auto text=guestFormat(c, c.r[3], 4);
+    report(text);
+#ifdef __SWITCH__
+    const bool failed=text.find("ERROR: Checksum for resource ")!=std::string::npos;
+    if (failed)
+        logf("resource", "lr=%08X sp=%08X fmt=%08X arg=%08X r5=%08X r6=%08X %s",
+             c.lr,c.r[1],c.r[3],c.r[4],c.r[5],c.r[6],guestBacktrace().c_str());
+    if (failed || text.find("--------- shared data loaded ")!=std::string::npos)
+        vmResourceCheck(failed);
+    if (text.find("ERROR: Checksum for resource l07/00 does not match !")!=std::string::npos)
+        logf("resource","l07/00 retry %s",retryResource143(c));
+#endif
+}
 
 void hle_OSPanic(Ctx& c) {
     // OSPanic(file, line, fmt, ...)

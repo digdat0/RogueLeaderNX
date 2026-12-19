@@ -271,6 +271,17 @@ extern "C" void rlnx_fm_vm_ro_stats(unsigned* mapped, unsigned* changed, unsigne
     *first = s_vmRoFirst;
 }
 
+// Stage143. Only on resource failure, before any stale alias is dropped.
+extern "C" unsigned rlnx_fm_vm_ro_pending(unsigned* first) {
+    unsigned count=0;
+    for (unsigned i=0;i<kVmPages;++i)
+        if (s_vmRo[i] && s_vm[i] && pageSum(s_vm[i])!=s_vmRoSum[i]) {
+            if (!count) *first=i;
+            ++count;
+        }
+    return count;
+}
+
 // Relaunch (kartpad_exit_to_loader): give the heap pages back before hbloader loads the next NRO.
 extern "C" void rlnx_fastmem_teardown(void) {
     if (!g_rlFmBase) return;

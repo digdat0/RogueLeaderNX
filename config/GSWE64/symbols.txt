@@ -178,3 +178,6 @@
 7FCC37DC TerrainStrip37DCHot
 7FCC1B8C TerrainGrid1B8CHot
 7FCBED90 TerrainShadowFilterHot
+
+# RL-NX Stage139 guarded tile submission
+7FCC068C TerrainTile139

@@ -35,16 +35,26 @@ def parse(path):
     cur = None
     switches = {}
     changed = False
+    craft = None
+    profiling = False
+    sampled = False
     for l in lines:
+        if '[prof] on' in l:
+            profiling = sampled = True
+        if '[prof] stopped' in l or '[prof] off' in l:
+            profiling = False
+        marker = re.search(r'\bcraft\s*\] mission (\d+): craft ([0-9a-fA-F]+)', l)
+        if marker:
+            craft = (int(marker[1]), marker[2].lower())
         # Menu and PERF LOG use different time origins. Use log order and
         # exclude the window straddling a live change from steady tests.
-        toggle = re.search(r'\s(136|menu)\s*\]\s+R2_13[67]_(SPLIT|QUEUE|DETAIL|FAST|WAKE|CORE2|PACK)=([01])\b', l)
+        toggle = re.search(r'\s(136|menu)\s*\]\s+R2_(?:13[67]_)?(SPLIT|QUEUE|DETAIL|FAST|WAKE|CORE2|PACK|STAGE138)=([01])\b', l)
         if toggle:
             source, key, value = toggle.groups()
             switches[key] = int(value)
             changed |= source == 'menu'
 
-        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|pm-wk|pm-uniform|pm-index|pm-terrain|pm-terrain-native|pm-copy|pm-state|pm-pack|pm-136|pm-phase|pm-core|pm-ubo|pm-split|pm-queue|pm-lock|pm-wake|pm-drain|hitch)\] (.*)", l)
+        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|pm-wk|pm-uniform|pm-index|pm-terrain|pm-terrain-native|pm-copy|pm-state|pm-pack|pm-138|pm-139|pm-140|pm-141|pm-142|pm-145|pm-geo|pm-pace|pm-136|pm-phase|pm-core|pm-ubo|pm-split|pm-queue|pm-lock|pm-wake|pm-drain|hitch)\] (.*)", l)
         if not m:
             continue
         kind, rest = m.groups()
@@ -60,9 +70,14 @@ def parse(path):
             if "t" not in kv:
                 continue  # the on/off and legend lines
             cur = {"pm": kv}
+            if sampled or profiling:
+                cur['profiled'] = True
+            sampled = profiling
+            if craft is not None:
+                cur['mission_craft'] = craft
             if switches.keys() - {'DETAIL'}:
                 cur['config136'] = 'changing' if changed else '+'.join(
-                    k.lower() for k in ('FAST','WAKE','CORE2','SPLIT','PACK','QUEUE','DETAIL') if switches.get(k)) or 'off'
+                    k.lower() for k in ('FAST','WAKE','CORE2','SPLIT','PACK','QUEUE','DETAIL','STAGE138') if switches.get(k)) or 'off'
             changed = False
             secs.append(cur)
         elif cur is not None and kv.get("t") == cur["pm"].get("t"):
@@ -194,6 +209,20 @@ def summary(rows, phases):
             keys = sorted({k for r in group for k in r.get(tag, {})} - {'t', 'panel'})
             if keys:
                 print('  '+tag+' per frame '+' '.join('%s=%.3f' % (k, frame_weighted(group, k, tag)) for k in keys))
+        # These are cumulative counts within each reporting window, not per-frame means.
+        for event in ('pm-138', 'pm-139', 'pm-140', 'pm-141', 'pm-142'):
+            observed = [r for r in group if event in r]
+            measured = sum(r['pm'].get('frames', 0) for r in observed)
+            if measured:
+                fields = sorted({k for r in observed for k in r[event]} - {'t', 'enabled'})
+                print(f'  {event} per frame ' + ' '.join('%s=%.2f' % (
+                    k, sum(r[event].get(k, 0) for r in observed) / measured) for k in fields))
+        pace = [r['pm-pace'] for r in group if 'pm-pace' in r]
+        if pace:
+            print('  pm-pace ' + ' '.join('%s=%d' % (k, sum(p.get(k,0) for p in pace))
+                for k in ('n','over16','over20','over25','over33','over50')) +
+                ' worst_window_p99=%.3f max=%.3f streak=%d' % tuple(
+                    max(p.get(k,0) for p in pace) for k in ('p99','max','streak')))
         queue = [r for r in group if 'pm-queue' in r]
         if queue:
             keys = sorted({k for r in queue for k in r['pm-queue']} - {'t','depth_sum'})

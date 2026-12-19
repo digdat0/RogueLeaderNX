@@ -616,7 +616,9 @@ static const UnifiedMtxBlock& owner_matrices(const GXState& gx, bool compare=fal
     auto& s_mtxBlock = ownerBlock.matrices;
     bool changed = false;
     auto update = [&](auto& dst, const auto& value) {
-      if (!changed && (!compare || std::memcmp(&dst,&value,sizeof(dst))!=0)) changed=true;
+      // RL-NX: Stage 146. A proven equal matrix needs neither a store nor a revision.
+      if (!changed && compare && std::memcmp(&dst,&value,sizeof(dst))==0) return;
+      changed=true;
       dst=value;
     };
     static u64 s_posBlockGen = 0;
@@ -887,15 +889,38 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
     u64 scalarHash = 0; // exact hash of active colorRegs/kcolors/amb/mat/texSizeBias
     u32 scalarLen = 0;
     u32 chanSrcMask = 0;
-    std::array<u32, 64> scalarWords{}; // up to 16 Vec4s (256B) exact comparison
-    bool operator==(const UniformKey& o) const noexcept {
-      return layoutBits == o.layoutBits && projGen == o.projGen && posMtxGen == o.posMtxGen &&
-             texMtxGen == o.texMtxGen && nrmMtxGen == o.nrmMtxGen && texScaleGen == o.texScaleGen &&
-             fogGen == o.fogGen && lightsGen == o.lightsGen && scalarHash == o.scalarHash &&
+    std::array<u32, 64> scalarWords; // up to 16 Vec4s (256B) exact comparison
+    // Stage 144. The split material excludes only dynamic matrix generations
+    // and the hash derived from them. Compare the remaining inputs in place.
+    bool sameMaterial(const UniformKey& o) const noexcept {
+      return layoutBits == o.layoutBits && texScaleGen == o.texScaleGen &&
+             fogGen == o.fogGen && lightsGen == o.lightsGen &&
              scalarLen == o.scalarLen && chanSrcMask == o.chanSrcMask &&
              std::memcmp(vp, o.vp, sizeof(vp)) == 0 &&
              std::memcmp(lightMasks, o.lightMasks, sizeof(lightMasks)) == 0 &&
              (scalarLen == 0 || std::memcmp(scalarWords.data(), o.scalarWords.data(), scalarLen * sizeof(u32)) == 0);
+    }
+    bool operator==(const UniformKey& o) const noexcept {
+      return scalarHash == o.scalarHash && projGen == o.projGen && posMtxGen == o.posMtxGen &&
+             texMtxGen == o.texMtxGen && nrmMtxGen == o.nrmMtxGen && sameMaterial(o);
+    }
+    void assignActive(const UniformKey& o) noexcept {
+      layoutBits = o.layoutBits;
+      projGen = o.projGen;
+      posMtxGen = o.posMtxGen;
+      texMtxGen = o.texMtxGen;
+      nrmMtxGen = o.nrmMtxGen;
+      fogGen = o.fogGen;
+      lightsGen = o.lightsGen;
+      texScaleGen = o.texScaleGen;
+      scalarHash = o.scalarHash;
+      chanSrcMask = o.chanSrcMask;
+      scalarLen = o.scalarLen;
+      std::memcpy(vp, o.vp, sizeof(o.vp));
+      std::memcpy(lightMasks, o.lightMasks, sizeof(o.lightMasks));
+      if (o.scalarLen) {
+        std::memcpy(scalarWords.data(), o.scalarWords.data(), o.scalarLen * sizeof(u32));
+      }
     }
   };
   materialOffset = UINT32_MAX;
@@ -993,14 +1018,14 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
         static u32 frame136=UINT32_MAX;
         s136::add(s136::UniformKeys);
         if(frame136==curFrame && !(prev==ukey)) {
-          auto changed=prev;
+          UniformKey changed; changed.assignActive(prev);
           changed.projGen=ukey.projGen;
           changed.posMtxGen=ukey.posMtxGen;
           changed.texMtxGen=ukey.texMtxGen;
           changed.nrmMtxGen=ukey.nrmMtxGen;
           if(changed==ukey) s136::add(s136::MatrixOnly);
         }
-        prev=ukey;
+        prev.assignActive(ukey);
         frame136=curFrame;
       }
 #endif
@@ -1038,6 +1063,21 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       size_t length = 0;
     };
     static SplitCache last;
+    // One FIFO owner. Keep the dynamic binding independent of material changes.
+    // Only complete allocations may donate a material tail.
+    struct Prefix138 {
+      u32 frame=UINT32_MAX;
+      u64 revision=0;
+      uint8_t header[96]{};
+      gfx::Range range{};
+    };
+    static Prefix138 prefix;
+    struct Tail138 {
+      u32 frame=UINT32_MAX, donor=UINT32_MAX;
+      size_t length=0;
+      uint8_t bytes[MaxUniformSize];
+    };
+    static Tail138 tails[16];
     static bool rejected = false;
     if (!rejected) {
       const auto& gx = g_gxState;
@@ -1046,14 +1086,11 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       constexpr size_t header = 16 + sizeof(Mat4x4<float>) + sizeof(Vec4<f32>);
       constexpr size_t dynamic = header + sizeof(UnifiedMtxBlock);
       static_assert(header == 96 && dynamic < MaxUniformSize);
-      // Remove only fields which are serialized into the dynamic prefix.
-      auto key = ukey;
-      key.projGen = key.posMtxGen = key.texMtxGen = key.nrmMtxGen = key.scalarHash = 0;
-      const bool same = last.frame == curFrame && last.length && last.key == key;
+      const bool same = last.frame == curFrame && last.length && last.key.sameMaterial(ukey);
       s136::add(s136::SplitCalls);
       if (!same) {
         last.donor = UINT32_MAX;
-        last.key = key;
+        last.key.assignActive(ukey);
         last.frame = curFrame;
         last.range = {};
         gfx::UniformWriter material(ownerBlock.material, MaxUniformSize - dynamic);
@@ -1062,19 +1099,22 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       } else {
         s136::add(s136::TailHits);
       }
-      alignas(16) uint8_t head[header];
+      // RL-NX: Stage 146. Only a possible full hit needs the old header for comparison.
+      const bool fast138=s136::on(s136::Stage138) && s136::on(s136::Pack);
+      const auto& matrices = owner_matrices(gx,same || fast138);
+      const bool compareHeader = same && last.range.size == last.length && last.revision == matrixRevision;
+      alignas(16) uint8_t scratchHeader[header];
+      auto* head = compareHeader ? scratchHeader : ownerBlock.header;
       gfx::UniformWriter hw(head, header);
       const float vp[4] = {gx.renderViewport.width, gx.renderViewport.height,
                            gx.logicalViewport.width, gx.logicalViewport.height};
       hw.append(vp,sizeof(vp));
       hw.append(draw_projection(gx));
       hw.append(draw_depth_range(gx));
-      const auto& matrices = owner_matrices(gx,same);
-      const bool hit = same && last.range.size == last.length &&
-          last.revision == matrixRevision && std::memcmp(ownerBlock.header,head,header)==0;
+      const bool hit = compareHeader && std::memcmp(ownerBlock.header,head,header)==0;
       if (!hit) {
         last.range = {};
-        std::memcpy(ownerBlock.header,head,header);
+        if (compareHeader) std::memcpy(ownerBlock.header,head,header);
         last.revision = matrixRevision;
       }
 
@@ -1102,7 +1142,23 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
           const auto& data = *static_cast<const SplitCache*>(ctx);
           writer.append(&ownerBlock,data.writeLength);
         };
-        const bool reuse = s136::on(s136::Pack) && same && last.donor != UINT32_MAX;
+        const size_t tailBytes=last.length-dynamic;
+        // Indexing only selects a candidate. Exact byte equality is mandatory.
+        auto& tail=tails[(ukey.layoutBits ^ (ukey.layoutBits>>32) ^ ukey.lightsGen ^
+                        (ukey.scalarLen ? ukey.scalarWords[0]>>16 : 0)) & 15];
+        if (fast138 && !filled && last.donor==UINT32_MAX && tail.frame==curFrame &&
+            tail.length==last.length && !std::memcmp(tail.bytes,ownerBlock.material,tailBytes))
+          last.donor=tail.donor;
+        const bool reuse = s136::on(s136::Pack) && last.donor != UINT32_MAX && (same || fast138);
+        if (fast138 && reuse && !filled && prefix.frame==curFrame && prefix.range.size>=dynamic &&
+            prefix.revision==matrixRevision && !std::memcmp(prefix.header,head,header)) {
+          range=prefix.range;
+          range.size=dynamic;
+          materialOffset=last.donor;
+          filled=true;
+          s136::note138(s136::Prefix,dynamic);
+          s136::add(s136::Avoided,last.length);
+        }
         last.writeLength = reuse ? dynamic : last.length;
         if (!filled && gfx::try_fill_uniform(last.writeLength,emit,&last,last.range)) {
           s136::add(s136::MatrixWritten,sizeof(matrices));
@@ -1111,7 +1167,19 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
             s136::add(s136::Avoided,last.length-dynamic);
           } else {
             last.donor = last.range.offset;
+            if(fast138) {
+              tail.frame=curFrame;
+              tail.donor=last.donor;
+              tail.length=last.length;
+              std::memcpy(tail.bytes,ownerBlock.material,tailBytes);
+            }
             s136::add(s136::MaterialWritten,last.length-dynamic);
+          }
+          if(fast138) {
+            prefix.frame=curFrame;
+            prefix.revision=matrixRevision;
+            prefix.range=last.range;
+            std::memcpy(prefix.header,head,header);
           }
           range = last.range;
           filled = true;
@@ -1153,22 +1221,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
     dst.frame = curFrame;
     dst.range = range;
     dst.material = materialOffset;
-    dst.key.layoutBits = ukey.layoutBits;
-    dst.key.projGen = ukey.projGen;
-    dst.key.posMtxGen = ukey.posMtxGen;
-    dst.key.texMtxGen = ukey.texMtxGen;
-    dst.key.nrmMtxGen = ukey.nrmMtxGen;
-    dst.key.fogGen = ukey.fogGen;
-    dst.key.lightsGen = ukey.lightsGen;
-    dst.key.texScaleGen = ukey.texScaleGen;
-    dst.key.scalarHash = ukey.scalarHash;
-    dst.key.chanSrcMask = ukey.chanSrcMask;
-    dst.key.scalarLen = ukey.scalarLen;
-    std::memcpy(dst.key.vp, ukey.vp, sizeof(ukey.vp));
-    std::memcpy(dst.key.lightMasks, ukey.lightMasks, sizeof(ukey.lightMasks));
-    if (ukey.scalarLen) {
-      std::memcpy(dst.key.scalarWords.data(), ukey.scalarWords.data(), ukey.scalarLen * sizeof(u32));
-    }
+    dst.key.assignActive(ukey);
   }
   return range;
 }
