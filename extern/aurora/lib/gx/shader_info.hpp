@@ -8,7 +8,7 @@ namespace aurora::gfx { class UniformWriter; }
 namespace aurora::gx {
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept;
 void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info, u32 numTexGens) noexcept;
-gfx::Range build_uniform(const ShaderInfo& info) noexcept;
+gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept;
 // RL-NX: Worker-safe explicit-state serializers. Resolved texture leases must remain immutable/alive.
 void write_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderInfo& info) noexcept;
 void write_uber_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderConfig& config, const ShaderInfo& info) noexcept;

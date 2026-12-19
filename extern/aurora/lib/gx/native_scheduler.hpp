@@ -72,5 +72,6 @@ public:
 };
 // RL-NX: The render worker calls only between its normal queue items. Detach waits for the
 // current bounded helper range before destroying a scheduler; no helper can retain its pointer.
+bool has_render_helper();
 bool help_native_scene_once();
 } // namespace aurora::gx::scene

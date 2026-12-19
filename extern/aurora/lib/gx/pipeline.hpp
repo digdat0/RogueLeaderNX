@@ -10,7 +10,8 @@ struct DrawData {
   GXBindGroups bindGroups;
   gfx::Range vertRange;
   gfx::Range idxRange;
-  gfx::Range uniformRange;
+  // Stage137: two byte offsets, keeping the inline packet footprint unchanged.
+  struct { uint32_t offset, material; } uniformRange;
   DrawImmediateData immediateData;
   uint32_t vtxCount;
   uint32_t indexCount;

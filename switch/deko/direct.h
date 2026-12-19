@@ -53,6 +53,7 @@ struct GxDraw {
   uint32_t directTexSetId = 0; // RL-NX (Stage133): 1-based index into PassResources::directTexSets (bypasses WGPUBindGroup).
   bool bindTextures = false; // RL-NX: Explicit replacement, even for a null group.
   uint32_t uniformOffset = 0;
+  uint32_t materialOffset = 0;
   WGPUBindGroup storageOverride = nullptr; // RL-NX: Persistent native vertex/array buffers.
   WGPUBuffer indexOverride = nullptr; // RL-NX: Persistent native index buffer.
   bool sceneConstants = false; // RL-NX (Stage79): Native ready packet variant.

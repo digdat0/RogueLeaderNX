@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "../deko/stage136.h"
+#endif
 // RL-NX: the PERF LOG reporter (PERF_HANDOFF 10.x, "Step 1: log everything"). Switched from the - menu's
 // PERF LOG row (on by default; boot.cfg R2_PERFLOG=0 starts it off).
 //
@@ -39,6 +43,184 @@
 #include "gfx/bridge_timing.h"  // RL-NX:
 
 extern "C" void pc_log_line(const char* fmt, ...);
+// RL-NX (Stage136A): opt-in counters and a bounded ring keyed by Aurora frame ID.
+// Worker threads only publish stamps. Formatting stays on the PERF LOG reporter.
+extern "C" void rl136heap(int enabled, uint64_t* v);
+namespace rt::gfx { bool menuOpen(); }
+static std::atomic<unsigned> phase136{};
+extern "C" void rl136phase(unsigned phase) {phase136.store(phase,std::memory_order_relaxed);}
+namespace s136 {
+std::atomic<uint64_t> queueStats[QueueCount]{};
+// 136D2: one auto-clear event for the single render worker. The worker
+// announces sleep before rechecking the ring. An early signal stays latched.
+static UEvent renderEvent{};
+static std::atomic<bool> sleeping{};
+static std::atomic<uint64_t> signalled{};
+void initWake() {
+    sleeping.store(false);
+    signalled.store(0);
+    ueventCreate(&renderEvent,true);
+}
+void armWorker() {
+    sleeping.store(true,std::memory_order_seq_cst);
+}
+void cancelArm() {
+    sleeping.store(false,std::memory_order_seq_cst);
+}
+void notifyWorker() {
+    if (!sleeping.exchange(false,std::memory_order_seq_cst)) return;
+    if (on(Queue)) {
+        signalled.store(tick(),std::memory_order_release);
+        queueAdd(Signals);
+    }
+    ueventSignal(&renderEvent);
+}
+void waitWorker(uint64_t timeoutNs) {
+    const auto start=on(Queue) ? tick() : 0;
+    const auto rc=waitSingle(waiterForUEvent(&renderEvent),timeoutNs);
+    const auto end=start ? tick() : 0;
+    cancelArm();
+    const auto stamp=signalled.exchange(0,std::memory_order_acq_rel);
+    if (!start) return;
+    queueAdd(ParkCount);
+    queueAdd(ParkTicks,end-start);
+    if (R_FAILED(rc)) queueAdd(Timeouts);
+    else if (stamp && stamp<=end && stamp>=start) {
+        queueAdd(WakeSamples);
+        queueAdd(WakeLag,end-stamp);
+        queueMax(PeakLag,end-stamp);
+    }
+}
+unsigned currentCore() { return svcGetCurrentProcessorNumber(); }
+uint64_t cpuTicks() {
+    u64 t=0;
+    const auto h=threadGetCurHandle();
+    if (R_FAILED(svcGetInfo(&t,InfoType_ThreadTickCount,h,u64(-1))) &&
+        R_FAILED(svcGetInfo(&t,InfoType_ThreadTickCountDeprecated,h,u64(-1)))) return 0;
+    return t;
+}
+static void reportQueue(double t, double frames) {
+    static bool ready = false;
+    const bool enabled = on(Queue);
+    uint64_t q[QueueCount];
+    for (unsigned i=0; i<QueueCount; ++i) q[i]=queueStats[i].exchange(0,std::memory_order_relaxed);
+    const bool emit = enabled && ready;
+    ready = enabled;
+    if (!emit) return;
+    auto ms = [&](QueueMetric k) { return armTicksToNs(q[k])/1e6/frames; };
+    pc_log_line("[pm-queue] t=%.1f push=%.3f push_ms=%.5f slow10=%.3f begin_ms=%.5f encode_ms=%.5f end_ms=%.5f full=%.3f full_ms=%.5f pop_lock=%.3f pop_ms=%.5f empty=%.3f empty_ms=%.5f depth_sum=%.3f max_depth=%llu max_push_us=%.2f max_pop_us=%.2f",
+        t,q[Pushes]/frames,ms(PushTicks),q[SlowPush]/frames,ms(BeginTicks),ms(EncodeTicks),ms(EndTicks),
+        q[Full]/frames,ms(FullTicks),q[Pops]/frames,ms(PopTicks),q[Empty]/frames,ms(EmptyTicks),q[Depth]/frames,
+        (unsigned long long)q[MaxDepth],armTicksToNs(q[PeakPush])/1e3,armTicksToNs(q[PeakPop])/1e3);
+    pc_log_line("[pm-lock] t=%.1f fast=%.4f fallback=%.4f immediate=%.4f contended=%.4f contended_ms=%.5f push_hold_ms=%.5f pop_hold_ms=%.5f pop_immediate=%.4f pop_contended=%.4f pop_contended_ms=%.5f cpu_samples=%.4f push_cpu_ms=%.5f push_offcpu_ms=%.5f",
+        t,q[FastPush]/frames,q[Fallback]/frames,q[Immediate]/frames,q[Contended]/frames,ms(ContendedTicks),
+        ms(PushHold),ms(PopHold),q[PopImmediate]/frames,q[PopContended]/frames,ms(PopContendedTicks),
+        q[CpuSamples]/frames,ms(PushCpu),ms(PushOffCpu));
+    pc_log_line("[pm-wake] t=%.1f parks=%.4f park_ms=%.5f timeouts=%.4f signals=%.4f samples=%.4f lag_ms=%.5f max_lag_us=%.2f render_c0=%.4f render_c1=%.4f render_c2=%.4f",
+        t,q[ParkCount]/frames,ms(ParkTicks),q[Timeouts]/frames,q[Signals]/frames,q[WakeSamples]/frames,
+        ms(WakeLag),armTicksToNs(q[PeakLag])/1e3,q[Render0]/frames,q[Render1]/frames,q[Render2]/frames);
+}
+static unsigned phaseMask=0;
+static const char* label(unsigned mask) {
+    switch(mask) {
+    case 1:return "transition";
+    case 2:return "action";
+    case 4:return "menu";
+    case 8:return "pause";
+    case 16:return "cinematic";
+    case 32:return "panel";
+    default:return "mixed";
+    }
+}
+std::atomic<bool> flags[FlagCount]{};
+std::atomic<uint64_t> counters[Count]{};
+static std::atomic<uint64_t> cores[4][4]{};
+static std::atomic<uint64_t> activeId{}, lastDone{}, lastFlush{};
+static std::atomic<uint64_t> handoffId{};
+void fifoKick() {
+    sample(0);
+    lastFlush.store(armGetSystemTick(),std::memory_order_relaxed);
+}
+struct Trace {
+    std::atomic<uint64_t> id{}, stamp[Points]{};
+};
+static Trace trace[256]{};
+uint64_t tick() { return armGetSystemTick(); }
+void sample(unsigned role) {
+    const auto core=svcGetCurrentProcessorNumber();
+    if (core<4) cores[role][core].fetch_add(1,std::memory_order_relaxed);
+}
+void mark(uint64_t id, Point p) {
+    if (p==RecordOpen) activeId.store(id+1,std::memory_order_release);
+    if (!on(Detail)) return;
+    auto& r=trace[id%256];
+    if (p==RecordOpen) {
+        r.id.store(0,std::memory_order_release);
+        for (auto& t:r.stamp) t.store(0,std::memory_order_relaxed);
+        r.id.store(id+1,std::memory_order_release);
+    }
+    if (r.id.load(std::memory_order_acquire)!=id+1) return;
+    r.stamp[p].store(tick(),std::memory_order_release);
+    if (p==RecordEnd) sample(1);
+    if (p==SubmitEnd) { sample(3); lastDone.store(id+1,std::memory_order_release); }
+}
+void boundary(Point p) {
+    if (!on(Detail)) return;
+
+    auto seq=activeId.load(std::memory_order_acquire);
+    if (seq) {
+        mark(seq-1,p);
+        if(p==GameEnd) handoffId.store(seq-1,std::memory_order_release);
+    }
+}
+static void timelines() {
+    static uint64_t next=0;
+    const auto end=lastDone.load(std::memory_order_acquire);
+    if(end>next+256) { pc_log_line("[pm-136] timeline overrun=%llu",(unsigned long long)(end-next-256)); next=end-256; }
+    for (; next<end; ++next) {
+        auto& r=trace[next%256];
+        if(r.id.load(std::memory_order_acquire)!=next+1) continue;
+        unsigned long long u[Points];
+        for(unsigned j=0;j<Points;++j) u[j]=armTicksToNs(r.stamp[j].load(std::memory_order_acquire))/1000;
+        if(!u[SubmitEnd] || r.id.load(std::memory_order_acquire)!=next+1) continue;
+        pc_log_line("[pm-path] id=%llu open=%llu handoff=%llu bridge_last=%llu fifo_end=%llu render_begin=%llu submit=%llu done=%llu",
+          (unsigned long long)next,u[RecordOpen],u[GameEnd],u[BridgeEnd],u[RecordEnd],u[RenderBegin],u[SubmitBegin],u[SubmitEnd]);
+    }
+}
+static void report(double t,double f) {
+    static uint64_t before[4]{};
+    uint64_t heap[4];
+    const bool show=on(Detail);
+    rl136heap(show,heap);
+    double h[4];
+    for(unsigned i=0;i<4;++i) {h[i]=(heap[i]-before[i])/f; before[i]=heap[i];}
+    static bool ready=false;
+    pc_log_line("[pm-phase] t=%.1f phase=%s", t,label(phaseMask));
+    phaseMask=0;
+    reportQueue(t,f);
+    if(!show) {ready=false;return;}
+    double v[Count];
+    for(unsigned i=0;i<Count;++i) v[i]=counters[i].exchange(0,std::memory_order_relaxed)/f;
+    if(!ready) { ready=true; for(auto& row:cores) for(auto& x:row) x.exchange(0); return; }
+    pc_log_line("[pm-copy] t=%.1f append=%.1f dual=%.1f bridge_ring=%.1f requested=%.1f sent=%.1f resend=%.2f vert=%.1f index=%.1f uniform=%.1f storage=%.1f texture=%.1f",
+        t,v[FifoBytes],v[DualBytes],v[BridgeBytes],v[Requested],v[Sent],v[Resend],v[Vert],v[Idx],v[Ubo],v[Storage],v[Upload]);
+    pc_log_line("[pm-pack] t=%.1f enabled=%d direct_bytes=%.1f",t,int(on(Pack)),v[DirectBytes]);
+    pc_log_line("[pm-state] t=%.1f scans=%.2f dl_hits=%.2f",t,v[Scans],v[Cached]);
+    pc_log_line("[pm-split] t=%.1f calls=%.2f tail_hits=%.2f ranges=%.2f matrix_bytes=%.1f material_bytes=%.1f avoided_bytes=%.1f checked=%.3f mismatches=%.4f",
+        t,v[SplitCalls],v[TailHits],v[RangeHits],v[MatrixWritten],v[MaterialWritten],v[Avoided],v[Checked],v[Mismatches]);
+    pc_log_line("[pm-ubo] t=%.1f draws=%.2f reused=%.2f keys=%.2f matrix_only=%.2f",
+        t,v[UniformCalls],v[UniformSame],v[UniformKeys],v[MatrixOnly]);
+    pc_log_line("[pm-136] t=%.1f alloc=%.2f free=%.2f sampled_free=%.3f cross=%.3f render_full_ms=%.4f render_work_ms=%.4f",
+        t,h[0],h[1],h[2],h[3],armTicksToNs(uint64_t(v[RenderWait]))/1e6,armTicksToNs(uint64_t(v[RenderBusy]))/1e6);
+    const char* roles[]={"game","fifo","bridge","render"};
+    for(unsigned i=0;i<4;++i) {
+        unsigned n[4];
+        for(unsigned j=0;j<4;++j) n[j]=unsigned(cores[i][j].exchange(0,std::memory_order_relaxed));
+        pc_log_line("[pm-core] t=%.1f role=%s c0=%u c1=%u c2=%u c3=%u",t,roles[i],n[0],n[1],n[2],n[3]);
+    }
+}
+}
+
 extern "C" int rlnx_perf_threads(Handle* handles, const char** names, int max);  // perf_switch.cpp
 extern "C" void rlnx_dk_totals(RlPmDkTotals* out);                               // deko/device.cpp
 
@@ -194,6 +376,7 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
                 double(c.lcDmaBytes - s.lcDmaBytes) / 1024.0 / f,
                 msF(RLPM_GXSYNC), perF(c.timerCalls[RLPM_GXSYNC], s.timerCalls[RLPM_GXSYNC]),  // RL-NX (9.53)
                 double(armTicksToNs(g_costTicks)) / 1e3 / f, secs); // RL-NX: retain precise elapsed time.
+    s136::report(t,f);
     // RL-NX (audit 2026-11-27): the gxsync wait by cause: ms per game frame / calls per game frame. gpsync, gpall,
     // cpread, ring, bigcmd, menu and state add up to the gxsync= field of [pm]; fifo is the wait for Aurora's FIFO
     // thread and is extra.
@@ -404,6 +587,7 @@ extern "C" void rlnxGpuTimingSet(int on) {
 }
 
 extern "C" void rlPmSetEnabled(int on) {
+    if(!on) { uint64_t discard[4]; rl136heap(0,discard); }
     g_on.store(on != 0, std::memory_order_relaxed);
     g_resetWant.store(true, std::memory_order_release);  // RL-NX (Stage 13): the reporter thread starts a fresh window
     pc_log_line("[pm] PERF LOG %s", on ? "on" : "off");
@@ -426,7 +610,7 @@ extern "C" int rlPmEnabled(void) {
 // and logs a "[pm] reporter dropped N frames" line.
 namespace {
 struct FrameRec {
-    uint64_t gameNs, presentNs, nowNs;
+    uint64_t gameNs, presentNs, nowNs, id136, flush136; unsigned phase;
     RlPmCounters c;
 };
 constexpr unsigned kRing = 64;
@@ -447,6 +631,17 @@ void reporter_main() {
         unsigned t = g_tail.load(std::memory_order_relaxed);
         while (t != g_head.load(std::memory_order_acquire)) {
             const FrameRec& r = g_ring[t % kRing];
+            if (g_winStartNs) s136::phaseMask |= 1u<<r.phase;
+            else s136::phaseMask=0;
+            if (s136::on(s136::Detail) && g_winStartNs && r.id136) {
+                const auto& c=r.c;
+                auto elapsed=[&](unsigned i) {return (unsigned long long)(armTicksToNs(c.timerTicks[i]-g_prevFrame.timerTicks[i])/1000);};
+                pc_log_line("[pm-frame] t=%.6f frame=%llu id=%llu lvl=%llu game_us=%llu end_us=%llu total_us=%llu phase=%s idle_us=%llu sync_us=%llu flush=%llu close=%llu",
+                   double(r.nowNs)/1e9-g_sessionStartS,(unsigned long long)(g_frameNo+1),(unsigned long long)r.id136,
+                   (unsigned long long)c.level,(unsigned long long)(r.gameNs/1000),(unsigned long long)(r.presentNs/1000),
+                   (unsigned long long)((r.gameNs+r.presentNs)/1000),s136::label(1u<<r.phase),elapsed(RLPM_IDLE),elapsed(RLPM_GXSYNC),
+                   (unsigned long long)(armTicksToNs(r.flush136)/1000),(unsigned long long)(r.nowNs/1000));
+            }
             report_frame(r.gameNs, r.presentNs, r.nowNs, r.c);
             g_tail.store(++t, std::memory_order_release);
         }
@@ -478,6 +673,9 @@ extern "C" void rlPmFrame(uint64_t gameNs, uint64_t presentNs) {
     r.gameNs = gameNs;
     r.presentNs = presentNs;
     r.nowNs = armTicksToNs(armGetSystemTick());
+    r.phase=rt::gfx::menuOpen()?5:phase136.load(std::memory_order_relaxed);
+    r.id136=s136::handoffId.load(std::memory_order_acquire);
+    r.flush136=s136::lastFlush.load(std::memory_order_relaxed);
     r.c = rl_pm;  // copied once: every value of the frame comes from the same moment
     g_head.store(h + 1, std::memory_order_release);
 }
@@ -513,6 +711,9 @@ void report_frame(uint64_t gameNs, uint64_t presentNs, uint64_t nowNs, const RlP
         return;
     }
     const uint64_t total = gameNs + presentNs;
+    if(s136::on(s136::Detail)) {
+        s136::timelines();
+    }
     ++g_frames;
     g_gameSum += gameNs;
     g_presentSum += presentNs;

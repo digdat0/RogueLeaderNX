@@ -1,5 +1,8 @@
 // Game-side hooks (hooks.txt) for the port's options: frame rate, skips, cheats (settings.h).
 #include "funcs.h"
+#ifdef __SWITCH__
+extern "C" void rl136phase(unsigned phase);
+#endif
 #include "runtime.h"
 #include "gyro.h"
 #include "settings.h"
@@ -177,7 +180,13 @@ void hle_GameFrameDelta(Ctx& c) {
     // sit left of the centered text and were moved out to the left (by the 4:3 margin, 240 px
     // at 1080p). GameState 0x7FDE8668 (setter 0x7FC03CD8): 0 in play, 2 paused (0x7FCD95D4,
     // back to 0 at 0x7FCD96B8), 3 in front-end loops; found diffing dumps flying / paused.
-    const bool inPlay = rd32(0x7FDE8668) == 0;
+    // RL-NX (Stage136): reuse the existing game-state read for phase tags.
+    const auto phaseState = rd32(0x7FDE8668);
+    const bool inPlay = phaseState == 0;
+#ifdef __SWITCH__
+    rl136phase(cinematic ? 4 : phaseState == 2 ? 3 : phaseState == 3 ? 2 :
+               (flyingFrames > 0 && inPlay && !s_skip) ? 1 : 0);
+#endif
     // gyro aiming steers only the craft in flight: menus, the pause screen and cutscenes read the
     // main stick too
     gyro::setFlight(flyingFrames > 0 && inPlay && !s_skip);

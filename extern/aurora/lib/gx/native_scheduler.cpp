@@ -129,6 +129,7 @@ void NativeScheduler::shutdown() {
 SchedulerStats NativeScheduler::stats()const {
   std::lock_guard lock(m_mutex);auto result=m_stats;result.chargedBytes=m_budget.used();return result;
 }
+bool has_render_helper() { return s_hasHelper.load(std::memory_order_acquire); }
 bool help_native_scene_once() {
   if(!s_hasHelper.load(std::memory_order_acquire))return false;
   std::lock_guard lock(s_helperMutex);

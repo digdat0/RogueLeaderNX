@@ -82,7 +82,11 @@ static void render_prepared(const DrawData& data, const wgpu::RenderPassEncoder&
   const auto& pipeline = scene ? scene->preparedPipeline : compatibility; // RL-NX: Ready native GPU handles.
   const auto& resources = gfx::detail::resources();
   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+#ifdef __SWITCH__
+  const std::array offsets{data.uniformRange.offset, data.uniformRange.material};
+#else
   const std::array offsets{data.uniformRange.offset};
+#endif
   // RL-NX: Each native dependency slice can be shared across ready draws independently.
   if (scene) pass.SetBindGroup(1, resources.sceneConstantGroup, scene->constantOffsets.size(), scene->constantOffsets.data());
   else pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());

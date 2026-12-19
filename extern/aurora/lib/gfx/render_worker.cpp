@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "stage136.h"
+#endif
 #include "render_worker.hpp"
 
 #include "../thread.hpp"
@@ -40,6 +44,21 @@ void worker_main(std::stop_token token) {
     // RL-NX: Check rendering first before every bounded helper range, with no extra core2 thread.
     auto item = g_queue.pop_for(std::chrono::milliseconds(0), closed);
     if (!item && !closed && !token.stop_requested() && gx::scene::help_native_scene_once()) continue;
+#ifdef __SWITCH__
+    if (!item && !closed && !token.stop_requested() &&
+        (s136::on(s136::EventWake) || s136::on(s136::FastQueue))) {
+      // Signal-before-wait is safe: announce, then recheck the same seq_cst
+      // occupancy published before notifyWorker(). Never park with a mutex.
+      s136::armWorker();
+      if (g_queue.size() == 0 && !token.stop_requested()) {
+        const bool wake = s136::on(s136::EventWake) && !gx::scene::has_render_helper();
+        s136::waitWorker(wake ? 50'000'000ull : 1'000'000ull);
+      } else {
+        s136::cancelArm();
+      }
+      continue;
+    }
+#endif
     if (!item && !closed) item = g_queue.pop_for(IdlePumpInterval, closed);
     if (!item) {
       if (closed || token.stop_requested()) {
@@ -48,9 +67,21 @@ void worker_main(std::stop_token token) {
       continue;
     }
 
+#ifdef __SWITCH__
+    if (s136::on(s136::Queue)) {
+      const unsigned core=s136::currentCore();
+      if (core<3) s136::queueAdd(static_cast<s136::QueueMetric>(s136::Render0+core));
+    }
+#endif
     if (item->work) {
       ZoneScopedN("QueueItem work");
+#ifdef __SWITCH__
+      const auto start136 = s136::on(s136::Detail) ? s136::tick() : 0;
+#endif
       item->work();
+#ifdef __SWITCH__
+      if (start136) s136::add(s136::RenderBusy,s136::tick()-start136);
+#endif
     }
     complete_sync(item->sync);
     g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
@@ -89,26 +120,107 @@ void enqueue(QueueItem item) {
 
 BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity), m_ring(capacity) {}
 
+#ifdef __SWITCH__
+void BoundedQueue::enter_publisher() {
+  // Slow producers hold m_mutex. Only a short, nonblocking FIFO publication
+  // can be in progress here. Yield to it without pinning a higher priority CPU.
+  while (m_publishing.test_and_set(std::memory_order_acquire))
+    std::this_thread::sleep_for(std::chrono::microseconds(1));
+}
+#endif
+
 bool BoundedQueue::push(QueueItem item) {
   ZoneScoped;
-  std::unique_lock lock{m_mutex};
-  if (!m_closed && m_count >= m_capacity) {
-    m_producerWaiters.fetch_add(1, std::memory_order_relaxed);
-    m_notFull.wait(lock, [&] { return m_closed || m_count < m_capacity; });
-    m_producerWaiters.fetch_sub(1, std::memory_order_relaxed);
+  std::unique_lock lock{m_mutex,std::defer_lock};
+#ifdef __SWITCH__
+  using namespace s136;
+  const auto kind = item.type;
+  const bool timed = on(Queue);
+  const bool eligible = on(FastQueue) &&
+      (kind==ItemType::BeginFrame || kind==ItemType::EncodePass || kind==ItemType::EndFrame) &&
+      fifoProducer();
+  // Single-producer publication bypasses the consumer mutex. Keep sync,
+  // shutdown, alternate producers and capacity waits on the locked path.
+  bool fast = eligible && !m_publishing.test_and_set(std::memory_order_acquire);
+  if (fast && (m_closed || m_sizeAtomic.load(std::memory_order_acquire)>=m_capacity ||
+               m_consumerWaiting.load(std::memory_order_seq_cst))) {
+    m_publishing.clear(std::memory_order_release);
+    fast = false;
   }
-  if (m_closed) {
-    return false;
+  uint64_t blocked=0, ticks=0, held=0, start=0, cpuStart=0, cpuEnd=0;
+  bool contended=false;
+  if (!fast) {
+    if (timed) {
+      cpuStart=cpuTicks();
+      start=tick();
+      contended=!lock.try_lock();
+      if (contended) lock.lock();
+      held=tick();
+      ticks=held-start;
+      cpuEnd=cpuTicks();
+    } else lock.lock();
+#else
+  {
+    lock.lock();
+#endif
+    for (;;) {
+      if (m_closed) return false;
+#ifdef __SWITCH__
+      enter_publisher();
+#endif
+      if (m_sizeAtomic.load(std::memory_order_acquire)<m_capacity) break;
+#ifdef __SWITCH__
+      m_publishing.clear(std::memory_order_release);
+      const auto fullStart=(timed || on(Detail)) ? tick() : 0;
+#endif
+      m_producerWaiters.fetch_add(1,std::memory_order_relaxed);
+      m_notFull.wait(lock,[&]{return m_closed || m_sizeAtomic.load(std::memory_order_acquire)<m_capacity;});
+      m_producerWaiters.fetch_sub(1,std::memory_order_relaxed);
+#ifdef __SWITCH__
+      if (fullStart) blocked+=tick()-fullStart;
+#endif
+    }
   }
-  m_ring[m_tail] = std::move(item);
-  if (++m_tail == m_capacity) m_tail = 0;
-  ++m_count;
-  m_sizeAtomic.store(m_count, std::memory_order_release);
-  const bool wakeConsumer = m_consumerWaiting.load(std::memory_order_relaxed);
-  lock.unlock();
-  if (wakeConsumer) {
-    m_notEmpty.notify_one();
+  m_ring[m_tail]=std::move(item);
+  if (++m_tail==m_capacity) m_tail=0;
+  // Count publishes the slot and synchronizes with pop's release of its slot.
+  [[maybe_unused]] const size_t depth=m_sizeAtomic.fetch_add(1,std::memory_order_seq_cst)+1;
+#ifdef __SWITCH__
+  m_publishing.clear(std::memory_order_release);
+  const auto hold=held ? tick()-held : 0;
+#endif
+  const bool wakeConsumer=m_consumerWaiting.load(std::memory_order_seq_cst);
+  if (lock.owns_lock()) lock.unlock();
+  if (wakeConsumer) m_notEmpty.notify_one();
+#ifdef __SWITCH__
+  notifyWorker();
+  if (blocked) add(RenderWait,blocked);
+  if (timed) {
+    queueAdd(Pushes);
+    if (fast) queueAdd(FastPush);
+    else {
+      if (eligible) queueAdd(Fallback);
+      queueAdd(contended ? Contended : Immediate);
+      if (contended) queueAdd(ContendedTicks,ticks);
+      queueAdd(PushHold,hold>blocked ? hold-blocked : 0);
+      if (cpuStart && cpuEnd>=cpuStart) {
+        auto cpu=std::min<uint64_t>(cpuEnd-cpuStart,ticks);
+        queueAdd(CpuSamples);
+        queueAdd(PushCpu,cpu);
+        queueAdd(PushOffCpu,ticks-cpu);
+      }
+    }
+    queueAdd(PushTicks,ticks);
+    queueMax(PeakPush,ticks);
+    if (ticks>=192) queueAdd(SlowPush);
+    if (kind==ItemType::BeginFrame) queueAdd(BeginTicks,ticks);
+    if (kind==ItemType::EncodePass) queueAdd(EncodeTicks,ticks);
+    if (kind==ItemType::EndFrame) queueAdd(EndTicks,ticks);
+    if (blocked) { queueAdd(Full); queueAdd(FullTicks,blocked); }
+    queueAdd(Depth,depth);
+    queueMax(MaxDepth,depth);
   }
+#endif
   return true;
 }
 
@@ -119,35 +231,91 @@ std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout
     closed = false;
     return std::nullopt;
   }
-  std::unique_lock lock{m_mutex};
-  if (m_count == 0 && !m_closed && timeout.count() > 0) {
-    m_consumerWaiting.store(true, std::memory_order_relaxed);
-    m_notEmpty.wait_for(lock, timeout, [&] { return m_closed || m_count > 0; });
+#ifdef __SWITCH__
+  const auto start = s136::on(s136::Queue) ? s136::tick() : 0;
+  uint64_t emptyTicks = 0;
+#endif
+  std::unique_lock lock{m_mutex,std::defer_lock};
+#ifdef __SWITCH__
+  const bool contended=start && !lock.try_lock();
+  if (!start || contended) lock.lock();
+  const auto acquired = start ? s136::tick() : 0;
+  uint64_t released=0;
+#else
+  lock.lock();
+#endif
+  if (m_sizeAtomic.load()==0 && !m_closed && timeout.count() > 0) {
+    m_consumerWaiting.store(true, std::memory_order_seq_cst);
+#ifdef __SWITCH__
+    // A live mode change may race a fast submission. Finish any admitted
+    // publisher before checking the CV predicate. New ones see the waiter.
+    enter_publisher();
+    m_publishing.clear(std::memory_order_release);
+    const auto emptyStart = start ? s136::tick() : 0;
+#endif
+    m_notEmpty.wait_for(lock, timeout, [&] { return m_closed || m_sizeAtomic.load()>0; });
+#ifdef __SWITCH__
+    if (start) emptyTicks = s136::tick()-emptyStart;
+#endif
     m_consumerWaiting.store(false, std::memory_order_relaxed);
   }
-  closed = m_closed && m_count == 0;
-  if (m_count == 0) {
+#ifdef __SWITCH__
+  auto reportPop = [&] {
+    if (!start) return;
+    using namespace s136;
+    queueAdd(Pops);
+    queueAdd(contended ? PopContended : PopImmediate);
+    if (contended) queueAdd(PopContendedTicks,acquired-start);
+    const auto hold=released-acquired;
+    queueAdd(PopHold,hold>emptyTicks ? hold-emptyTicks : 0);
+    queueAdd(PopTicks,acquired-start);
+    queueMax(PeakPop,acquired-start);
+    if (emptyTicks) { queueAdd(Empty); queueAdd(EmptyTicks,emptyTicks); }
+  };
+#endif
+  const bool empty=m_sizeAtomic.load(std::memory_order_acquire)==0;
+  closed = m_closed && empty;
+  if (empty) {
+#ifdef __SWITCH__
+    if (start) released=s136::tick();
+    lock.unlock();
+    reportPop();
+#endif
     return std::nullopt;
   }
   auto item = std::move(m_ring[m_head]);
   m_ring[m_head] = {};
   if (++m_head == m_capacity) m_head = 0;
-  --m_count;
-  m_sizeAtomic.store(m_count, std::memory_order_release);
+  m_sizeAtomic.fetch_sub(1,std::memory_order_release);
+#ifdef __SWITCH__
+  if (start) released=s136::tick();
+#endif
   const bool wakeProducer = m_producerWaiters.load(std::memory_order_relaxed) != 0;
   lock.unlock();
   if (wakeProducer) {
     m_notFull.notify_one();
   }
+#ifdef __SWITCH__
+  reportPop();
+#endif
   return item;
 }
 
 void BoundedQueue::close() {
   {
     std::lock_guard lock{m_mutex};
+#ifdef __SWITCH__
+    enter_publisher();
+#endif
     m_closed = true;
     m_closedAtomic.store(true, std::memory_order_release);
+#ifdef __SWITCH__
+    m_publishing.clear(std::memory_order_release);
+#endif
   }
+#ifdef __SWITCH__
+  s136::notifyWorker();
+#endif
   m_notEmpty.notify_all();
   m_notFull.notify_all();
 }
@@ -155,19 +323,24 @@ void BoundedQueue::close() {
 void BoundedQueue::reset() {
   {
     std::lock_guard lock{m_mutex};
+#ifdef __SWITCH__
+    enter_publisher();
+#endif
     for (auto& slot : m_ring) slot = {};
     m_head = 0;
     m_tail = 0;
-    m_count = 0;
     m_sizeAtomic.store(0, std::memory_order_release);
     m_closed = false;
     m_closedAtomic.store(false, std::memory_order_release);
+#ifdef __SWITCH__
+    m_publishing.clear(std::memory_order_release);
+#endif
   }
   m_notFull.notify_all();
 }
 
 size_t BoundedQueue::size() const {
-  return m_sizeAtomic.load(std::memory_order_acquire);
+  return m_sizeAtomic.load(std::memory_order_seq_cst);
 }
 
 FrameSlotPool::FrameSlotPool(size_t slotCount) : m_freeSlots(slotCount, true) {}
@@ -230,6 +403,9 @@ void initialize() {
     return;
   }
   g_queue.reset();
+#ifdef __SWITCH__
+  s136::initWake();
+#endif
   g_pendingItems.store(0, std::memory_order_release);
   g_thread = thread::Thread{{
                                 .name = "Aurora render worker",

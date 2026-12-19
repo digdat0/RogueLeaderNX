@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "stage136.h"
+#endif
 #include "shader_info.hpp"
 
 #include "../gfx/recording.hpp"
@@ -590,46 +594,31 @@ static Fog draw_fog(const GXState& gx) noexcept {
   return fog;
 }
 
-template<bool OwnerCaches, typename Writer> // RL-NX (Stage78): Immutable inputs; cache mutation only on compatibility owner.
-static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXState& gx, const std::array<Vec4<f32>, MaxTextures>* textureValues = nullptr) noexcept {
-  buf.reserve_extra(info.uniformSize);
-
-  // RL-NX (Stage117): Batch 4 viewport floats into a single 16B write.
-  const float vp4[4] = {gx.renderViewport.width, gx.renderViewport.height,
-                        gx.logicalViewport.width, gx.logicalViewport.height};
-  buf.append(vp4, sizeof(vp4));
-  if (info.lineMode != 0) {
-    if (info.lineMode == 3) { // GX_POINTS
-      buf.template append<f32>(static_cast<f32>(gx.pointSize) / 6.f);
-      buf.template append<f32>(1.0f);
-      buf.template append<f32>(tex_offset(gx.pointTexOffset));
-      buf.template append<u32>(point_texcoord_mask(gx));
-    } else { // GX_LINES / GX_LINESTRIP
-      buf.template append<f32>(static_cast<f32>(gx.lineWidth) / 6.f);
-      buf.template append<f32>(gx.lineHalfAspect ? 0.5f : 1.f);
-      buf.template append<f32>(tex_offset(gx.lineTexOffset));
-      buf.template append<u32>(line_texcoord_mask(gx));
-    }
-  }
-  buf.append(draw_projection(gx));
-  buf.append(draw_depth_range(gx));
-  if (info.zFreeze) {
-    buf.append(gx.zFreezePlane);
-  }
-  if (info.nbtCache) {
-    buf.append(gx.nbtCache[0]);
-    buf.append(gx.nbtCache[1]);
-  }
-
-  // RL-NX (Stage106/121/122): Unified contiguous 1488B matrix block (pos + tex + id + nrm) copied in 1 memcpy instead of 4.
-  if constexpr (OwnerCaches) {
-    struct UnifiedMtxBlock {
-      std::array<Mat3x4<float>, MaxPnMtx> pos{};
-      std::array<Mat3x4<float>, MaxTexMtx> tex{};
-      Mat3x4<float> id{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
-      std::array<Mat3x4<float>, MaxPnMtx> nrm{};
+// RL-NX (136C): the owner still consumes dirty masks in exactly one place.
+struct UnifiedMtxBlock {
+  std::array<Mat3x4<float>, MaxPnMtx> pos{};
+  std::array<Mat3x4<float>, MaxTexMtx> tex{};
+  Mat3x4<float> id{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  std::array<Mat3x4<float>, MaxPnMtx> nrm{};
+};
+static_assert(sizeof(UnifiedMtxBlock)==1488);
+// Keep the cached matrices in their final position inside the CPU template.
+// Even a fallback owner update invalidates any previous range via the revision.
+struct alignas(16) OwnerBlock {
+  uint8_t header[96];
+  UnifiedMtxBlock matrices;
+  uint8_t material[MaxUniformSize - 96 - sizeof(UnifiedMtxBlock)];
+};
+static_assert(offsetof(OwnerBlock, matrices)==96 && offsetof(OwnerBlock, material)==1584);
+static OwnerBlock ownerBlock{};
+static u64 matrixRevision = 0;
+static const UnifiedMtxBlock& owner_matrices(const GXState& gx, bool compare=false) noexcept {
+    auto& s_mtxBlock = ownerBlock.matrices;
+    bool changed = false;
+    auto update = [&](auto& dst, const auto& value) {
+      if (!changed && (!compare || std::memcmp(&dst,&value,sizeof(dst))!=0)) changed=true;
+      dst=value;
     };
-    static UnifiedMtxBlock s_mtxBlock{};
     static u64 s_posBlockGen = 0;
     static u64 s_texBlockGen = 0;
     static u64 s_nrmBlockGen = 0;
@@ -638,7 +627,7 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       while (dirty) {
         const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
         dirty &= static_cast<u16>(dirty - 1u);
-        s_mtxBlock.pos[idx] = gx.pnMtx[idx].pos;
+        update(s_mtxBlock.pos[idx], gx.pnMtx[idx].pos);
       }
       g_gxState.posMtxDirtyMask = 0;
       s_posBlockGen = gx.posMtxGen;
@@ -648,7 +637,7 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       while (dirty) {
         const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
         dirty &= static_cast<u16>(dirty - 1u);
-        s_mtxBlock.tex[idx] = gx.texMtxs[idx];
+        update(s_mtxBlock.tex[idx], gx.texMtxs[idx]);
       }
       g_gxState.texMtxDirtyMask = 0;
       s_texBlockGen = gx.texMtxGen;
@@ -658,34 +647,18 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       while (dirty) {
         const u32 idx = static_cast<u32>(__builtin_ctz(dirty));
         dirty &= static_cast<u16>(dirty - 1u);
-        s_mtxBlock.nrm[idx] = gx.pnMtx[idx].nrm;
+        update(s_mtxBlock.nrm[idx], gx.pnMtx[idx].nrm);
       }
       g_gxState.nrmMtxDirtyMask = 0;
       s_nrmBlockGen = gx.nrmMtxGen;
     }
-    buf.append(&s_mtxBlock, sizeof(s_mtxBlock));
-  } else {
-    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
-      auto* posDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
-      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(posDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].pos, sizeof(Mat3x4<float>));
-    } else {
-      std::array<Mat3x4<float>, MaxPnMtx> posBlock;
-      for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
-      buf.append(posBlock.data(), sizeof(posBlock));
-    }
-    buf.append(gx.texMtxs.data(), sizeof(gx.texMtxs));
-    static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
-    buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
-    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
-      auto* nrmDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
-      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(nrmDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].nrm, sizeof(Mat3x4<float>));
-    } else {
-      std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
-      for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
-      buf.append(nrmBlock.data(), sizeof(nrmBlock));
-    }
-  }
+    if (changed) ++matrixRevision;
+    return s_mtxBlock;
+}
 
+template<bool OwnerCaches, typename Writer>
+static void fill_material(Writer& buf, const ShaderInfo& info, const GXState& gx,
+                          const std::array<Vec4<f32>, MaxTextures>* textureValues) noexcept {
   // RL-NX (Stage117): Iterate only set bits of loadsTevReg.
   for (unsigned m = static_cast<unsigned>(info.loadsTevReg.to_ulong()); m != 0; m &= m - 1u) {
     buf.append(gx.colorRegs[__builtin_ctz(m)]);
@@ -827,6 +800,66 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
     buf.append(textureValues ? (*textureValues)[i] : texture_size_bias(gx.textures[i], gx)); // RL-NX: Frozen resource metadata on native workers.
   }
 }
+
+template<bool OwnerCaches, typename Writer> // RL-NX (Stage78): Immutable inputs; cache mutation only on compatibility owner.
+static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXState& gx, const std::array<Vec4<f32>, MaxTextures>* textureValues = nullptr) noexcept {
+  buf.reserve_extra(info.uniformSize);
+
+  // RL-NX (Stage117): Batch 4 viewport floats into a single 16B write.
+  const float vp4[4] = {gx.renderViewport.width, gx.renderViewport.height,
+                        gx.logicalViewport.width, gx.logicalViewport.height};
+  buf.append(vp4, sizeof(vp4));
+  if (info.lineMode != 0) {
+    if (info.lineMode == 3) { // GX_POINTS
+      buf.template append<f32>(static_cast<f32>(gx.pointSize) / 6.f);
+      buf.template append<f32>(1.0f);
+      buf.template append<f32>(tex_offset(gx.pointTexOffset));
+      buf.template append<u32>(point_texcoord_mask(gx));
+    } else { // GX_LINES / GX_LINESTRIP
+      buf.template append<f32>(static_cast<f32>(gx.lineWidth) / 6.f);
+      buf.template append<f32>(gx.lineHalfAspect ? 0.5f : 1.f);
+      buf.template append<f32>(tex_offset(gx.lineTexOffset));
+      buf.template append<u32>(line_texcoord_mask(gx));
+    }
+  }
+  buf.append(draw_projection(gx));
+  buf.append(draw_depth_range(gx));
+  if (info.zFreeze) {
+    buf.append(gx.zFreezePlane);
+  }
+  if (info.nbtCache) {
+    buf.append(gx.nbtCache[0]);
+    buf.append(gx.nbtCache[1]);
+  }
+
+  // RL-NX (Stage106/121/122): Unified contiguous 1488B matrix block (pos + tex + id + nrm) copied in 1 memcpy instead of 4.
+  if constexpr (OwnerCaches) {
+    const auto& s_mtxBlock = owner_matrices(gx);
+    buf.append(&s_mtxBlock, sizeof(s_mtxBlock));
+  } else {
+    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+      auto* posDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(posDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].pos, sizeof(Mat3x4<float>));
+    } else {
+      std::array<Mat3x4<float>, MaxPnMtx> posBlock;
+      for (int i = 0; i < MaxPnMtx; i++) posBlock[i] = gx.pnMtx[i].pos;
+      buf.append(posBlock.data(), sizeof(posBlock));
+    }
+    buf.append(gx.texMtxs.data(), sizeof(gx.texMtxs));
+    static constexpr Mat3x4<float> kIdentityPosMtx{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+    buf.append(&kIdentityPosMtx, sizeof(kIdentityPosMtx));
+    if constexpr (std::is_same_v<Writer, gfx::UniformWriter>) {
+      auto* nrmDst = buf.alloc(sizeof(Mat3x4<float>) * MaxPnMtx);
+      for (int i = 0; i < MaxPnMtx; i++) std::memcpy(nrmDst + size_t(i) * sizeof(Mat3x4<float>), &gx.pnMtx[i].nrm, sizeof(Mat3x4<float>));
+    } else {
+      std::array<Mat3x4<float>, MaxPnMtx> nrmBlock;
+      for (int i = 0; i < MaxPnMtx; i++) nrmBlock[i] = gx.pnMtx[i].nrm;
+      buf.append(nrmBlock.data(), sizeof(nrmBlock));
+    }
+  }
+
+  fill_material<OwnerCaches>(buf, info, gx, textureValues);
+}
 // RL-NX: Original owner-only callers retain existing cache controls and output bytes.
 template<typename Writer> static void fill_uniform(Writer& writer, const ShaderInfo& info) noexcept {
   fill_uniform_state<true>(writer, info, g_gxState);
@@ -837,7 +870,7 @@ void write_uniform(gfx::UniformWriter& writer, const GXState& state, const Shade
 }
 
 
-gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
   ZoneScoped;
   // RL-NX (Stage132): Frame-local 64-entry uniform-range dedup cache for the common path
   // (!usesPTTexMtx && !usedIndTexMtxs && !zFreeze && !nbtCache && lineMode == 0).
@@ -865,7 +898,9 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
              (scalarLen == 0 || std::memcmp(scalarWords.data(), o.scalarWords.data(), scalarLen * sizeof(u32)) == 0);
     }
   };
+  materialOffset = UINT32_MAX;
   struct UniformSlot {
+    u32 material = UINT32_MAX;
     u32 frame = UINT32_MAX;
     UniformKey key{};
     gfx::Range range{};
@@ -950,11 +985,31 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
         sh ^= w;
         sh *= 0x9E3779B97F4A7C15ull;
       }
+#ifdef __SWITCH__
+      // RL-NX (Stage136): compare consecutive cacheable keys before the
+      // matrix-dependent hash is written. Never affect cache decisions.
+      if(s136::on(s136::Detail)) {
+        static UniformKey prev{};
+        static u32 frame136=UINT32_MAX;
+        s136::add(s136::UniformKeys);
+        if(frame136==curFrame && !(prev==ukey)) {
+          auto changed=prev;
+          changed.projGen=ukey.projGen;
+          changed.posMtxGen=ukey.posMtxGen;
+          changed.texMtxGen=ukey.texMtxGen;
+          changed.nrmMtxGen=ukey.nrmMtxGen;
+          if(changed==ukey) s136::add(s136::MatrixOnly);
+        }
+        prev=ukey;
+        frame136=curFrame;
+      }
+#endif
       ukey.scalarHash = sh;
       uSlotIdx = static_cast<size_t>((sh ^ (sh >> 16) ^ (sh >> 32)) & (kUniformCacheSlots - 1));
       if (canHit) {
         const auto& slot = s_uCache[uSlotIdx];
         if (slot.frame == curFrame && slot.key == ukey) [[likely]] {
+          materialOffset = slot.material;
           return slot.range;
         }
       }
@@ -967,10 +1022,107 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
     }
   }
 
-  // RL-NX: Fill the existing byte serializer directly into its final frame allocation.
-  gfx::Range range;
+  gfx::Range range{};
   bool filled = false;
-  if (s_uniformDirect.load(std::memory_order_relaxed)) {
+#ifdef __SWITCH__
+  // Stage137: two GPU views. Keep the full material donor alive for this
+  // recording frame only. Never chain donors through truncated allocations.
+  if (useCache && s136::on(s136::Split) && s_uniformDirect.load(std::memory_order_relaxed)) {
+    struct SplitCache {
+      u32 donor = UINT32_MAX;
+      size_t writeLength = 0;
+      UniformKey key{};
+      u32 frame = UINT32_MAX;
+      gfx::Range range{};
+      u64 revision = 0;
+      size_t length = 0;
+    };
+    static SplitCache last;
+    static bool rejected = false;
+    if (!rejected) {
+      const auto& gx = g_gxState;
+      // The cacheable path excludes line/point, Z freeze, NBT and post/indirect
+      // matrices. Its dynamic prefix is viewport + projection + depth + matrices.
+      constexpr size_t header = 16 + sizeof(Mat4x4<float>) + sizeof(Vec4<f32>);
+      constexpr size_t dynamic = header + sizeof(UnifiedMtxBlock);
+      static_assert(header == 96 && dynamic < MaxUniformSize);
+      // Remove only fields which are serialized into the dynamic prefix.
+      auto key = ukey;
+      key.projGen = key.posMtxGen = key.texMtxGen = key.nrmMtxGen = key.scalarHash = 0;
+      const bool same = last.frame == curFrame && last.length && last.key == key;
+      s136::add(s136::SplitCalls);
+      if (!same) {
+        last.donor = UINT32_MAX;
+        last.key = key;
+        last.frame = curFrame;
+        last.range = {};
+        gfx::UniformWriter material(ownerBlock.material, MaxUniformSize - dynamic);
+        fill_material<true>(material, info, gx, nullptr);
+        last.length = dynamic + material.size();
+      } else {
+        s136::add(s136::TailHits);
+      }
+      alignas(16) uint8_t head[header];
+      gfx::UniformWriter hw(head, header);
+      const float vp[4] = {gx.renderViewport.width, gx.renderViewport.height,
+                           gx.logicalViewport.width, gx.logicalViewport.height};
+      hw.append(vp,sizeof(vp));
+      hw.append(draw_projection(gx));
+      hw.append(draw_depth_range(gx));
+      const auto& matrices = owner_matrices(gx,same);
+      const bool hit = same && last.range.size == last.length &&
+          last.revision == matrixRevision && std::memcmp(ownerBlock.header,head,header)==0;
+      if (!hit) {
+        last.range = {};
+        std::memcpy(ownerBlock.header,head,header);
+        last.revision = matrixRevision;
+      }
+
+      // Validate against the unchanged serializer in detail mode. Any difference
+      // permanently returns this process to the original path before submission.
+      if (s136::on(s136::Detail)) {
+        alignas(16) static uint8_t reference[MaxUniformSize];
+        gfx::UniformWriter writer(reference,sizeof(reference));
+        fill_uniform(writer,info);
+        s136::add(s136::Checked);
+        if (writer.size()!=last.length || std::memcmp(reference,&ownerBlock,last.length)!=0) {
+          s136::add(s136::Mismatches);
+          rejected = true;
+          last.range = {};
+        }
+      }
+      if (!rejected && last.length <= info.uniformSize) {
+        if (hit) {
+          s136::add(s136::RangeHits);
+          s136::add(s136::Avoided,last.length);
+          range = last.range;
+          filled = true;
+        }
+        const auto emit = [](gfx::UniformWriter& writer, const void* ctx) noexcept {
+          const auto& data = *static_cast<const SplitCache*>(ctx);
+          writer.append(&ownerBlock,data.writeLength);
+        };
+        const bool reuse = s136::on(s136::Pack) && same && last.donor != UINT32_MAX;
+        last.writeLength = reuse ? dynamic : last.length;
+        if (!filled && gfx::try_fill_uniform(last.writeLength,emit,&last,last.range)) {
+          s136::add(s136::MatrixWritten,sizeof(matrices));
+          if (reuse) {
+            materialOffset = last.donor;
+            s136::add(s136::Avoided,last.length-dynamic);
+          } else {
+            last.donor = last.range.offset;
+            s136::add(s136::MaterialWritten,last.length-dynamic);
+          }
+          range = last.range;
+          filled = true;
+        }
+      }
+    }
+  }
+#endif
+
+  // RL-NX: Fill the existing byte serializer directly into its final frame allocation.
+  if (!filled && s_uniformDirect.load(std::memory_order_relaxed)) {
     const auto fill = [](gfx::UniformWriter& writer, const void* context) noexcept {
       fill_uniform(writer, *static_cast<const ShaderInfo*>(context));
     };
@@ -1000,6 +1152,7 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
     auto& dst = s_uCache[uSlotIdx];
     dst.frame = curFrame;
     dst.range = range;
+    dst.material = materialOffset;
     dst.key.layoutBits = ukey.layoutBits;
     dst.key.projGen = ukey.projGen;
     dst.key.posMtxGen = ukey.posMtxGen;

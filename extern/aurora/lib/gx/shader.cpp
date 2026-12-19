@@ -1749,6 +1749,25 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     Log.info("Generated shader (hash {:x}): {}", hash, shaderSource);
   }
 
+#ifdef __SWITCH__
+  // Stage137: keep the same field offsets for complete-block fallback and uber
+  // draws. A material hit binds a prior complete block at binding 1. The shader
+  // cache keys the resulting WGSL, including the second declaration.
+  if (!config.sceneConstants && !info.usesPTTexMtx.any() && !info.usedIndTexMtxs.any() &&
+      !info.zFreeze && !info.nbtCache && info.lineMode == 0) {
+    constexpr std::string_view decl = "var<uniform> ubuf: Uniform;";
+    const auto start = shaderSource.find(decl);
+    if (start == std::string::npos) std::abort();
+    shaderSource.insert(start+decl.size(),"\n@group(1) @binding(1)\nvar<uniform> material137: Uniform;");
+    for (size_t i=shaderSource.find("ubuf."); i!=std::string::npos; i=shaderSource.find("ubuf.",i+5)) {
+      const size_t end=shaderSource.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789",i+5);
+      const auto field=shaderSource.substr(i+5,end-i-5);
+      if (field!="render_viewport_size" && field!="logical_viewport_size" && field!="proj" &&
+          field!="depth_range" && field!="postex_mtx" && field!="nrm_mtx")
+        shaderSource.replace(i,4,"material137");
+    }
+  }
+#endif
   return config.sceneConstants ? scene::split_constant_shader(std::move(shaderSource)) : shaderSource; // RL-NX:
 }
 

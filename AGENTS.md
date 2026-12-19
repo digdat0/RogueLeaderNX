@@ -1,34 +1,59 @@
-# RL-NX: handoff for the next agent
+# RL-NX handoff
 
-This is the one current document for the Rogue Leader Switch port. It replaces `README.PORT.md`, the old
-`AGENTS.md`, `switch/README.md`'s status notes, and everything in `docs/` (survey, perf plan, perf TL;DR,
-perf audit, multithread plan and the 280 KB `PERF_HANDOFF.md` evidence log).
-Those files are kept unchanged in `docs/archive/` as history; code comments that cite `PERF_HANDOFF 9.x` or `README 8.x`
-mean those archived files. When something there disagrees with this file,
-this file wins. Use the archive to look up an old measurement (`PERF_HANDOFF.md` §9.x, `README.PORT.md` §8.x),
-never as instructions.
+Updated 2026-12-18 for **v0.2.4 (Stage 137 release)**. This file governs project procedures and records implementation history. [60FPS-PLAN.md](60FPS-PLAN.md) is the current performance roadmap and contains the measurement method, experiment priorities and proposed acceptance tests. Use this summary for current status. Earlier plans in §§7–8, the stage log, `HANDOFF_GUIDE.md` and `docs/archive/` describe earlier builds. Retain their correctness constraints and measured failure cases.
 
-Updated 2026-12-15 at **v0.2.3 (Stage 135)** (originally written 2026-11-29 at Stage 16h).
+**Goal — sustained 60 game frames per second in every mission.** Keep handheld 720p output, retail CPU 1020 MHz, GPU 460.8 MHz handheld profile and EMC 1331 MHz. Preserve game speed, graphics, menu videos, `BP 0x66`, audio and controls. Track display cadence separately from game updates.
 
-**The goal:** a steady **55–60 fps** in all missions:
-- handheld, 720p output;
-- retail CPU clock (1020 MHz);
-- no CPU boost, no lower resolution, full visual/audio parity (including menu videos / `BP 0x66`).
+## Evidence and next steps
 
-**Where things stand (v0.2.3 / Stage 135):**
-- Stable on retail Switch hardware (level-load and quit-level hangs fixed; zero crashes, zero ubershaders, 60 fps cap enforced).
-- **Stage 134 retail hardware baseline (`LOGS 12142026-200257`, stock 1020 MHz / 720p):**
-  - Medium (`1000–1800` draws): **57.74 fps** (`17.32 ms/f` | `R0=15.29`, `R1=9.24`, `C2=7.50`, GPU `9.56 ms`)
-  - Heavy (`1800–2600` draws): **48.71 fps** (`20.53 ms/f` | `R0=19.33`, `R1=14.83`, `C2=11.18`, GPU `14.88 ms`)
-  - Extreme (`2600+`, ~3143 draws / heavy Hoth): **39.86 fps** (`25.09 ms/f` | `R0=22.60`, `R1=19.39`, `C2=14.19`, GPU `18.26 ms`)
-- **Stage 135 (`v0.2.3`, commit `43773e0`):** Built, ELF-verified (`-336 KiB` `.text` shrink; all hot functions fit in 48 KiB L1i), and 80s Ryujinx smoke-tested (`0` errors); awaiting Switch hardware logs.
+**Build 4846 is the hardware baseline.** Keep its NRO and matching ELF for comparisons. The v0.2.4 release rebuild uses the same performance code, default settings, generated functions, compiler profile and section order. Release build **4847** has the same executable code as 4846. Only version strings, timestamps and build IDs differ. The following results belong to 4846.
+
+| Stock handheld gameplay | Five off | Five on | Enabled frame cost |
+|---|---:|---:|---:|
+| First flight, craft 0023 | 54.36 FPS | 59.07 FPS | 16.93 ms |
+| Hoth, craft 0031 | 40.80 FPS | 49.92 FPS | 20.03 ms |
+| Hoth, 2,600+ Aurora draws | 38.22 FPS | 47.23 FPS | 21.17 ms |
+| Hoth, 3,200+ Aurora draws | 34.74 FPS | 43.11 FPS | 23.20 ms |
+
+The enabled Hoth flight had 17 of 10,027 frames over 33.4 ms (0.17%), down from 185 of 6,947 (2.66%). Frames over 50 ms persisted (10 versus 11). Heavy Hoth still needs about 4.50 ms/frame to average 60 FPS. GPU timing was off. These flights do not establish sustained 60 FPS or full visual correctness.
+
+**Release artifact.** [v0.2.4 NRO](https://github.com/digdat0/RogueLeaderNX/releases/download/v0.2.4/RogueLeader-NX.nro) SHA-256 `78009d3bce067011e0f3db4ddfe2b0b4f2e040e2f4e0822b9c0021b5c124ba1b`, [4847 ELF](build-switch/tmp/v0.2.4/RL-NX-4847.elf) ID `afa191f5686f20a92010340f9acbd96b8cccd3c1`. Use the [release inputs](switch/profiles/4846/README.md). Build with low parallelism if memory is limited. The final NRO was linked and packaged serially after parallel memory exhaustion.
+
+**Release source.** v0.2.4 aligns config/GSWE64/hooks.txt, symbols.txt and src/runtime/hle_hot_ranks.cpp with the tested 4846 inputs. Regenerate with FASTMEM and REGCALL when starting from stale generated code. The 14 culling hooks are active. AnimationCurveHot and OrientedSegmentBoxHot remain outside the release hook table. Use the [comparison method](60FPS-PLAN.md#decision) for future measurements.
+
+**Stage 137 consolidated build** — [Hardware NRO](build-switch/tmp/stage137/RogueLeader-NX.nro) and [matching ELF](build-switch/tmp/stage137/RL-NX-stage137-console.elf). Build 4846, FASTMEM probe off, 25,805,654 bytes, ELF ID `f79520fdc4f5a1860a03e421ea45bd1413c18e6f`, SHA-256 `9ea400aa8ec15c5e311e6dea0d81e54070d557ddcc020b2cd062fc45e1a0e4db`. [Successful hardware build log](build-switch/tmp/stage137/resume.log) after reducing compiler concurrency. [Build 4846 installed and verified](build-switch/tmp/stage137/deployment.json) on the test console at /switch/RogueLeader-NX/RogueLeader-NX.nro. Both staged and installed files matched the local NRO byte for byte. The previous build is preserved beside it as RogueLeader-NX.4844.bak.
+
+[Probe 4845 with diagnostics](build-switch/tmp/stage137/smoke-all/log.txt) ran for 120 seconds. All 32 reported comparison windows had zero CPU uniform mismatches. No direct terrain bytes appeared during startup. [Legacy settings smoke](build-switch/tmp/stage137/smoke-defaults/log.txt) reached 6,960 frames over a 180-second run with the new defaults. Ryujinx reported a missing time-zone archive and syncpoint delays in the detailed run. [Host validation](build-switch/tmp/stage137/validate.py) checked 215 generated shader modules and terrain rewind addressing. The console build further restricts direct array reads to mapped MEM1 and rejects reversed FIFO windows. Packet tests passed again after those guards. The subsequent hardware measurements are summarized above.
+
+Play normally at stock clocks. QUEUE FAST, QUEUE WAKE, RENDER CORE2, UBO SPLIT and OPT PACK default on. QUEUE TIMING and 136 DETAIL default off. Existing pre-137 experiment values are superseded until settings.cfg is saved with R2_137_PACK. Other saved options survive. Keep PERF LOG enabled and PROFILER, BRIDGE TIMING and GPU TIMING disabled for ordinary play. The pack changes FIFO reservations, array growth, texture membership and mip checks, and GPU material reuse. Disabling OPT PACK still leaves the two-binding shader layout, native leaf changes, direct physical array lookup, compiler profile and code placement in place. Restore the complete 4844 NRO for binary rollback.
+
+**Earlier queue comparison** — [4844 Hoth](<E:/ROGUELEADER-NXLOGS/LOGS 12182026-153641/log.txt>) improved from 40.75 to 46.42 FPS across 30 common heavy workload groups with all three queue changes together. The matched frame cost is 21.54 ms, about 4.87 ms above budget. Both runs included QUEUE TIMING and excluded UBO SPLIT. There is no isolated attribution to an individual queue switch. [Results and methods](60FPS-PLAN.md#build-4844-hoth-results).
+
+**Build inputs** — Use the checked-in hook configuration with [Stage 137 Sample-PGO](switch/profiles/4846/combined.prof) and [placement](switch/profiles/4846/order.txt). Keep the matching ELF for symbolication. The generated release copy is in build-switch/gen.built137. [Implementation, testing and rollback](60FPS-PLAN.md#stage-137-implementation).
+
+**Earlier evidence** — [Build 4842 Hoth](<E:/ROGUELEADER-NXLOGS/LOGS 12182026-150356/log.txt>) gave 41.22 FPS off and 41.65 with UBO SPLIT across 16 common draw groups. About 9.34 million gameplay checks, zero mismatches, 85.8% material hits and zero complete range hits. Retain this small candidate gain for repeat tests. Queue instrumentation found 4.147 ms/frame of aggregate producer acquisition time at 2600+ draws, 3.116 at begin-frame, no full waits and peak depth 18 of 256. These wall times include scheduling and overlap. Verify changes against the new all-off binary before attributing any gain. Preserve [4842 symbols](build-switch/tmp/stage136cd/RL-NX-stage136cd-console.elf).
+
+**Previous evidence** — [Build 4840 Hoth retest](<E:/ROGUELEADER-NXLOGS/LOGS 12182026-132418/log.txt>) measured 39.30 FPS across clean 2600+ draw windows. Across common draw groups, 39.65 FPS, 22.48 game, 18.59 FIFO and 56.91 total registered CPU ms/frame leave deficits of 8.55 elapsed and 6.91 aggregate CPU ms/frame. [Earlier eight runs](<E:/ROGUELEADER-NXLOGS/LOGS 12182026-125127/log.txt>) showed no robust 136B gain. Preserve both logs and the separate [4840 ELF](build-switch/tmp/stage136/RL-NX-stage136-console.elf). Resolve profiles 003–005 from the retest against that ELF only. FIFO matrix and light copies sampled at 1.159 and 0.458 ms/frame. Queue arbitration warrants measurement before any synchronization rewrite. Keep the preceding Stage 134 GPU correction below.
+
+**Historical 136 build inputs** — Used deko3d, FASTMEM, Stage 133 Sample-PGO and section order. The local generated tree lacked 14 culling hooks. For build 4840, regenerated 8,104 functions with the Stage 130 recompiler and FASTMEM/REGCALL, using a scratch config with the 14 culling pairs from `hle_hot_culling.cpp` verified against the Stage 135 ELF. Excluded the pending AnimationCurveHot and OrientedSegmentBoxHot hooks and their rank references as in the earlier release procedure. The local build inputs are `build-switch/tmp/stage136/config`, `build-switch/gen.built136` and `build-switch/tmp/stage136/build-ranks.cpp`. 136C/D reused these exact build inputs, with the generated copy retained in `build-switch/gen.built136cd`. 136D2 used the same inputs with its generated copy in `build-switch/gen.built136d2`. The prior generated tree and rank source are restored. A plain rebuild with those older inputs may fail to link. Use the pinned ELF for this NRO.
+
+Stage 135 has no isolated baseline in these captures. Use the pinned 4844 log for queue comparisons.
+
+[Stage 134, build 4829](<E:/ROGUELEADER-NXLOGS/LOGS 12142026-200257/log.txt>) ran with profiling and GPU timing enabled. The left columns preserve the historical workload summary. GPU columns are independent sample means grouped by each sampled frame's draw count.
+
+| Draws | Game FPS | ms/frame | Gap to 60 (ms) | Ordinary GPU samples | GPU span (ms) | GPU passes (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1000–1799 | 57.74 | 17.32 | 0.65 | 57 | 6.26 | 4.90 |
+| 1800–2599 | 48.71 | 20.53 | 3.86 | 73 | 7.28 | 5.42 |
+| 2600+ | 39.86 | 25.09 | 8.42 | 85 | 8.78 | 6.35 |
+
+**GPU correction.** Exclude `(draw probe)` summaries from ordinary means. [Every fifth sample adds per-draw waits](switch/deko/gpu_timing.cpp#L168). All 215 ordinary spans fit within 16.67 ms. This supersedes the GPU averages recorded in §11 for Stage 134. Sparse timestamps cannot rule out individual stalls. Disable GPU timing for throughput tests.
+
+**CPU priority.** In 316 extreme level 22 windows, registered CPU work averaged 58.31 ms per game frame against 50 ms available across three cores. Pinned work averaged 21.41 / 22.67 / 7.95 ms on cores 0 / 1 / 2, plus 6.28 ms with uncertain placement. Heavy windows averaged 47.05 ms total with 19.30 ms on Core 1. Confirm demand without profiling overhead before assuming spare capacity or moving work.
+
+**Next steps.** Compare future builds against enabled 4846 using the [roadmap](60FPS-PLAN.md#roadmap). Keep the five defaults and avoid repeating the switch matrix without a specific regression.
+
 - **Release packaging:** GitHub releases ship **exactly two files** — `RogueLeader-NX.nro` and a single zstd-compressed `initial_cache.bin` (auto-extracted on launch into `cache/seed/`, never packed inside RomFS `switch/seed/`).
-
-**Remaining work (Stage 136+, see §11):**
-1. Collect Stage 135 Switch hardware logs + refresh Sample-PGO & `.crt0`-first section ordering.
-2. **Core 0 (`R1`):** 2-UBO split (Slow/Static vs Per-Draw Fast UBO), `dirtyTexMask` + persistent `DirectTexSet` IDs, lock-free TLS refcounting for `wgpuBuffer`/`wgpuBindGroupLayout`, `const char*` pass labels.
-3. **Core 1 (`R0`):** Fast-window `gxNativeFifoAppend` (preserving MEM1 copies), optional `g_rlFmStoreBase` split, drop legacy `kHotVmFns` on next regen.
-4. **Core 2 (`R5` + `R2`):** `s_vtxLayoutDirtyMask` + skip redundant 16-bit max-index scan in `native::active()`, frame-serial retirement replacing per-copy `dkFenceWait`, `fast_draw()` bypassing `OptDrawCheckpoint`/`DrawDiagEnv`.
 
 ---
 
@@ -518,7 +543,7 @@ Do not run `E:\ryujinx 1.4.0` unless the user explicitly selects it again.
 
 ---
 
-## 7. Current state (2026-11-29)
+## 7. Historical baseline (2026-11-29)
 
 ### 7.1 Builds
 
@@ -565,29 +590,9 @@ bound. The profile is a long tail: the top 100 functions are 62 % of the time, t
 
 ---
 
-## 8. Technical plan of action
+## 8. Historical technical plan and implementation constraints
 
-The order is fixed by dependency:
-1. **8.1** blocks everything: you can't measure on a build that hangs.
-2. **8.2** is cheap and runs alongside.
-3. **8.3-8.4** (helper cores) and **8.5** (core-1 code) are the two halves of 60 fps.
-
-### 60 fps arithmetic
-
-The budget is 16.7 ms on every core:
-- **Core 1** (game thread) must do the gen code plus MMIO/HLE plus the CP hand-off in about 15 ms.
-  Today that is 25-40 ms in mission action.
-- **Cores 0 and 2** each carry one frame of Aurora + bridge + deko work. Today that is about 16 ms and
-  24 ms in heavy scenes, and it grows with fps (1.7x more frames each second at 60 than at 35).
-- **Per-draw cost** is the common factor: about 9,800 draws a frame in mission 2. Heavy scenes die on
-  per-draw CPU cost on every thread, not on the GPU.
-
-So 60 needs three things together:
-- the gen about 2x faster;
-- per-draw cost about 2x lower;
-- helper work balanced so that no helper core goes above about 13 ms.
-
-No single change reaches 60. Each item below says what it buys.
+The early phase order and estimates below applied to older builds. Follow [the current roadmap](60FPS-PLAN.md) for new work. Consult §8.8 before repeating experiments and §8.9 for native scene correctness requirements.
 
 ### 8.1 Phase 0: stabilise fastmem and take the baseline (do first)
 
@@ -1663,4 +1668,8 @@ Names below: `S=0x7FDF5E60`, `C=u32[0x80096208]`, `G=u32[0x80095B60]`, `B=0x7FE0
 | **106–121 v0.2.1 Multi-Core + Sample-PGO + Section Ordering (12-08..12-13)** | Commit `97c5fc4` (`v0.2.1`): rolled out iterative Core 0/1/2 optimizations across `ctx.h`, `gx_fifo.cpp`, `gx_bridge.cpp`, `command_processor.cpp`, `direct.cpp`, `backend_*.cpp`, plus Sample-PGO (`RL_NX_SAMPLE_PGO`) and linker `--section-ordering-file` (`RL_NX_SECTION_ORDER`, always keeping `*(.crt0)` first inside `.text : { ... }`). Established clean 23-native build protocol (stripping `hle_AnimationCurveHot` `0x80009ff8u` and `hle_OrientedSegmentBoxHot` `0x7fca8eacu` during build, restoring `build-switch/gen/` and `hle_hot_ranks.cpp` afterward). | Released as `v0.2.1`; major FPS gains across all missions. |
 | **122–134c v0.2.2 Explosion/Hoth Push + Quit-Level Hang Fix + Single `initial_cache.bin` (12-13..12-14)** | Commit `0f8997b` (`v0.2.2`): fixed quit-level hang, enforced 60 fps menu/gameplay ceiling, added single zstd-compressed `initial_cache.bin` side-by-side seed archive (auto-extracted on launch into `cache/seed/`, NOT packed in RomFS `switch/seed/`), and eliminated explosion/Hoth spikes across Core 0/1/2. **Critical lesson from Stage 134a–c:** skipping MEM1 copies in `gx_fifo.cpp` or aggressively caching `BP 0x66` / movie planes broke menu videos and cutscenes; restored exact MEM1 copy and menu video probing (`LOGS 12142026-204152` + user confirmation: menu videos 100% fixed). **Real Switch hardware baseline (`LOGS 12142026-200257`, stock 1020 MHz / 720p):** Medium `57.74 fps` (`17.32 ms/f` | `R0=15.29`, `R1=9.24`, `C2=7.50`, GPU `9.56 ms`), Heavy `48.71 fps` (`20.53 ms/f` | `R0=19.33`, `R1=14.83`, `C2=11.18`, GPU `14.88 ms`), Extreme `39.86 fps` (`25.09 ms/f` | `R0=22.60`, `R1=19.39`, `C2=14.19`, GPU `18.26 ms`). | Released as `v0.2.2` (`RogueLeader-NX.nro` + `initial_cache.bin`). |
 | **135 v0.2.3 L1i Fastmem V→F + Lock-Free Tcache + Non-Blocking DI + Zero-Copy FIFO/Deko3D (12-15)** | Commit `43773e0` (`v0.2.3`, 15 files): (1) **Core 1 (`R0`):** forwarded legacy `rd*V`/`wr*V`/`psq*V` to fastmem `*F` and removed redundant `inArenaN(addr, 8)` in `ctx.h` (shrank NRO `-336 KiB` and pulled all hot functions under Cortex-A57's 48 KiB L1i: `f_7FD24EF4_reg` `47.0→36.3 KiB`, `f_7FD25E08` `39.8→22.4 KiB`, `f_7FCBE5F0_reg` `27.8→10.4 KiB`, `f_7FCC0A00_orig` `25.5→11.2 KiB`); bulk NEON `copy32xN` for unlinked Display List recording in `gx_fifo.cpp` (strictly preserving MEM1 copies); non-blocking `DiAsyncReader::tryConsume` in `hw.cpp` (`+0.5 ms` reschedule instead of stalling Core 1 in `doneCv.wait()`). (2) **Core 0 (`R1`) & Mutexes:** 16-class lock-free per-thread small-block tcache (`<= 1024 B`, 8 B `.tbss` pointer, batched `sMallocCalls`/`sFreeCalls`) in `malloc_switch.c` AND `malloc_switch_new.cpp` (`operator new`); moved `make_texture` GPU allocation outside `kartpad_deko_object_mutex()` in `dk_objects.cpp`; removed redundant `reserve_extra()` in `uniform_writer.hpp`; upgraded `s_texMru` to 2-way set-associative (`256×2`) in `texture.cpp`. (3) **Core 2 (`R5`+`R2`):** cached `s_texDumpOn` + `physPtrFast()` in `gx_bridge.cpp`; fixed sticky `s_cmd` straddle copy-and-erase in `gx_fifo.cpp::parseChunk()`; O(1) `Samp::cachedSlot`/`cachedEpoch` via `sampler_eviction_epoch()` in `dk.h`/`descriptors.cpp`/`dk_objects.*`; `bind_stage()` early-out when `sameStage && slotEnd == 0` in `backend_commands.cpp`; `qm.flushThreshold` `128→512 KiB` in `device.cpp`. Console NRO (`build-switch/tmp/stage135/RL-NX-stage135-console.nro`, `25,781,078 B`, SHA-256 `7C715AD917DB110166826AA7F9C500256475682479326AD65D871F2EBFDB3094`): ELF-verified (`0000000000000000 T _start`, `.tbss=0x5c8`) and 80s Ryujinx smoke-tested on Probe NRO (`2,520` frames, `0` errors, `0` skipped, `0` uber). Released as `v0.2.3`. | **Pending:** Stage 135 retail Switch hardware logs, then PGO/section-order refresh + Stage 136 (Core 0 2-UBO split, `dirtyTexMask`/persistent `DirectTexSet`, lock-free TLS refcounts; Core 1 `gxNativeFifoAppend` fast-window; Core 2 `s_vtxLayoutDirtyMask`, skip redundant 16-bit max-index scan in `native::active()`, frame-serial allocation retirement, `fast_draw()`). **Do NOT retry:** `CpuCached` staging buffers, stack-local 3 KiB cache in `hle_TerrainShadowFilterHot`, skipping MEM1 copy in `gx_fifo.cpp`, or re-enabling ubershaders. |
+| **136A/B** | Added phase and frame correlation, copy/state/UBO counters, heap and core sampling, and report tests. Five guarded paths are independently selectable in Minus → Game. | Ryujinx probe 4839 booted with optimizations off and stayed running for 95 seconds with all five on. The report joined 888 level 0 transition frames. Startup included multi-second stalls and a missing emulator time-zone archive warning. This does not validate missions or every fast path. Hardware performance, live input, mission fidelity and stability remain open. |
+| **136C/D** | Retired five 136B switches after Hoth testing. Split owner uniform serialization, preserved contiguous shader input and added exact frame reuse with diagnostic comparison. Added independent queue timing without replacing the lock. | Build 4842, ELF ID `3bbe5b30380f10b98a1ff45e4ac20349ae8a0266`, NRO SHA-256 `fdbf0579b828c2362e79c845677fdeb0e1ce57722e682eb994a3f723f29360bb`. Two 120-second Ryujinx startup runs used probe 4841. [All on](build-switch/tmp/stage136cd/smoke-on/log.txt) yielded about 156,700 checks, zero reported mismatches, 76,290 material hits and zero complete range hits. [Queue alone](build-switch/tmp/stage136cd/smoke-queue/log.txt) recorded seven timing windows. Synthetic host checks exercised range reuse, invalidation and forced rejection. The emulator reported a missing time-zone archive. Neither run covered Hoth. Physical verification pending. |
+| **136D2 (12-18)** | Aurora render_worker and native_scheduler, Switch thread placement, Minus menu, stage136 counters, PERF LOG and report. Guarded FIFO ring publication, event wait and core 2 override with independent rollback. | Build 4844, ELF ID `ebed0ddd7dc2516cb0bf085d2e54e84a9fb3e02e`, NRO SHA-256 `a4a3753e7faeaa3fc5c4a11a10d07854a9bcdbcae4ace8e506cf97e82996e0c3`. Host stress passed 270,000 frame commands with concurrent sync, all eight combinations and live toggles using simulated Horizon services. Ryujinx probe 4843 verified [direct submissions, event wakes and mask 0x4](build-switch/tmp/stage136d2/smoke-all/log.txt) and [locked control with mask 0x5](build-switch/tmp/stage136d2/smoke-control/log.txt). Startup only. The emulator reported a missing time-zone archive and GPU syncpoint delays. No speed inference. [Installation verified](build-switch/tmp/stage136d2/deployment.json) at `/switch/RogueLeader-NX/RogueLeader-NX.nro` on the test console. Previous NRO preserved as `RogueLeader-NX.4842.bak` and [locally](build-switch/tmp/pre-stage136d2/switch-backup.nro). No settings changes or title launch. Preserve 4842 for cross-build checks. |
+| **137 (12-18)** | Default queue and uniform bundle, NEON model transpose, terrain spans, raw packet reservation, indexed-array growth and texture lookup, dual GPU uniform offsets, hardware Sample-PGO and section ordering. See the current build and rollback notes above. |
 <!-- RL-NX: Stage77 terrain target audit retains function addresses only; user disc/emulator files were read without modification. -->

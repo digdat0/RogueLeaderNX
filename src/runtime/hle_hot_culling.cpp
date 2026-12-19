@@ -152,11 +152,15 @@ bool objectCull(Ctx& c) {
     constexpr unsigned offsets[]={0,16,28,40,52};
 #if defined(__aarch64__)
     // RL-NX (Stage130): Transform sphere center (i=0) first; only transform OBB center+axes (i=1..4) if sphere is accepted (non-oracle).
-    std::array<std::array<float,4>,4> columns{};
-    for(unsigned row=0;row<3;++row)for(unsigned col=0;col<4;++col)
-        columns[col][row]=bflt(ld32be(matrix+16*row+4*col));
-    const auto cx=vld1q_f32(columns[0].data()),cy=vld1q_f32(columns[1].data());
-    const auto cz=vld1q_f32(columns[2].data()),ct=vld1q_f32(columns[3].data());
+    // Stage137: transpose three big-endian model rows in registers. Retain
+    // original paired-single arithmetic and all exceptional-input fallbacks.
+    const auto row137 = [](const u8* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p))); };
+    const auto a137 = vtrnq_f32(row137(matrix),row137(matrix+16));
+    const auto b137 = vtrnq_f32(row137(matrix+32),vdupq_n_f32(0.f));
+    const auto cx=vcombine_f32(vget_low_f32(a137.val[0]),vget_low_f32(b137.val[0]));
+    const auto cy=vcombine_f32(vget_low_f32(a137.val[1]),vget_low_f32(b137.val[1]));
+    const auto cz=vcombine_f32(vget_high_f32(a137.val[0]),vget_high_f32(b137.val[0]));
+    const auto ct=vcombine_f32(vget_high_f32(a137.val[1]),vget_high_f32(b137.val[1]));
     auto xformVec = [&](unsigned i) __attribute__((always_inline)) -> bool {
         const float x=bflt(ld32be(bounds+offsets[i])),y=bflt(ld32be(bounds+offsets[i]+4));
         const float z=bflt(ld32be(bounds+offsets[i]+8));
@@ -422,7 +426,8 @@ void hle_GridStrip8x18Hot(Ctx& c) {
         u32 r3 = (c.r[3] << 16) | (c.r[3] & 0xFFFFu);
         const u32 r4 = (c.r[4] << 16) | (c.r[4] & 0xFFFFu);
         constexpr u32 kStep = 0x00010001u;
-        u8 buf[8 * 147];
+        u8 scratch[8 * 147];
+        u8* buf = gxPacketSpace(scratch,sizeof(scratch));
         u8* p = buf;
         for (int strip = 0; strip < 8; ++strip) {
             u32 r6 = r3;
@@ -444,7 +449,7 @@ void hle_GridStrip8x18Hot(Ctx& c) {
             }
             r3 += r4;
         }
-        gxNativeFifoAppend(buf, sizeof(buf));
+        gxPacketFinish(buf, scratch, sizeof(scratch));
         c.r[3] = r3;
         c.r[4] = r4;
         return;
@@ -478,13 +483,21 @@ void hle_TerrainStrip33C4Hot(Ctx& c) {
                 u32 r27 = ld32be(p30);
                 u32 r3 = c.r[3], r4 = c.r[4], r6 = c.r[6], r8 = c.r[8], r9 = c.r[9], r10 = c.r[10];
                 const float f5 = bflt(ld32be(arenaPtr(0x80099230u)));
-                u8 buf[256 * 11];
+                u8 scratch[256 * 11];
+                u8* buf = gxPacketSpace(scratch,count * 11u);
                 u8* out = buf;
                 float lastF2 = 0.0f, lastP2 = 0.0f;
                 bool ok = true;
+                // Stage137: prove both linear segments once. Cross-page spans
+                // keep the exact leaf checks, including the single row rewind.
+                const u32 first = r26 && r26 < count ? r26 : count;
+                const u8* colors = fastReadSpanLeaf(r27,count);
+                const u8* row0 = fastReadSpanLeaf(r28,first*7u-3u);
+                const u8* row1 = first<count ? fastReadSpanLeaf(r28+first*7u-r25,(count-first)*7u-3u) : nullptr;
                 for (u32 i = 0; i < count; ++i) {
-                    const u8* vptr = fastReadSpanLeaf(r28, 4u);
-                    const u8* cptr = fastReadSpanLeaf(r27, 1u);
+                    const u8* row = i<first ? row0 : row1;
+                    const u8* vptr = row ? row+7u*(i<first ? i : i-first) : fastReadSpanLeaf(r28,4u);
+                    const u8* cptr = colors ? colors+i : fastReadSpanLeaf(r27,1u);
                     if (!vptr || !cptr) [[unlikely]] { ok = false; break; }
                     float f2 = float(s8(vptr[0]));
                     const float p2 = float(s8(vptr[1]));
@@ -514,7 +527,7 @@ void hle_TerrainStrip33C4Hot(Ctx& c) {
                     if (--r26 == 0u) r28 -= r25;
                 }
                 if (ok) [[likely]] {
-                    gxNativeFifoAppend(buf, count * 11u);
+                    gxPacketFinish(buf, scratch, count * 11u);
                     wr32(r11 + 12u, r28);
                     wr32(r30 + 12u, r27);
                     wr32(r31 + 12u, r26);
@@ -708,7 +721,8 @@ void hle_QuadGrid8x8Hot(Ctx& c) {
             c.lr = 0x7FCEBA78u;
             f_80033130(c);
 
-            u8 buf[8 * 8 * 56];
+            u8 scratch[8 * 8 * 56];
+            u8* buf = gxPacketSpace(scratch,sizeof(scratch));
             u8* p = buf;
             const u32 yBe = __builtin_bswap32(fbits(baseY));
             float f4 = c2;
@@ -743,7 +757,7 @@ void hle_QuadGrid8x8Hot(Ctx& c) {
                 lastF1 = f1;
                 f4 = f4 + stepX;
             }
-            gxNativeFifoAppend(buf, sizeof(buf));
+            gxPacketFinish(buf, scratch, sizeof(scratch));
             c.r[1] = sp;
             c.lr = savedLr;
             c.r[3] = 7u;
@@ -799,7 +813,8 @@ static inline void emitGridStripHot(Ctx& c) {
     const u32 r4 = (c.r[4] << 16) | (c.r[4] & 0xFFFFu);
     constexpr u32 kStep = 0x00010001u;
     constexpr u8 kVerts = u8(Pairs * 2);
-    u8 buf[Strips * (3 + Pairs * 16)];
+    u8 scratch[Strips * (3 + Pairs * 16)];
+    u8* buf = gxPacketSpace(scratch,sizeof(scratch));
     u8* p = buf;
     for (int strip = 0; strip < Strips; ++strip) {
         u32 r6 = r3;
@@ -821,7 +836,7 @@ static inline void emitGridStripHot(Ctx& c) {
         }
         if constexpr (AdvanceR3) r3 += r4;
     }
-    gxNativeFifoAppend(buf, sizeof(buf));
+    gxPacketFinish(buf, scratch, sizeof(scratch));
     c.r[3] = r3;
     c.r[4] = r4;
 }

@@ -607,8 +607,6 @@ Entry entries[]={
 {0x80032340u,vertexAttributeFormat,f_80032340_orig},
 {0x80036aecu,tevOrder,f_80036AEC_orig},
 {0x800327d4u,textureCoordinateGenerator,f_800327D4_orig},
-{0x80009ff8u,animationCurve,f_80009FF8_orig},
-{0x7fca8eacu,orientedSegmentBox,f_7FCA8EAC_orig}
 };
 bool enabled(const Entry& entry){return hotMasterOn() && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
 void note(const char* phase,const Entry& entry){
@@ -650,8 +648,6 @@ void hle_VertexDescriptorHot(Ctx& c){runDirect<vertexDescriptor,f_80031E54_orig>
 void hle_VertexAttributeFormatHot(Ctx& c){runDirect<vertexAttributeFormat,f_80032340_orig>(entries[10],c);}
 void hle_TevOrderHot(Ctx& c){runDirect<tevOrder,f_80036AEC_orig>(entries[11],c);}
 void hle_TextureCoordGeneratorHot(Ctx& c){runDirect<textureCoordinateGenerator,f_800327D4_orig>(entries[12],c);}
-void hle_AnimationCurveHot(Ctx& c){runDirect<animationCurve,f_80009FF8_orig>(entries[13],c);}
-void hle_OrientedSegmentBoxHot(Ctx& c){runDirect<orientedSegmentBox,f_7FCA8EAC_orig>(entries[14],c);}
 
 
 

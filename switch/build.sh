@@ -70,6 +70,15 @@ T="$(cygpath -m "$PWD/build-switch/tmp")"
 RUN=("$DKP/msys2/usr/bin/env.exe"
      "PATH=/opt/devkitpro/msys2/usr/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/tools/bin:/usr/bin"
      DEVKITPRO=/opt/devkitpro TMPDIR="$T" TMP="$T" TEMP="$T")
+# RL-NX: Git Bash does not reliably pass the sample profile into devkitPro MSYS2.
+# Pass it explicitly so Clang uses the same profile for clean builds and resumes.
+if [ -n "${RL_NX_SAMPLE_PGO:-}" ]; then
+  if [ ! -f "$RL_NX_SAMPLE_PGO" ]; then
+    echo "Missing RL_NX_SAMPLE_PGO profile: $RL_NX_SAMPLE_PGO" >&2
+    exit 1
+  fi
+  RUN+=("RL_NX_SAMPLE_PGO=$(cygpath -am "$RL_NX_SAMPLE_PGO")")
+fi
 "${RUN[@]}" cmake -S switch -B build-switch -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$(cygpath -u "$PWD")/switch/cmake/SwitchFoxhollow.cmake" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -UCMAKE_NINJA_FORCE_RESPONSE_FILE \

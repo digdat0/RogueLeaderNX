@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "stage136.h"
+#endif
 #include "frame.hpp"
 
 #include "pipeline_cache.hpp"
@@ -497,6 +501,17 @@ void initialize() {
                     .hasDynamicOffset = true,
                 },
         },
+#ifdef __SWITCH__
+        wgpu::BindGroupLayoutEntry{
+            .binding = 1,
+            .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
+            .buffer =
+                wgpu::BufferBindingLayout{
+                    .type = wgpu::BufferBindingType::Uniform,
+                    .hasDynamicOffset = true,
+                },
+        },
+#endif
     };
     const wgpu::BindGroupLayoutDescriptor layoutDesc{
         .label = "Uniform bind group layout",
@@ -510,6 +525,13 @@ void initialize() {
             .buffer = g_resources.uniformBuffer,
             .size = gx::MaxUniformSize,
         },
+#ifdef __SWITCH__
+        wgpu::BindGroupEntry{
+            .binding = 1,
+            .buffer = g_resources.uniformBuffer,
+            .size = gx::MaxUniformSize,
+        },
+#endif
     };
     const wgpu::BindGroupDescriptor bindGroupDescriptor{
         .label = "Uniform bind group",
@@ -671,6 +693,9 @@ bool begin_frame() {
   auto& frame = g_framePackets[frameSlot];
   frame.reset_for_reuse(); // RL-NX (Stage121): retain vector capacities across frames.
   frame.frameId = g_nextFrameId++;
+#ifdef __SWITCH__
+  s136::mark(frame.frameId, s136::RecordOpen);
+#endif
   frame.frameIndex = g_frameIndex;
   frame.stagingBuffer = *stagingSlot;
   prepare_recording();
@@ -696,6 +721,9 @@ bool begin_frame() {
   begin_pipeline_frame();
   render_worker::enqueue_begin_frame(frame.frameId, [frameSlot] {
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
+#ifdef __SWITCH__
+    s136::mark(g_framePackets[frameSlot].frameId, s136::RenderBegin);
+#endif
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
     webgpu::gpu_prof::frame_begin(g_framePackets[frameSlot].encoder);
   });
@@ -715,6 +743,16 @@ void end_frame(EndFrameCallback callback) {
   auto& frame = *recorded.packet;
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
+#ifdef __SWITCH__
+  if (s136::on(s136::Detail)) {
+    s136::mark(frameId, s136::RecordEnd);
+    s136::add(s136::Vert, frame.stats.lastVertSize);
+    s136::add(s136::Idx, frame.stats.lastIndexSize);
+    s136::add(s136::Ubo, frame.stats.lastUniformSize);
+    s136::add(s136::Storage, frame.stats.lastStorageSize);
+    s136::add(s136::Upload, frame.stats.lastTextureUploadSize);
+  }
+#endif
   end_pipeline_frame();
   ++g_frameIndex;
 
@@ -733,9 +771,15 @@ void end_frame(EndFrameCallback callback) {
     g_resources.stats.lastIndexSize = stats.lastIndexSize;
     g_resources.stats.lastStorageSize = stats.lastStorageSize;
     g_resources.stats.lastTextureUploadSize = stats.lastTextureUploadSize;
+#ifdef __SWITCH__
+    s136::mark(packet.frameId, s136::SubmitBegin);
+#endif
     if (callback) {
       callback(encoder, std::move(afterSubmitCallbacks));
     }
+#ifdef __SWITCH__
+    s136::mark(packet.frameId, s136::SubmitEnd);
+#endif
     for (const auto& request : packet.presents) {
       present::submit(request);
     }

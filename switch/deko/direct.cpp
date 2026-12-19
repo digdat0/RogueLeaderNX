@@ -250,7 +250,8 @@ struct GxCommand {
       std::copy(constantOffsets.begin(), constantOffsets.end(), u.offsets.begin());
     } else {
       u.offsets[0] = uniformOffset;
-      u.offsets[1] = u.offsets[2] = u.offsets[3] = u.offsets[4] = 0;
+      u.offsets[1] = constantOffsets[0]; // Stage137: reuse unused scene storage.
+      u.offsets[2] = u.offsets[3] = u.offsets[4] = 0;
     }
     if (bindTextures) { // RL-NX: A null replacement can explicitly clear group 2.
       if (directTexSetId != 0) {
@@ -623,6 +624,7 @@ void gx_draw(const GxDraw& d) {
   cmd.uniformOffset = d.uniformOffset;
   cmd.sceneConstants = d.sceneConstants;
   cmd.constantOffsets = d.constantOffsets;
+  if (!d.sceneConstants) cmd.constantOffsets[0] = d.materialOffset;
   cmd.indexOffset = d.indexOffset;
   cmd.vtx = d.vtxCount;
   cmd.idx = d.indexCount;

@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "../../../switch/deko/stage136.h"
+#endif
 #include "../../../extern/aurora/lib/gx/decoded_stream.hpp" // RL-NX: Stage 67.
 extern "C" int rlnxGxTranslatorActive(); // RL-NX: Stage71 retains producer snapshot lengths.
 extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67 independent control.
@@ -1187,6 +1191,9 @@ void gxGpPoll() {
     }
 }
 void gxGpKick() {
+#ifdef __SWITCH__
+    if (s136::on(s136::Detail)) s136::fifoKick();
+#endif
     flushDecodedLocal(); // RL-NX (Stage100): publish coalesced commands before kicking worker.
     flushRawLocal();     // RL-NX (Stage102): publish coalesced raw bursts before kicking worker.
     if (s_gpAsync && s_gpKickHook) s_gpKickHook();
@@ -1278,8 +1285,51 @@ void burst() { burst32(s_gp); }
 
 // RL-NX: Caller checks readiness before its first side effect. Debug caller attribution uses the original.
 bool gxNativeFifoReady() { return g_oracleIo || (s_fastPipe && !s_callerOn); }
+// Stage137: the uncommitted raw window owns the packet until finish. Require
+// a single linear run in both rings, no breakpoint mode, and room even
+// for the partial tail. A failed leaf leaves the producer cursor untouched.
+u8* gxPacketSpace(u8* scratch, u32 bytes) {
+#ifdef __SWITCH__
+    if (!g_oracleIo && s136::on(s136::Pack) && bytes>=32 && bytes<=16384 &&
+        (s_cpCr & (CR_LINK|CR_READ|CR_BP))==(CR_LINK|CR_READ) &&
+        s_gpAsync && s_gpRaw && s_chunkSink && s_piEnd && s_cpEnd==s_piEnd &&
+        s_cpBase==s_piBase && s_cpEnd>s_cpBase) {
+        const u32 wp=s_piWp & 0x03FFFFE0u, prefix=gpLen();
+        auto* cur=g_rlnxRawFast.cur;
+        if (prefix<32 && cur && g_rlnxRawFast.limit>=cur && size_t(g_rlnxRawFast.limit-cur)>=bytes+prefix &&
+            s_cpRp==wp && s_cpWp==wp && wp>=s_piBase &&
+            wp+bytes+prefix<=s_piEnd && wp+bytes+prefix<=kGuestRamSize) {
+            if (prefix) memcpy(cur,s_gp,prefix);
+            return cur+prefix;
+        }
+    }
+#endif
+    return scratch;
+}
+void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
+    if (packet==scratch) return gxNativeFifoAppend(packet,bytes);
+#ifdef __SWITCH__
+    const u32 total=gpLen()+bytes, run=total & ~31u;
+    auto* cur=g_rlnxRawFast.cur;
+    const u32 wp=s_cpWp;
+    copy32xN(g_ram+wp,cur,run);
+    if (total!=run) memcpy(s_gp,cur+run,total-run);
+    gpSetLen(total-run);
+    s_piWp=(s_piWp & 0x20000000u) | (wp+run);
+    s_cpWp=s_cpRp=wp+run;
+    s_stats.bytes+=run;
+    g_rlnxRawFast.cur+=run;
+    g_rlnxRawFast.len+=run;
+    g_rlnxRawFast.wrLocal+=run;
+    s136::add(s136::FifoBytes,bytes);
+    s136::add(s136::DirectBytes,run);
+#endif
+}
 void gxNativeFifoAppend(const u8* bytes,u32 length) {
     if(g_oracleIo)return;
+#ifdef __SWITCH__
+    s136::add(s136::FifoBytes,length);
+#endif
     // RL-NX (Stage130): Single-shot fast path for <=32B GX packets (BP/CP/XF/DL) using the 64B s_gp buffer.
     // Eliminates head+tail split and 5-branch bit-decomposition ladder on every small packet.
     if (length <= 32u) [[likely]] {
@@ -1309,6 +1359,9 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
             s_cpWp = ncp;
             s_cpRp = ncp;
+#ifdef __SWITCH__
+            s136::add(s136::DualBytes,32);
+#endif
             copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
             g_rlnxRawFast.cur = cur + 32u;
             g_rlnxRawFast.len += 32u;
@@ -1371,6 +1424,9 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         // RL-NX (Stage124): Fused single-pass NEON dual-copy into MEM1 + raw ring eliminates libc memmove.
         u8* cur = g_rlnxRawFast.cur;
         if (s_chunkSink && cur && cur + run <= g_rlnxRawFast.limit) [[likely]] {
+#ifdef __SWITCH__
+            s136::add(s136::DualBytes,run);
+#endif
             copy32xN_dual(dst, cur, bytes, run);
             g_rlnxRawFast.cur = cur + run;
             g_rlnxRawFast.len += run;

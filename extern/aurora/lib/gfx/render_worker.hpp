@@ -58,7 +58,12 @@ private:
   std::vector<QueueItem> m_ring;
   size_t m_head = 0;
   size_t m_tail = 0;
-  size_t m_count = 0;
+#ifdef __SWITCH__
+  // 136D2: one publisher at a time, even when a sync or shutdown producer
+  // overlaps FIFO traffic. The consumer never waits on this flag.
+  std::atomic_flag m_publishing = ATOMIC_FLAG_INIT;
+  void enter_publisher();
+#endif
   std::atomic<size_t> m_sizeAtomic{0};
   std::atomic<bool> m_closedAtomic{false};
   std::atomic<bool> m_consumerWaiting{false};

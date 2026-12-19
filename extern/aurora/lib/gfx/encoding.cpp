@@ -313,6 +313,7 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
           .directTexSetId = directTexId,
           .bindTextures = scene || (directTexId != 0) || bool(data.bindGroups.textureBindGroup), // RL-NX: Null may still replace group 2.
           .uniformOffset = data.uniformRange.offset,
+          .materialOffset = data.uniformRange.material,
           // RL-NX (Stage90): Null geometry on a scene draw binds the pass's default frame ring.
           .storageOverride = (scene && scene_draw_payload(command.data.draw).geometry) ? scene_draw_payload(command.data.draw).geometry->storage_group().Get() : nullptr,
           .indexOverride = (scene && scene_draw_payload(command.data.draw).geometry) ? scene_draw_payload(command.data.draw).geometry->index_buffer().Get() : nullptr,

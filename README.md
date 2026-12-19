@@ -8,11 +8,11 @@ recompilation of the game.
 
 This repo and NRO do not include any Nintendo assets. You need your own legally obtained copy of Star Wars Rogue Squadron II: Rogue Leader, dumped to an .iso file or compressed to an .rvz file with Dolphin. We do not condone piracy and will not respond to requests for game image files!
 
-> Status: **v0.2.3** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
-> Major CPU, fastmem, GX mesh caching, multi-core, lock-free allocator, and deko3d optimizations over
-> earlier releases, plus fixes for level-load and quit-level hangs. Menus and medium missions run at
-> 55–60 fps; heavy ground battles (e.g. Hoth) run at 40–50 fps and are being optimized toward a steady
-> 60 fps. Placing `initial_cache.bin` next to the NRO eliminates most first-run shader compile stutter.
+> Status: **v0.2.4** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
+> The five performance options below are enabled by default. On the development build used for this
+> release (4846), two stock handheld flights averaged 59.07 FPS and 49.92 FPS on Hoth respectively.
+> Heavy Hoth combat still drops below 60 FPS. New shaders may stutter on first use.
+
 ## What you need
 
 - A Nintendo Switch running custom firmware with the Homebrew Menu (hbmenu).
@@ -38,7 +38,7 @@ sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one ima
 
 - **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
 - **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
-- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so v0.2.3 generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
+- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so v0.2.4 generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
 
 | Folder | What is in it |
 |---|---|
@@ -68,6 +68,13 @@ game sees no controller input.
 | RUMBLE | controller vibration on or off (on by default) |
 | HD TEXTURES | uses the HD texture pack, if one is installed (below) |
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
+| UBO SPLIT | reuses unchanged material data (on) |
+| QUEUE FAST | reduces locking when submitting render work (on) |
+| QUEUE WAKE | signals the render worker when work arrives (on) |
+| RENDER CORE2 | requests CPU core 2 for the render worker (on) |
+| OPT PACK | enables faster geometry, texture and uniform handling (on) |
+| PERF LOG | records performance summaries for troubleshooting |
+| PROFILER, GPU TIMING, BRIDGE TIMING, 136 DETAIL, QUEUE TIMING | diagnostic tools, normally off |
 | UPDATE | looks for a newer release on GitHub and installs it |
 
 Settings are remembered between runs. Delete `config/settings.cfg` to go back to the defaults.

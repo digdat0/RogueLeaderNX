@@ -5,6 +5,7 @@
 // registers through melee_nx_perf_thread and place_thread applies the current policy. The - menu can change
 // the policy at run time, which moves every registered thread at once.
 #include "perf_switch.h"
+#include "../deko/stage136.h"
 #include <switch.h>
 #include <algorithm>  // RL-NX: std::min (rlnx_perf_threads)
 #include <array>
@@ -195,7 +196,7 @@ extern "C" int melee_nx_opt(const char* key, int fallback) {
 
 namespace {
 // Thread handles by role, saved when each thread registers, so the menu can move them later.
-Handle g_roleHandles[5] = {}; // game, FIFO, render, shader worker (unused), audio
+std::atomic<Handle> g_roleHandles[5]{}; // game, FIFO, render, shader worker (unused), audio
 const char* const kAffinityNames[] = {"baseline", "main", "split", "tuned", "game"};
 
 // Puts one registered thread where the current policy wants it. Called from the thread itself at start and
@@ -249,6 +250,11 @@ void place_thread(int role, Handle handle, const char* name, bool live) {
             break;
         }
     }
+    // 136D2: preserve policy selection so disabling the override restores it.
+    if (role == 2 && s136::on(s136::RenderCore2) && (allowed & 4u)) {
+        target = 2;
+        mask = 4;
+    }
     // target -1: leave the thread alone; -2: ideal core -1 (no preference, as threads start) with the mask.
     const Result set_rc = target == -1 ? 0
                           : target == -2 ? svcSetThreadCoreMask(handle, -1, mask)
@@ -264,6 +270,14 @@ void place_thread(int role, Handle handle, const char* name, bool live) {
 const char* const kRoleNames[] = {"Main thread", "Aurora FIFO processor", "Aurora render worker", "",
                                   "RL-NX audio"};
 } // namespace
+void s136::applyRenderCore() {
+    const Handle h = g_roleHandles[2].load(std::memory_order_acquire);
+    if (h) place_thread(2,h,kRoleNames[2],true);
+}
+bool s136::fifoProducer() {
+    return threadGetCurHandle()==g_roleHandles[1].load(std::memory_order_acquire);
+}
+
 
 // Maps a thread name to its role, saves its handle, sets the audio thread's priority and places it.
 extern "C" void melee_nx_perf_thread(const char* name) {

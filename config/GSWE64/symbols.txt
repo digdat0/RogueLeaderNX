@@ -164,7 +164,17 @@
 80032340 VertexAttributeFormatHot
 80036AEC TevOrderHot
 800327D4 TextureCoordGeneratorHot
-# RL-NX: Stage 57 bounded animation record sampling.
-80009FF8 AnimationCurveHot
-# RL-NX: Stage 59 oriented segment/box interval clipping.
-7FCA8EAC OrientedSegmentBoxHot
+8000538C MemmoveHot
+7FCC20A4 GridStrip8x18Hot
+7FCC33C4 TerrainStrip33C4Hot
+7FD28EEC SphereFrustum6Hot
+7FD27108 MatrixCachePushHot
+7FCEB9EC QuadGrid8x8Hot
+7FC8EE04 QuatMulHot
+7FCC21B4 GridStrip4x10Hot
+7FCC2264 GridStrip2x6Hot
+7FCC22E4 GridStrip1x4Hot
+7FCC3494 TerrainStrip3494Hot
+7FCC37DC TerrainStrip37DCHot
+7FCC1B8C TerrainGrid1B8CHot
+7FCBED90 TerrainShadowFilterHot

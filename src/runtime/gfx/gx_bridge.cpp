@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "../../../switch/deko/stage136.h"
+#endif
 // Renders the game's GX command stream with Aurora.
 //
 // Aurora decodes raw BP/CP/XF registers and draws itself, but it takes memory references
@@ -798,6 +802,10 @@ void* workerMain(void*) {
 #endif
         }
 #ifdef __SWITCH__
+        if (s136::on(s136::Detail)) {
+            s136::sample(2);
+            s136::add(s136::BridgeBytes,w-r);
+        }
         BridgeWorkScope timing(BridgeWork::Parse);  // RL-NX: only around queued worker work.
 #endif
         while (r != w) {
@@ -851,6 +859,9 @@ void* workerMain(void*) {
             }
         }
         s_ringRd.store(r, std::memory_order_seq_cst);
+#ifdef __SWITCH__
+        if (s136::on(s136::Detail)) s136::boundary(s136::BridgeEnd);
+#endif
         if (r >= s_waitFor.load(std::memory_order_seq_cst)) {
             { std::lock_guard<std::mutex> lk(s_ringMx); }
             s_doneCv.notify_all();
@@ -1262,6 +1273,7 @@ void endFrame() {
     touchDraw();
     const u64 endStart = tbNow();
 #ifdef __SWITCH__
+    s136::boundary(s136::GameEnd);
     rlProfMark(1);  // RL-NX: the profiler's "game" section ends here
 #endif
     // RL-NX: R2_STATS - how much of the command stream the renderer has not decoded yet, sampled where the
@@ -1328,10 +1340,19 @@ void sendArray(u32 n, u32 need) {
     u32 target = need;
     if (hint.base == a.base && hint.size > target) target = hint.size;
     u32 size = a.sentSize ? a.sentSize : 256;
+#ifdef __SWITCH__
+    // Stage137: learn actual demand instead of rounding the high-water hint
+    // up to the next power of two. Grow geometrically only on a real resend.
+    if (s136::on(s136::Pack)) {
+        if (a.sentSize) target = std::max(target,a.sentSize + a.sentSize/2);
+        size = (target + 255u) & ~255u;
+    } else
+#endif
     while (size < target) size *= 2;
     const u32 maxSize = kMem1Mapped - (a.base & 0x01FFFFFF);
     if (size > maxSize) size = maxSize;
-    u8* host = physPtr(a.base, size);
+    u8* host = (a.base < kMem1Mapped && size <= kMem1Mapped-a.base)
+        ? g_ram+a.base : physPtr(a.base, size);
     if (!host) return;
     // RL-NX (Stage122): Reset hint.size on base collision so small arrays never inherit a colliding large array's size.
     if (hint.base != a.base) {
@@ -1348,6 +1369,11 @@ void sendArray(u32 n, u32 need) {
         fifo::write_u32(size);
         fifo::write_u8(0);  // big-endian data
     }
+#ifdef __SWITCH__
+    s136::add(s136::Requested,need);
+    s136::add(s136::Sent,size);
+    if (a.sentSize) s136::add(s136::Resend);
+#endif
     a.sentSize = size;
     s_arraySends++;
     s_arrayBytes += size;
@@ -1393,6 +1419,7 @@ void decodeArrayLayout(ArrayLayout& layout, const std::array<u32, 5>& registers)
     layout.components=(A&1)?3:2;layout.componentSize=compSize(layout.compType);
     layout.frac=(A>>4)&31;layout.matrixOffset=(lo&1)?0:-1;
 }
+
 
 #ifdef __SWITCH__
 // RL-NX: As with s_arrays, the active bridge consumer owns these entries, even in inline mode.
@@ -1565,9 +1592,15 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
                     const u32 need = (u32(dlSlot->maxIdx[k]) + 1u) * p16[k].stride + 16u;
                     if (need > s_arrays[p16[k].array].sentSize) sendArray(p16[k].array, need);
                 }
+#ifdef __SWITCH__
+                s136::add(s136::Cached);
+#endif
                 return layout;
             }
         }
+#ifdef __SWITCH__
+        s136::add(s136::Scans);
+#endif
         u32 maxOut[4] = {0, 0, 0, 0};
         if (n16 == 1) {
             const u32 o0 = p16[0].offset;
@@ -1952,7 +1985,21 @@ struct CopyDest {
 std::unordered_map<u32, CopyDest> s_copyDests;
 // RL-NX (Stage106): Tiny flat address mirror of s_copyDests (~1-8 entries) avoids unordered_map lookups per texture bind.
 std::vector<u32> s_copyDestAddrs;
+// Stage137: exact membership for all 21-bit IMAGE3 addresses. The owner
+// updates this even while the pack is off, so live switches need no rebuild.
+static std::array<u64, 1u<<15> s_copyBits{};
+static void markCopy137(u32 addr,bool present) {
+    if (addr >= (1u<<26)) return;
+    const u64 bit = u64(1)<<((addr>>5)&63u);
+    auto& word=s_copyBits[addr>>11];
+    if (present) word |= bit;
+    else word &= ~bit;
+}
 inline bool hasCopyDest(u32 addr) noexcept {
+#ifdef __SWITCH__
+    if (s136::on(s136::Pack) && addr<(1u<<26) && !(addr&31u))
+        return (s_copyBits[addr>>11] >> ((addr>>5)&63u)) & 1u;
+#endif
     for (u32 a : s_copyDestAddrs) if (a == addr) return true;
     return false;
 }
@@ -2244,6 +2291,7 @@ void prepareTextures() {
                 } else {
                     s_copyDests.erase(it);
                     std::erase(s_copyDestAddrs, addr);
+                    markCopy137(addr,false);
                     outDestroyCopy(host); // RL-NX: Stage71.
                 }
             }
@@ -2382,7 +2430,7 @@ void prepareCopy(u32 cp) {
     rl_pm.copyTexPx += u64(w) * h;
     {
         const auto [itCopy, insertedCopy] = s_copyDests.emplace(dest, CopyDest{});
-        if (insertedCopy) s_copyDestAddrs.push_back(dest);
+        if (insertedCopy) { s_copyDestAddrs.push_back(dest); markCopy137(dest,true); }
         CopyDest& d = itCopy->second;
         const u32 fmt = copyFormat(cp);
         d.w = dw;
@@ -4001,6 +4049,20 @@ void onCommand(const u8* p,u32 len) {
                     else if (idx >= 0x08 && idx < 0x0C) affectsTex = true;
                     else if (idx < 0x04) affectsTex = ((v ^ prev) & 0xE0u) != 0;
                     else if (idx < 0x08) affectsTex = ((v ^ prev) & 0xFF00u) != 0;
+#ifdef __SWITCH__
+                    // Compare the effective mip request before dirtying a slot.
+                    // Preserve image, TLUT, movie, frame and copy invalidations.
+                    static const bool dumping137 = texdump::directory()!=nullptr;
+                    if (affectsTex && idx<8 && s136::on(s136::Pack) && !s_statsOn && !s_strictOn && !s_flatOn && !dumping137) {
+                        const u32 modeBase=reg & ~4u;
+                        const auto mipKey=[](u32 m0,u32 m1) {
+                            const u32 filter=(m0>>5)&7u, lod=(m1>>8)&255u;
+                            return lod && ((filter&3u)==1u || (filter&3u)==2u) ? 1u+lod/16u : 0u;
+                        };
+                        const u32 m0=s_bp[modeBase], m1=s_bp[modeBase+4];
+                        affectsTex=mipKey(idx<4 ? prev : m0,idx<4 ? m1 : prev)!=mipKey(m0,m1);
+                    }
+#endif
                     if (affectsTex) {
                         const u32 slot = (idx & 3) + (reg >= 0xA0 ? 4 : 0);
                         s_tex[slot].dirty = true;

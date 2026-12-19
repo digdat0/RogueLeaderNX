@@ -59,6 +59,18 @@ static MLOCK_T malloc_global_mutex = 0;  // dlmalloc's global lock (initialisati
 // Relaxed counters: a few ns per call, read every 30 s.
 static uint64_t sMallocCalls;
 static uint64_t sFreeCalls;
+// RL-NX (Stage136): 1/64 sampled blocks. Collisions drop samples.
+// Sample p and TLS tag together under a nonblocking per-slot try lock.
+static unsigned char trace136;
+static struct { unsigned char busy; void* ptr; void* owner; } owners136[4096];
+static uint64_t matches136, cross136, ordinal136;
+void rl136heap(int enabled, uint64_t* v) {
+    __atomic_store_n(&trace136,enabled,__ATOMIC_RELAXED);
+    v[0]=__atomic_load_n(&sMallocCalls,__ATOMIC_RELAXED);
+    v[1]=__atomic_load_n(&sFreeCalls,__ATOMIC_RELAXED);
+    v[2]=__atomic_load_n(&matches136,__ATOMIC_RELAXED);
+    v[3]=__atomic_load_n(&cross136,__ATOMIC_RELAXED);
+}
 
 // Caller sampling: every 256th allocation adds its return address to a small open-addressing table.
 // Allocations through operator new pass the real caller (malloc_switch_new.cpp); for the rest it is the
@@ -209,7 +221,22 @@ static inline uint32_t track_hash(uintptr_t p) { return (uint32_t)((p >> 4) * 26
 // Remembers allocation p (n bytes, for caller) if it is the sampled one.
 // Only with the - menu's Extra logging on (log_switch.h): off, an allocation costs one flag load here, and
 // free()'s lookup ends at the first probe once the table has emptied.
+static inline void trace_owner136(void* p, int alloc) {
+    if(!__atomic_load_n(&trace136,__ATOMIC_RELAXED) || !p) return;
+    unsigned i=(((uintptr_t)p>>4)^((uintptr_t)p>>16))&4095;
+    if(__atomic_test_and_set(&owners136[i].busy,__ATOMIC_ACQUIRE)) return;
+    if(alloc) {
+        owners136[i].ptr=(__atomic_fetch_add(&ordinal136,1,__ATOMIC_RELAXED)&63)?NULL:p;
+        owners136[i].owner=&t_tcache;
+    } else if(owners136[i].ptr==p) {
+        __atomic_fetch_add(&matches136,1,__ATOMIC_RELAXED);
+        if(owners136[i].owner!=&t_tcache) __atomic_fetch_add(&cross136,1,__ATOMIC_RELAXED);
+        owners136[i].ptr=NULL;
+    }
+    __atomic_clear(&owners136[i].busy,__ATOMIC_RELEASE);
+}
 void rl_heap_track(void* p, size_t n, uintptr_t caller) {
+  trace_owner136(p,1);
   if (p == NULL || !rl_log_extra() ||(__atomic_fetch_add(&sTrackTick, 1, __ATOMIC_RELAXED) & (TRACK_EVERY - 1)) != 0) {
     return;
   }
@@ -360,6 +387,7 @@ void* malloc(size_t n) {
 }
 void free(void* p) {
   if (p != NULL) {
+    trace_owner136(p,0);
     struct RlTcache* tc = t_tcache;
     if (__builtin_expect(tc != NULL, 1)) {
       if (++tc->freeBatch >= 64u) {

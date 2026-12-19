@@ -1,3 +1,7 @@
+// RL-NX (Stage136): optional hardware experiments.
+#ifdef __SWITCH__
+#include "stage136.h"
+#endif
 #include "command_processor.hpp"
 #include "compiled_mesh.hpp" // RL-NX: Stage75 persistent compiled geometry.
 #include "fifo.hpp" // RL-NX: Stage71 direct draw-done callback.
@@ -274,6 +278,7 @@ struct DrawCache {
   u8 lineMode = 0;
   bool hasPipeline = false;
   gfx::Range uniformRange{};
+  u32 materialOffset = UINT32_MAX;
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -1558,9 +1563,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   }
 
   const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+#ifdef __SWITCH__
+  s136::add(s136::UniformCalls);
+  if (uniformValid) s136::add(s136::UniformSame);
+#endif
   if (!uniformValid) {
+    cache.materialOffset = UINT32_MAX;
     cache.uniformRange = useUber ? build_uber_uniform(cache.config.shaderConfig, cache.shaderInfo)
-                                 : build_uniform(cache.shaderInfo);
+                                 : build_uniform(cache.shaderInfo, cache.materialOffset);
     cache.uniformUber = useUber;
     cache.zFreezePlaneGen = state.zFreezePlaneGen;
     cache.nbtCacheGen = state.nbtCacheGen;
@@ -1592,7 +1602,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       .bindGroups = cache.bindGroups,
       .vertRange = vertRange,
       .idxRange = idxRange,
-      .uniformRange = cache.uniformRange,
+      .uniformRange = {cache.uniformRange.offset, cache.materialOffset == UINT32_MAX ? cache.uniformRange.offset : cache.materialOffset},
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,

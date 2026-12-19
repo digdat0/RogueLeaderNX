@@ -18,17 +18,33 @@ from collections import defaultdict
 KV = re.compile(r"(\w+)=([-\w.]+)")
 
 
-def parse(path):
-    lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+def session_lines(path):
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        lines = stream.read().splitlines()
     start = 0
     for i, l in enumerate(lines):
-        if "RL-NX (Rogue Leader)" in l and "build" in l:
+        if ("RL-NX (Rogue Leader)" in l or l.startswith("RogueLeader-NX v")) and "build" in l:
             start = i
-    build = lines[start] if lines else ""
+    return lines[start:]
+
+
+def parse(path):
+    lines = session_lines(path)
+    build = lines[0] if lines else ""
     secs, hitches = [], []
     cur = None
-    for l in lines[start:]:
-        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|pm-wk|pm-uniform|pm-index|pm-terrain|pm-terrain-native|hitch)\] (.*)", l)
+    switches = {}
+    changed = False
+    for l in lines:
+        # Menu and PERF LOG use different time origins. Use log order and
+        # exclude the window straddling a live change from steady tests.
+        toggle = re.search(r'\s(136|menu)\s*\]\s+R2_13[67]_(SPLIT|QUEUE|DETAIL|FAST|WAKE|CORE2|PACK)=([01])\b', l)
+        if toggle:
+            source, key, value = toggle.groups()
+            switches[key] = int(value)
+            changed |= source == 'menu'
+
+        m = re.search(r"\[(pm|pm-mem|pm-gx|pm-dk|pm-thr|pm-wk|pm-uniform|pm-index|pm-terrain|pm-terrain-native|pm-copy|pm-state|pm-pack|pm-136|pm-phase|pm-core|pm-ubo|pm-split|pm-queue|pm-lock|pm-wake|pm-drain|hitch)\] (.*)", l)
         if not m:
             continue
         kind, rest = m.groups()
@@ -44,9 +60,15 @@ def parse(path):
             if "t" not in kv:
                 continue  # the on/off and legend lines
             cur = {"pm": kv}
+            if switches.keys() - {'DETAIL'}:
+                cur['config136'] = 'changing' if changed else '+'.join(
+                    k.lower() for k in ('FAST','WAKE','CORE2','SPLIT','PACK','QUEUE','DETAIL') if switches.get(k)) or 'off'
+            changed = False
             secs.append(cur)
         elif cur is not None and kv.get("t") == cur["pm"].get("t"):
-            if kind == 'pm-terrain':  # RL-NX: retain all three rows in each window.
+            if kind == 'pm-core' and 'role' in kv:
+                cur.setdefault(kind, {})[kv['role']] = kv
+            elif kind == 'pm-terrain':  # RL-NX: retain all three rows in each window.
                 cur.setdefault('terrain', {})[kv['root']] = kv
             else:
                 cur[kind] = kv
@@ -84,6 +106,167 @@ def elapsed_totals(rows):
         else:
             excluded += 1  # Missing/zero-rate legacy windows have unknowable duration.
     return seconds, frames, excluded
+
+
+
+# RL-NX Stage136. Per-frame traces and sampled GPU summaries have distinct
+# clocks. Only group a GPU sample by its own draw count.
+GPU = re.compile(r'gpu time #\d+ frame \d+: ([\d.]+) ms from first pass to present; '
+                 r'\d+ passes ([\d.]+) ms \((\d+) draws\), between passes ([\d.]+) ms(.*)')
+BANDS = ('0-999', '1000-1799', '1800-2599', '2600+', 'unknown')
+CORE = ('c0', 'c1', 'c2', 'unassigned')
+
+
+def band(n):
+    return BANDS[-1] if n is None else BANDS[sum(n >= i for i in (1000, 1800, 2600))]
+
+
+def gpu_groups(lines):
+    groups = defaultdict(list)
+    for line in lines:
+        m = GPU.search(line)
+        if m:
+            span, passes, draws, gap, flags = m.groups()
+            groups[band(int(draws)), 'draw probe' in flags].append(tuple(map(float, (span, passes, gap))))
+    return groups
+
+
+def cpu_ms(rows):
+    """Use identical windows for all four buckets. Preserve zero-frame elapsed time."""
+    work = [0.] * 4
+    frames = 0
+    for r in rows:
+        v = r.get('pm-thr', {})
+        sec, count, _ = elapsed_totals([r])
+        if sec and all(isinstance(v.get(k), (float, int)) for k in CORE):
+            for i, key in enumerate(CORE):
+                work[i] += 10 * v[key] * sec
+            frames += count
+    return [x / frames for x in work] if frames else []
+
+
+def tails(values):
+    if not values:
+        return 'no samples'
+    values = sorted(values)
+    return 'n=%d p50/p95/p99/max ms ' % len(values) + '/'.join(
+        '%.3f' % values[(p * len(values) - 1) // 100] for p in (50, 95, 99, 100))
+
+
+def split_phase(value):
+    try:
+        name, start, stop = value.split(':')
+        if name in ('menu', 'load', 'action') and 0 <= float(start) < float(stop):
+            return name, float(start), float(stop)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('expected menu:START:END, load:START:END or action:START:END (seconds)')
+
+
+def phase_at(phases, t, duration=0):
+    for name, start, stop in phases:
+        if start <= t-duration and t <= stop:
+            return name
+    return 'unmarked'
+
+
+def summary(rows, phases):
+    buckets = defaultdict(list)
+    for row in rows:
+        pm = row['pm']
+        phase = phase_at(phases, pm['t'], elapsed_totals([row])[0])
+        if phase == 'unmarked':
+            phase = row.get('pm-phase', {}).get('phase', phase)
+            if phase == 'transition' and pm.get('disc_kib', 0) >= 256:
+                phase = 'load_candidate'
+        config = row.get('config136')
+        if config:
+            phase += ' 136=' + config
+        buckets[phase, int(pm.get('lvl', -1)), band(row.get('pm-gx', {}).get('au_draws'))].append(row)
+    print('\n== Window groups by phase, level and Aurora draws (CPU ms/frame)')
+    for (phase, lvl, load), group in sorted(buckets.items()):
+        s, n, _ = elapsed_totals(group)
+        c = cpu_ms(group)
+        print('%s level=%d draws=%s windows=%d frames=%d fps=%s %s' % (
+            phase, lvl, load, len(group), n, ('%.2f' % (n/s)) if s else '?',
+            ('c0=%.2f c1=%.2f c2=%.2f unassigned=%.2f total=%.2f' % (*c, sum(c))) if c else 'CPU unavailable'))
+        for tag in ('pm-copy', 'pm-state', 'pm-pack', 'pm-ubo', 'pm-split', 'pm-136', 'pm-drain'):
+            keys = sorted({k for r in group for k in r.get(tag, {})} - {'t', 'panel'})
+            if keys:
+                print('  '+tag+' per frame '+' '.join('%s=%.3f' % (k, frame_weighted(group, k, tag)) for k in keys))
+        queue = [r for r in group if 'pm-queue' in r]
+        if queue:
+            keys = sorted({k for r in queue for k in r['pm-queue']} - {'t','depth_sum'})
+            def avg(k):
+                return frame_weighted(queue,k,'pm-queue')
+            def value(k):
+                if k.startswith('max_'):
+                    return max(r['pm-queue'].get(k,0) for r in queue)
+                return avg(k)
+            depth = avg('depth_sum') / avg('push') if avg('push') else 0
+            print('  pm-queue windows=%d mean_depth=%.2f ' % (len(queue), depth) +
+                  ' '.join('%s=%.5f' % (k, value(k)) for k in keys))
+        # 136D2 counters are rates per game frame except for window maxima.
+        # Keep optional lines separate so lost lines never dilute denominators.
+        for tag in ('pm-lock','pm-wake'):
+            valid = [r for r in group if tag in r]
+            if not valid:
+                continue
+            keys = sorted({k for r in valid for k in r[tag]} - {'t'})
+            vals = {k: max(r[tag].get(k,0) for r in valid) if k.startswith('max_')
+                    else frame_weighted(valid,k,tag) for k in keys}
+            if tag == 'pm-wake' and vals.get('samples',0):
+                vals['mean_lag_us'] = 1000*vals['lag_ms']/vals['samples']
+            if tag == 'pm-lock' and vals.get('contended',0):
+                vals['mean_contended_us'] = 1000*vals['contended_ms']/vals['contended']
+            print('  %s windows=%d ' % (tag,len(valid)) +
+                  ' '.join('%s=%.5f' % (k,v) for k,v in vals.items()))
+        for role in ('game', 'fifo', 'bridge', 'render'):
+            samples = [r['pm-core'][role] for r in group if role in r.get('pm-core', {})]
+            if samples:
+                print('  %s core observations 0/1/2/3: ' % role +
+                      '/'.join(str(int(sum(v.get('c%d' % i, 0) for v in samples))) for i in range(4)))
+
+
+def trace_report(lines, args):
+    frames, paths = [], {}
+    for line in lines:
+        if '[pm-frame]' in line or '[pm-path]' in line:
+            v = dict(KV.findall(line))
+            try:
+                if '[pm-path]' in line:
+                    paths[v['id']] = {k:int(v[k]) for k in ('open','handoff','bridge_last','fifo_end','render_begin','submit','done')}
+                elif args.t0 <= float(v['t']) <= args.t1 and (args.level is None or int(v['lvl']) == args.level):
+                    phase = phase_at(args.phase, float(v['t']))
+                    if phase == 'unmarked':
+                        phase = v.get('phase','unmarked')
+                    frames.append((phase, int(v['lvl']), v['id'], int(v['total_us'])/1000))
+            except (KeyError, ValueError):
+                continue  # partial final log record
+    grouped = defaultdict(list)
+    for phase, lvl, fid, ms in frames:
+        grouped[phase, lvl].append((fid, ms))
+    for (phase, lvl), group in sorted(grouped.items()):
+        print('\n== Observed game intervals %s level=%d %s' % (phase, lvl, tails([v for _, v in group])))
+        for a, b in [('handoff','fifo_end'), ('fifo_end','submit'), ('submit','done'), ('open','done')]:
+            spans = [(paths[i][b]-paths[i][a])/1000 for i,_ in group
+                     if i in paths and 0 < paths[i][a] <= paths[i][b]]
+            print('   %s to %s (overlap possible) %s' % (a, b, tails(spans)))
+        for fid, ms in sorted(group, key=lambda x:-x[1])[:3]:
+            p = paths.get(fid)
+            if p and p['open']:
+                offsets = ' '.join('%s=%.3f' % (k,(v-p['open'])/1000) for k,v in p.items() if v)
+                print('   slow id=%s %.3f ms, offsets from recording open (ms) %s' % (fid, ms, offsets))
+    gpu = gpu_groups(lines)
+    if gpu:
+        print('\n== GPU whole session (independent of level/time filters), means in ms')
+        for load in BANDS:
+            for probe in (False, True):
+                data = gpu.get((load, probe))
+                if data:
+                    print('   %s %s n=%d span=%.2f passes=%.2f gaps=%.2f max_span=%.2f' %
+                          (load, 'probe' if probe else 'ordinary', len(data),
+                           *(sum(col)/len(data) for col in zip(*data)), max(a for a,_,_ in data)))
 
 
 def report(rows, title):
@@ -131,16 +314,9 @@ def report(rows, title):
             if k != "t" and k not in core_keys and isinstance(v, float):  # RL-NX:
                 thr[k].append(v)
     print("   thread CPU %: " + ", ".join("%s %.0f" % (k, sum(v) / len(v)) for k, v in thr.items()))
-    # RL-NX: Convert each window using its observed FPS, then weight by frames.
-    core_ms = []
-    for key in core_keys:
-        samples = [(r["pm-thr"][key], r["pm"]["fps"], r["pm"]["frames"]) for r in rows
-                   if key in r.get("pm-thr", {}) and r["pm"].get("fps", 0) > 0 and r["pm"].get("frames", 0) > 0]
-        if samples:
-            busy_ms = sum(10 * percent * frames / fps for percent, fps, frames in samples)
-            core_ms.append("%s %.2f" % (key, busy_ms / sum(frames for _, _, frames in samples)))
-    if core_ms:
-        print("   registered threads, CPU ms/game frame: " + ", ".join(core_ms))
+    core = cpu_ms(rows)
+    if core:
+        print("   registered CPU ms/game frame: c0 %.2f c1 %.2f c2 %.2f unassigned %.2f total %.2f" % (*core, sum(core)))
     # RL-NX: The FIFO reports per-window totals of eliminated staging copies.
     uniform_rows = [row for row in rows if 'pm-uniform' in row]
     if uniform_rows:
@@ -189,20 +365,28 @@ def main():
     ap.add_argument("--from", dest="t0", type=float, default=0)
     ap.add_argument("--to", dest="t1", type=float, default=1e12)
     ap.add_argument("--hitches", type=int, default=15)
+    ap.add_argument("--phase", action="append", type=split_phase, default=[], help="repeat for phase intervals e.g. action:15:115")
     a = ap.parse_args()
+    a.phase.sort(key=lambda item:item[1])
+    if any(left[2] > right[1] for left,right in zip(a.phase,a.phase[1:])):
+        ap.error("phase intervals overlap")
     build, secs, hitches = parse(a.log)
     print(build)
+    trace_report(session_lines(a.log), a)
     if not secs:
         sys.exit("no [pm] lines: this run had PERF LOG off, or the build predates it")
     secs = [r for r in secs if a.t0 <= r["pm"]["t"] <= a.t1]
+    if a.level is not None:
+        secs = [r for r in secs if r["pm"].get("lvl") == a.level]
+    summary(secs, a.phase)
     by = defaultdict(list)
     for r in secs:
         by[int(r["pm"].get("lvl", -1))].append(r)
-    report(secs, "whole run")
+    if a.level is None: report(secs, "selected windows")
     for lvl in sorted(by):
         if a.level is None or lvl == a.level:
             report(by[lvl], "level %d" % lvl)
-    if hitches:
+    if hitches and a.level is None and a.t0 == 0 and a.t1 == 1e12:
         print("\n== worst hitches (ms; game = game thread, present = hand-off)")
         for hch in sorted(hitches, key=lambda x: -x.get("ms", 0))[: a.hitches]:
             print("   " + " ".join("%s=%s" % (k, ("%g" % v) if isinstance(v, float) else v) for k, v in hch.items()))
