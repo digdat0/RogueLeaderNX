@@ -74,6 +74,9 @@ add_subdirectory("${MELEE_AURORA_SOURCE}" aurora)
 # Expose the shared Switch integration headers to Aurora.
 target_include_directories(aurora_gx PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 target_include_directories(aurora_core PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+# RL-NX (Stage158): Build Aurora GX and Core at -O3 (was GCC RelWithDebInfo -O2) for Core 0 Hoth 10k+ headroom.
+target_compile_options(aurora_gx PRIVATE -O3)
+target_compile_options(aurora_core PRIVATE -O3)
 
 # Native renderer: its library, the Aurora definition and the link list (MELEE_GFX_LINK_LIBS).
 # RL-NX: optional for the bring-up order. OFF is the "boot headless" milestone: Aurora runs its Dawn

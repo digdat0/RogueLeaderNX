@@ -97,6 +97,29 @@ void rlnxNativeJobsSet(bool on) {
 extern "C" bool rlnxNativeArray(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain) {
     return rlnxNativeJobsEnabled()&&execute(run,context,elements,grain,true);
 }
+// RL-NX (Stage158): Overlap a single independent native task on Core 2 (s_workers[1]) with caller work on Core 1.
+extern "C" bool rlnxNativeCore2(void(*workerRun)(void*),void* workerCtx,void(*callerRun)(void*),void* callerCtx) {
+    if(!rlnxNativeJobsEnabled() || !workerRun || !callerRun || !s_workers[1].started)return false;
+    if(s_slot.test_and_set(std::memory_order_acquire)) {
+        s_busy.fetch_add(1,std::memory_order_relaxed);return false;
+    }
+    struct Core2Tramp { void(*fn)(void*); void* ctx; };
+    Core2Tramp tramp{workerRun,workerCtx};
+    auto& w=s_workers[1];
+    w.done.store(false,std::memory_order_relaxed);
+    w.job={[](void* p,uint32_t,uint32_t){ auto* t=static_cast<Core2Tramp*>(p); t->fn(t->ctx); },&tramp,0,1,true};
+    w.pending.store(true,std::memory_order_release);ueventSignal(&w.work);
+    const auto start=armGetSystemTick();
+    callerRun(callerCtx);
+    const auto waitStart=armGetSystemTick();
+    while(!w.done.load(std::memory_order_acquire))
+        waitSingle(waiterForUEvent(&w.finished),kWaitSlice);
+    s_caller.fetch_add(waitStart-start,std::memory_order_relaxed);
+    s_wait.fetch_add(armGetSystemTick()-waitStart,std::memory_order_relaxed);
+    s_batches.fetch_add(1,std::memory_order_relaxed);
+    s_slot.clear(std::memory_order_release);
+    return true;
+}
 RlNativeJobTotals rlnxNativeJobTotals() {
     return {s_batches.load(std::memory_order_relaxed),s_elements.load(std::memory_order_relaxed),
             s_caller.load(std::memory_order_relaxed),s_worker.load(std::memory_order_relaxed),

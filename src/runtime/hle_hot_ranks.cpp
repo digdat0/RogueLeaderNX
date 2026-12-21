@@ -152,14 +152,49 @@ bool objectTagMatch(Ctx& c) {
 
 // RL-NX: Stage 48 candidate. GXBegin can submit its three-byte primitive
 // header directly when both SDK dirty-state paths are already clean.
+// RL-NX (Stage150): why GXBegin (80033130) declines, cumulative (game thread only, relaxed load+store).
+// 0 calls, 1 trace/watch/irq, 2 FIFO not ready, 3 stack/spans, 4 dirty state[0], 5 dirty state[+1264].
+std::atomic<u64> s_beginWhy[6];
+inline bool beginWhy(unsigned k){s_beginWhy[k].store(s_beginWhy[k].load(std::memory_order_relaxed)+1,std::memory_order_relaxed);return false;}
 bool beginPrimitiveClean(Ctx& c) {
-    if(g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo) || !gxNativeFifoReady())return false;
-    if(c.r[1]<0x80000028u || c.r[1]>0x8ffffff8u)return false;
+    beginWhy(0);  // RL-NX (Stage150)
+    if(g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo))return beginWhy(1);
+    if(!gxNativeFifoReady())return beginWhy(2);
+    if(c.r[1]<0x80000028u || c.r[1]>0x8ffffff8u)return beginWhy(3);
     const u8* root=nativeSpan(0x80095b60,4,false);
     u8* frame=nativeSpan(c.r[1]-40,48,true);
-    if(!root || !frame || nativeOverlap(root,4,frame,48))return false;
+    if(!root || !frame || nativeOverlap(root,4,frame,48))return beginWhy(3);
     const u8* state=nativeSpan(ld32be(root),0x4f4,false);
-    if(!state || nativeOverlap(state,0x4f4,frame,48) || ld32be(state) || ld32be(state+1264))return false;
+    if(!state || nativeOverlap(state,0x4f4,frame,48))return beginWhy(3);
+    if(ld32be(state) || ld32be(state+1264)) [[unlikely]] {
+        // RL-NX (Stage151): dirty GX state. Mirror f_80033130_orig: build its 40-byte frame, call the same
+        // flush helpers in the same order (each bit re-read after the previous call), clear state+0x4F0,
+        // run the state[0] helper, then append the primitive header. Counters 4/5 now count dirty calls taken here.
+        if(ld32be(state))beginWhy(4);
+        if(ld32be(state+1264))beginWhy(5);
+        u8* const M=memBase();
+        const u32 sp=c.r[1],a3=c.r[3],a4=c.r[4],a5=c.r[5];
+        st32be(frame+44,c.lr);st32be(frame,sp);
+        st32be(frame+0x24,c.r[31]);st32be(frame+0x20,c.r[30]);st32be(frame+0x1c,c.r[29]);
+        const u32 r1=sp-40;c.r[1]=r1;
+        const u32 r6=rd32S(M,0x80095b60u);
+        if(rd32(M,r6+0x4f0u)){
+            if(rd32(M,r6+0x4f0u)&1u){c.lr=0x80033170u;c.r[1]=r1;(void)f_80035A40_reg(c,c.r[4],c.r[5]);}
+            if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&2u){c.lr=0x80033184u;(void)f_800361D4_reg(c,c.r[5]);}
+            if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&4u){c.lr=0x80033198u;(void)f_80033438_reg(c);}
+            if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&8u){c.lr=0x800331acu;c.r[1]=r1;(void)f_8003218C_reg(c);}
+            {const u32 r3=rd32S(M,0x80095b60u);
+             if(rd32(M,r3+0x4f0u)&16u){c.lr=0x800331c0u;c.r[3]=r3;c.r[6]=r6;f_8003269C(c);}}
+            wr32P(M,rd32S(M,0x80095b60u)+0x4f0u,0);
+        }
+        if(rd32(M,rd32S(M,0x80095b60u))){c.lr=0x800331e0u;(void)f_8003320C_reg(c);}
+        native_fifo::Packet<3> packet;packet.byte(a4|a3);packet.half(a5);
+        gxNativeFifoAppend(packet.bytes.data(),packet.length);
+        c.lr=rd32S(M,r1+0x2cu);
+        c.r[31]=rd32S(M,r1+0x24u);c.r[30]=rd32S(M,r1+0x20u);c.r[29]=rd32S(M,r1+0x1cu);
+        c.r[1]=sp;c.r[3]=0xcc010000u;
+        return true;
+    }
     native_fifo::Packet<3> packet;packet.byte(c.r[3]|c.r[4]);packet.half(c.r[5]);
     st32be(frame+44,c.lr);
     gxNativeFifoAppend(packet.bytes.data(),packet.length);
@@ -273,7 +308,8 @@ bool vertexDescriptor(Ctx& c) {
         target=ld32be(slot);
     }
     struct Field {u32 target;unsigned offset,shift,width;bool returnsField;};
-    constexpr Field fields[]={
+    // RL-NX (Stage158): static constexpr eliminates 320B stack memmove on every GXSetVtxDesc call.
+    static constexpr Field fields[]={
         {0x80031e74,20,0,1,false},{0x80031e8c,20,1,1,true},
         {0x80031eac,20,2,1,true},{0x80031ecc,20,3,1,true},
         {0x80031eec,20,4,1,true},{0x80031f0c,20,5,1,true},
@@ -285,7 +321,10 @@ bool vertexDescriptor(Ctx& c) {
         {0x800320b4,24,8,2,true},{0x800320d4,24,10,2,true},
         {0x800320f4,24,12,2,true},{0x80032114,24,14,2,true}
     };
-    const Field* field=nullptr;for(const auto& entry:fields)if(entry.target==target){field=&entry;break;}
+    const Field* field=nullptr;
+    if (selector < 10u && fields[selector].target == target) field = &fields[selector];
+    else if (selector >= 11u && selector <= 20u && fields[selector - 1u].target == target) field = &fields[selector - 1u];
+    else { for(const auto& entry:fields)if(entry.target==target){field=&entry;break;} }
     const bool flag=target==0x80031facu || target==0x80031fd4u;
     if(!field && !flag && target!=0x80032130u)return false;
     u32 low=ld32be(state+20),high=ld32be(state+24),normal=ld32be(state+1048),returned=value;
@@ -323,7 +362,8 @@ bool vertexAttributeFormat(Ctx& c) {
         if(!slot || nativeOverlap(slot,4,state,0x4f4))return false;target=ld32be(slot);
     }
     struct Fields {u32 target;unsigned word,countShift,typeShift,fractionWord,fractionShift;bool fraction;};
-    constexpr Fields fields[]={
+    // RL-NX (Stage158): static constexpr eliminates 264B stack memmove on every GXSetVtxAttrFmt call.
+    static constexpr Fields fields[]={
         {0x8003237c,0,0,1,0,4,true},{0x8003241c,0,13,14,0,0,false},
         {0x80032448,0,17,18,0,0,false},{0x80032474,0,21,22,0,25,true},
         {0x800324b4,1,0,1,1,4,true},{0x800324f0,1,9,10,1,13,true},
@@ -331,7 +371,10 @@ bool vertexAttributeFormat(Ctx& c) {
         {0x800325b0,2,5,6,2,9,true},{0x800325f0,2,14,15,2,18,true},
         {0x80032630,2,23,24,2,27,true}
     };
-    const Fields* field=nullptr;for(const auto& entry:fields)if(entry.target==target){field=&entry;break;}
+    const Fields* field=nullptr;
+    if (attribute == 9u && fields[0].target == target) field = &fields[0];
+    else if (attribute >= 11u && attribute <= 20u && fields[attribute - 10u].target == target) field = &fields[attribute - 10u];
+    else { for(const auto& entry:fields)if(entry.target==target){field=&entry;break;} }
     const bool normal=target==0x800323b8u;
     if(!field && !normal && target!=0x80032668u)return false;
     std::array<u32,3> words;for(unsigned i=0;i<3;++i)words[i]=ld32be(state+28+32*i+4*format);
@@ -632,6 +675,8 @@ __attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c){
 }
 } // namespace
 void hotRanksTotals(const char* phase){for(const auto& entry:entries)note(phase,entry);}
+// RL-NX (Stage150): GXBegin decline reasons for perfmon_switch.cpp [pm-150] (6 values, s_beginWhy order).
+extern "C" void rlnxBeginCleanWhy(uint64_t* out){for(unsigned i=0;i<6;++i)out[i]=s_beginWhy[i].load(std::memory_order_relaxed);}
 void hotRanksBoot(bool on){for(auto& entry:entries)entry.disabled=hotFunctionDisabled(entry.address);groupOn.store(on);}
 void setHotRanks(bool on){groupOn.store(on);hotRanksTotals("ranks");}
 bool hotRanksOn(){return groupOn.load();}

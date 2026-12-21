@@ -47,6 +47,9 @@ void end_frame() noexcept;
 void shutdown() noexcept;
 
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept;
+// RL-NX (Stage147): exact test for skipping the binding invalidation after a repeat copy, and its counts.
+bool copy_binding_unchanged(const void* previousHandle, bool previousSameKey, const void* handle) noexcept;
+void copy_invalidation_counts(uint64_t& invalidated, uint64_t& skipped) noexcept;
 
 // Internal resolvers exposed for cache tests.
 gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj);

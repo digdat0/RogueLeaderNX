@@ -79,16 +79,23 @@ struct Event {
     std::mutex m;
     std::condition_variable cv;
     bool set = false;
+    bool waiting = false; // RL-NX (Stage158): Only call cv.notify_one() when a waiter is actually parked.
     void signal() {
+        bool wake = false;
         {
             std::lock_guard lk(m);
             set = true;
+            wake = waiting;
         }
-        cv.notify_one();
+        if (wake) cv.notify_one();
     }
     void wait(u64 us) {
         std::unique_lock lk(m);
-        cv.wait_for(lk, std::chrono::microseconds(us), [this] { return set; });
+        if (!set) {
+            waiting = true;
+            cv.wait_for(lk, std::chrono::microseconds(us), [this] { return set; });
+            waiting = false;
+        }
         set = false;
     }
 };

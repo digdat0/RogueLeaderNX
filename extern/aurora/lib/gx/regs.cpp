@@ -297,6 +297,7 @@ void bp_tlut_load(u8, u32 value) noexcept {
     slot.loadTlut0 = g_gxState.bpRegCache[0x64];
     slot.numEntries = static_cast<u16>(reg_get(value, 10, 10) + 1);
   }
+  g_gxState.dirtyTexMask = 0xFFu; // RL-NX (Stage152): TLUT change can affect any paletted texture slot.
 }
 
 // TEV color combiner stages (0xC0, 0xC2, ... 0xDE)
@@ -513,8 +514,9 @@ void bp_tex(u8 reg, u32 value) noexcept {
     slot.image3 = value;
     break;
   default:
-    break;
+    return;
   }
+  g_gxState.dirtyTexMask |= static_cast<u8>(1u << texMapId); // RL-NX (Stage152): Mark only modified texture slot dirty.
 }
 
 void bp_unhandled(u8 reg, u32 value) noexcept {
@@ -1061,7 +1063,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
 #endif
     if (diff) {
-      g_gxState.dirty |= DirtyUniform;
+      g_gxState.dirty |= DirtyUniformMtx; // RL-NX (Stage154): posMtx-only uniform delta
       g_gxState.posMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
       ++g_gxState.posMtxGen;
     }
@@ -1076,9 +1078,37 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     CHECK(startOffset == 0 && (len == 8 || len == 12), "XF TexMtx sub-copy unsupported: offs={}, len={}", startOffset,
           len);
 
-    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    // RL-NX (Stage103/154): NEON bswap + XOR-OR change detect on AArch64 for texMtx (4/8/12 words).
     u32* flat = reinterpret_cast<u32*>(&g_gxState.texMtxs[mtxIdx]);
     u32 diff = 0;
+#if defined(__aarch64__)
+    if (e == std::endian::big) [[likely]] {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      u32 i = 0;
+      for (; i + 4 <= len; i += 4) {
+        uint8x16_t raw = vld1q_u8(data + i * 4);
+        uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(raw));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+      for (; i < len; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        w = __builtin_bswap32(w);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    } else {
+      for (u32 i = 0; i < len; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    }
+#else
     if (e == std::endian::big) [[likely]] {
       for (u32 i = 0; i < len; i++) {
         u32 w;
@@ -1095,8 +1125,9 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[i] = w;
       }
     }
+#endif
     if (diff) {
-      g_gxState.dirty |= DirtyUniform;
+      g_gxState.dirty |= DirtyUniformMtx; // RL-NX (Stage154): texMtx-only uniform delta
       g_gxState.texMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage122)
       ++g_gxState.texMtxGen;
     }
@@ -1133,7 +1164,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
       }
     }
     if (diff) {
-      g_gxState.dirty |= DirtyUniform;
+      g_gxState.dirty |= DirtyUniformMtx; // RL-NX (Stage154): nrmMtx-only uniform delta
       g_gxState.nrmMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
       ++g_gxState.nrmMtxGen;
     }
@@ -1167,8 +1198,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     }
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
-      g_gxState.texMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage122)
-      ++g_gxState.texMtxGen;
+      ++g_gxState.ptTexMtxGen; // RL-NX (Stage156b): track ptTexMtx mutations separately from texMtxDirtyMask.
     }
     return true;
   }

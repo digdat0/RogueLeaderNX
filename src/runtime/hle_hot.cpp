@@ -83,25 +83,46 @@ bool selectCachedLights(Ctx& c) {
     u32 arg4 = 0x7fe00000u;
     s32 slot = 0;
     const u8* point = nullptr;
+    float px = 0.f, py = 0.f, pz = 0.f; // RL-NX (Stage158): Hoist object position decode out of light loop.
+    // RL-NX (Stage158): Pre-resolve the 6 VM pages covering lights+28..lights+80*255+96 (0x7FE06000..0x7FE0B000)
+    // once per call to skip nativeSpan() + 2x nativeOverlap() on every iteration of the 256-light loop.
+    constexpr u32 kLightPageBase = 0x7fe06000u;
+    const u8* lightPages[6]{};
+    for (unsigned p = 0; p < 6; ++p) {
+        const u8* pg = nativeSpan(kLightPageBase + (p << 12), 4096u, false);
+        if (pg && !nativeOverlap(pg, 4096u, frame, 72) && !nativeOverlap(pg, 4096u, shared + 12, 12)) {
+            lightPages[p] = pg;
+        }
+    }
     for (s32 i = 0; i < count; ++i) {
         if (g_irqPending) {
             if (!g_oracleIo) return false;
             oracleSafepoint(); // RL-NX: Stage 41. The muted reference counts each taken edge.
         }
-        const u8* record = readable(lights + 80u * indices[i] + 28u, 68);
+        const u32 recAddr = lights + 80u * indices[i] + 28u;
+        const u32 pageOff = recAddr & 0xfffu;
+        const u32 pageIdx = (recAddr - kLightPageBase) >> 12;
+        const u8* record = (recAddr >= kLightPageBase && pageIdx < 6u && pageOff <= 4096u - 68u && lightPages[pageIdx])
+                               ? (lightPages[pageIdx] + pageOff)
+                               : readable(recAddr, 68);
         if (!record) return false;
         if (!(ld32be(record + 8) & filter)) continue;
         const u32 type = ld32be(record);
         if (type != 1 && type != 2 && type != 3) continue;
         const u32 bit = 1u << slot;
         if (type != 1) {
-            if (!point) point = readable(c.r[3], 12);
-            if (!point) return false;
+            if (!point) {
+                point = readable(c.r[3], 12);
+                if (!point) return false;
+                px = bflt(ld32be(point));
+                py = bflt(ld32be(point + 4));
+                pz = bflt(ld32be(point + 8));
+            }
             result2 = bflt(ld32be(record + 28));
             lane2 = bflt(ld32be(record + 32));
-            const float dx = bflt(ld32be(point)) - result2;
-            const float dy = bflt(ld32be(point + 4)) - lane2;
-            result1 = lane1 = bflt(ld32be(point + 8)) - bflt(ld32be(record + 36));
+            const float dx = px - result2;
+            const float dy = py - lane2;
+            result1 = lane1 = pz - bflt(ld32be(record + 36));
             const float distance = fmaF(result1, result1, dx * dx) + dy * dy;
             const float reach = radius + multiplier * bflt(ld32be(record + 64));
             if (distance >= reach * reach) continue;

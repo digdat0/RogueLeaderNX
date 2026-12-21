@@ -608,7 +608,7 @@ void clear_prepared_resources() noexcept {
   sLastBind = {};
   for (auto& e : sBindMru) { e.touchedFrame = UINT32_MAX; e.cacheEpoch = 0; e.groups = {}; }
 }
-GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { // RL-NX (Stage155): dirtyMask fast path
   ZoneScoped;
 
   const unsigned usedMask = static_cast<unsigned>((info.sampledTextures | info.sampledIndTextures).to_ulong());
@@ -617,7 +617,8 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     return {};
   }
 
-  // RL-NX (Stage106/117/121): Collect only active texture slots first and probe 4-entry MRU before building full key.
+  // RL-NX (Stage106/117/121/155): Collect active texture slots (reusing unchanged sLastBind slots when dirtyMask
+  // is a proper subset of usedMask), compute keyHash in the same pass, and probe sBindMru.
   const bool prepared = true;
   const bool recordStats = rlnxGxPreparedOn() != 0;
   const uintptr_t emptyView = reinterpret_cast<uintptr_t>(sEmptyTextureView.Get());
@@ -635,8 +636,8 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
 #endif
   std::array<uintptr_t, MaxTextures> activeViews;
   std::array<uintptr_t, MaxTextures> activeSamplers;
-  // RL-NX (Stage125/131/133): Fast-path compare against sLastBind.
-  bool sameLast =
+  // RL-NX (Stage125/131/133/155): Fast-path compare & partial slot reuse against sLastBind.
+  const bool lastHeaderValid =
 #ifdef AURORA_GFX_DEKO3D
       directTex
           ? (sLastBind.groups.directTexSetId != 0 && sLastBind.touchedFrame == curFrame &&
@@ -646,30 +647,35 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
           (sLastBind.groups.textureBindGroup != 0 && sLastBind.usedMask == usedMask &&
            sLastBind.generation == curGen && sLastBind.layout == curLayout &&
            (curFrame - sLastBind.touchedFrame) < 60u && sLastBind.cacheEpoch == curEpoch);
+  bool sameLast = lastHeaderValid;
+  const unsigned refreshMask = lastHeaderValid ? (usedMask & static_cast<unsigned>(dirtyMask)) : usedMask;
+  uint64_t keyHash = rlnx::gxprep::mix(curGen ^ (uint64_t(usedMask) << 48), curLayout);
   unsigned m = usedMask;
   while (m != 0) {
     const u32 i = static_cast<u32>(__builtin_ctz(m));
+    const unsigned bit = 1u << i;
     m &= m - 1u;
-    const auto& tex = g_gxState.textures[i];
-    if (const auto* r = tex.get_ref()) {
-      activeViews[i] = reinterpret_cast<uintptr_t>(r->sampleTextureView.Get());
-      activeSamplers[i] = reinterpret_cast<uintptr_t>(prepared_sampler(i, tex));
+    if ((refreshMask & bit) == 0u) [[likely]] {
+      activeViews[i] = sLastBind.views[i];
+      activeSamplers[i] = sLastBind.samplers[i];
     } else {
-      activeViews[i] = emptyView;
-      activeSamplers[i] = emptySampler;
+      const auto& tex = g_gxState.textures[i];
+      if (const auto* r = tex.get_ref()) {
+        activeViews[i] = reinterpret_cast<uintptr_t>(r->sampleTextureView.Get());
+        activeSamplers[i] = reinterpret_cast<uintptr_t>(prepared_sampler(i, tex));
+      } else {
+        activeViews[i] = emptyView;
+        activeSamplers[i] = emptySampler;
+      }
+      if (sameLast && (sLastBind.views[i] != activeViews[i] || sLastBind.samplers[i] != activeSamplers[i])) {
+        sameLast = false;
+      }
     }
-    if (sameLast && (sLastBind.views[i] != activeViews[i] || sLastBind.samplers[i] != activeSamplers[i])) {
-      sameLast = false;
-    }
+    keyHash = rlnx::gxprep::mix(rlnx::gxprep::mix(keyHash, activeViews[i]), activeSamplers[i]);
   }
   if (sameLast) [[likely]] {
     if (recordStats) rlnx::gxprep::note(2);
     return sLastBind.groups;
-  }
-  uint64_t keyHash = rlnx::gxprep::mix(curGen ^ (uint64_t(usedMask) << 48), curLayout);
-  for (unsigned hm = usedMask; hm != 0; hm &= hm - 1u) {
-    const u32 i = static_cast<u32>(__builtin_ctz(hm));
-    keyHash = rlnx::gxprep::mix(rlnx::gxprep::mix(keyHash, activeViews[i]), activeSamplers[i]);
   }
   auto updateLast = [&](const GXBindGroups& groups) {
     sLastBind.usedMask = usedMask;

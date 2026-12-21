@@ -5,6 +5,23 @@
 
 #include "present_fsh_dksh.h"
 #include "present_vsh_dksh.h"
+
+// RL-NX (Stage157): Preload presentation shaders before shader caches so a full code block can never starve them.
+namespace {
+DkShader g_presentVs{}, g_presentFs{};
+bool g_presentLoaded = false;
+} // namespace
+
+namespace swdk {
+void present_shaders_preload() {
+  if (g_presentLoaded)
+    return;
+  g_presentLoaded = swdk::code_load(g_presentVs, present_vsh_dksh, present_vsh_dksh_size, "present vertex") &&
+                    swdk::code_load(g_presentFs, present_fsh_dksh, present_fsh_dksh_size, "present fragment");
+  if (!g_presentLoaded)
+    swdk::fatal("Cannot load presentation shaders");
+}
+} // namespace swdk
 // Presents Aurora's finished frame texture: draws it scaled to the 1280x720 swapchain image with a
 // linear filter (shaders/present_*.glsl) and queues the image for display. Called from Aurora's end of
 // frame on the render worker.
@@ -42,15 +59,9 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
     DkImageView view;
     DkShader vs, fs;
   };
-  static DkShader vs{}, fs{};
-  static bool loaded = false;
-  if (!loaded) {
-    loaded = swdk::code_load(vs, present_vsh_dksh, present_vsh_dksh_size, "present vertex") &&
-             swdk::code_load(fs, present_fsh_dksh, present_fsh_dksh_size, "present fragment");
-    if (!loaded)
-      swdk::fatal("Cannot load presentation shaders");
-  }
-  Picture picture{presentView, vs, fs};
+  // RL-NX (Stage157): Ensure presentation shaders are loaded (already preloaded at init before shader caches).
+  swdk::present_shaders_preload();
+  Picture picture{presentView, g_presentVs, g_presentFs};
   swdk::frame_present(
       [](void *data, int stage) {
         if (stage != 1)

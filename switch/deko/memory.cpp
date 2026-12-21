@@ -388,6 +388,28 @@ bool frame_done(uint64_t frame) {
     return false;
 }
 
+// RL-NX (Stage152): Idle epoch & bounded frame wait for fence-free Allocation retirement.
+static std::atomic<uint64_t> g_idleEpoch{0};
+uint64_t idle_epoch() { return g_idleEpoch.load(std::memory_order_acquire); }
+void bump_idle_epoch() { g_idleEpoch.fetch_add(1, std::memory_order_release); }
+
+bool frame_wait(uint64_t frame, uint64_t timeoutNs) {
+    if (frame_done(frame)) return true;
+    DkFence fenceCopy{};
+    {
+        std::lock_guard<std::mutex> lock(g_fenceMutex);
+        Slot& s = g_slots[frame % kFrames];
+        if (s.frame != frame) return s.frame > frame;
+        if (!s.fenced) return false;
+        fenceCopy = s.fence;
+    }
+    if (dkFenceWait(&fenceCopy, timeoutNs) == DkResult_Success) {
+        note_completed(frame);
+        return true;
+    }
+    return false;
+}
+
 // Bump allocation from this frame's stream slice; reset at frame_begin when the slot comes round again.
 StreamAlloc stream_alloc(uint32_t size, uint32_t alignment) {
     Slot& s = g_slots[g_slot];

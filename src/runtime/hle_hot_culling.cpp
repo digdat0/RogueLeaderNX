@@ -436,7 +436,7 @@ void hle_MemmoveHot(Ctx& c) {
 // 0x7FCC20A4: 8x18 triangle-strip grid index emitter (304 wrP -> single 1,176-byte gxNativeFifoAppend).
 #if defined(__SWITCH__) && defined(__aarch64__)
 template<unsigned Rows, unsigned Pairs, bool Advance=true>
-static void writeGrid140(Ctx& c, u8* packet, u8* scratch, unsigned before) {
+static void writeGrid140(Ctx& c, u8* packet, u8* scratch, unsigned before, bool haltedDirect=false) { // RL-NX (Stage154)
     // Two identical BE words per vertex. Advance packed words as unsigned
     // 32-bit lanes so a low-half overflow carries exactly as in the guest.
     // RL-NX (Stage139): tile state and geometry share one raw reservation.
@@ -453,7 +453,7 @@ static void writeGrid140(Ctx& c, u8* packet, u8* scratch, unsigned before) {
         }
         if constexpr(Advance) start+=step;
     }
-    gxPacketFinish(packet,scratch,size);
+    gxCommitFinish(packet,scratch,size,haltedDirect); // RL-NX (Stage154)
     c.r[3]=start; c.r[4]=step;
     // RL-NX (Stage139): record the actual producer shape and destination.
     s136::note138(s136::Grid);
@@ -463,7 +463,9 @@ static void writeGrid140(Ctx& c, u8* packet, u8* scratch, unsigned before) {
 template<unsigned Rows, unsigned Pairs, bool Advance=true>
 static void gridPacket138(Ctx& c) {
     u8 scratch[Rows*(3+Pairs*16)];
-    writeGrid140<Rows,Pairs,Advance>(c,gxPacketSpace(scratch,sizeof(scratch)),scratch,0);
+    bool haltedDirect=false; // RL-NX (Stage154)
+    u8* dst=gxCommitSpace(scratch,sizeof(scratch),haltedDirect);
+    writeGrid140<Rows,Pairs,Advance>(c,dst,scratch,0,haltedDirect);
 }
 #endif
 void hle_GridStrip8x18Hot(Ctx& c) {
@@ -939,141 +941,302 @@ static inline void st16beLeaf(u8* p, u16 v) {
     const u16 be = __builtin_bswap16(v);
     memcpy(p, &be, 2);
 }
-// RL-NX (Stage139): fast 7FCC068C path for plain tiles. Resolve every guest
-// span, jump target and optional XF/BP update before the first write. Preserve
-// the original shadow/lighting and interrupt paths without partial execution.
+// RL-NX (Stage139/154): fast 7FCC068C path for plain tiles. Hoist chain-invariant
+// spans (stack, data, callback, constants, cache, width, matrix) once per 32-tile
+// chain, defer the 68B stack mirror to tile 0 only, and write directly into halted MEM1.
 #if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
-static bool plainTile139(Ctx& c) {
+struct TileEnv154 {
+    static constexpr u32 state=0x7FDF5E60, table=0x7FDCB5A8;
+    u32 sp=0;
+    u8* stack=nullptr;
+    u32 maskBase=0, maskStride=0, texBase=0, imageBase=0;
+    bool textured=false;
+    u32 width=0, xfReg=0;
+    double mul=0, add=0, scale=0, one=0, zero=0;
+    u8* cache=nullptr;
+};
+
+static bool initTileEnv154(Ctx& c, TileEnv154& e) {
     if (g_irqPending || g_trace || g_oracleIo || RT_WATCHING() || !gxNativeFifoReady()) return false;
-    constexpr u32 state=0x7FDF5E60, table=0x7FDCB5A8;
-    const u32 sp=c.r[1]-160;
-    auto* stack=nativeSpan(sp,168,true);
-    if (!stack || sp-0x80000000u>=kGuestRamSize) return false;
+    e.sp=c.r[1]-160;
+    e.stack=nativeSpan(e.sp,168,true);
+    if (!e.stack || e.sp-0x80000000u>=kGuestRamSize) return false;
     auto read=[&](u32 a,u32 n) -> const u8* {
         const auto* p=nativeSpan(a,n,false);
-        return p && !nativeOverlap(p,n,stack,168) ? p : nullptr;
+        return p && !nativeOverlap(p,n,e.stack,168) ? p : nullptr;
+    };
+    auto half=[](const u8* p){return (u32(p[0])<<8)|p[1];};
+    auto* data=read(TileEnv154::state+0x98,0x72);
+    auto* global=read(0x80095B60,4);
+    if (!data || !global || data[0x71]) return false;
+    auto* callback=read(ld32be(global)+0x4F0,4);
+    if (!callback || ld32be(callback)) return false;
+    e.maskStride=ld32be(data);
+    e.maskBase=ld32be(data+4);
+    e.texBase=ld32be(data+0x10);
+    e.imageBase=ld32be(data+0x4C);
+    e.textured=(c.r[4]&3)>=2;
+    if (e.textured) {
+        auto* width=read(c.r[5]+0x34,2);
+        auto* matrix=read(c.r[5]+0x47C,2);
+        auto* constants=read(0x80099170,80);
+        auto* last=read(TileEnv154::state+0x374,4);
+        e.cache=nativeSpan(TileEnv154::state+0x374,4,true);
+        if (!width || !matrix || !constants || !last || !e.cache || last!=e.cache) return false;
+        if (ld32be(constants+0x20)!=0x43300000 || ld32be(constants+0x24)!=0x80000000) return false;
+        e.width=half(width);
+        e.xfReg=(half(matrix)*2+9)*4;
+        e.mul=s2d(ld32be(constants+0x48));
+        e.add=s2d(ld32be(constants+0x3C));
+        e.scale=s2d(ld32be(constants+0x4C));
+        e.one=s2d(ld32be(constants+0x44));
+        e.zero=s2d(ld32be(constants+0x0C));
+    }
+    return true;
+}
+
+static bool emitPlainTile154(Ctx& c, const TileEnv154& e, bool writeStackFrame, bool ignoreIrq = false) {
+    if (!ignoreIrq && g_irqPending) return false;
+    auto read=[&](u32 a,u32 n) -> const u8* {
+        const auto* p=nativeSpan(a,n,false);
+        return p && !nativeOverlap(p,n,e.stack,168) ? p : nullptr;
     };
     auto half=[](const u8* p){return (u32(p[0])<<8)|p[1];};
     auto* tile=read(c.r[3],12);
-    auto* data=read(state+0x98,0x72);
-    auto* global=read(0x80095B60,4);
-    if (!tile || !data || !global || data[0x71]) return false;
-    auto* callback=read(ld32be(global)+0x4F0,4);
-    if (!callback || ld32be(callback)) return false;
+    if (!tile) return false;
     const u32 x=half(tile+4), y=half(tile+6);
     if ((x|y)&0x8000) return false;
-    auto* mask=read(ld32be(data+4)+4*((x>>5)+y*ld32be(data)),4);
+    auto* mask=read(e.maskBase+4*((x>>5)+y*e.maskStride),4);
     if (!mask || (ld32be(mask)&(1u<<(x&31)))) return false;
-    const u32 entry=table+4*tile[0];
+    const u32 entry=TileEnv154::table+4*tile[0];
     auto* fn=read(entry,4);
     if (!fn) return false;
     const u32 target=ld32be(fn);
     if (target!=0x7FCC20A4 && target!=0x7FCC21B4 && target!=0x7FCC2264 && target!=0x7FCC22E4)
         return false;
     const u32 first=half(tile+8), step=half(tile+10);
-    // RL-NX (Stage140): reserve once after the last reject, write the XF/BP
-    // prefix straight into its final destination, then fill the strip payload.
     const unsigned gridBytes=target==0x7FCC20A4 ? 8*(3+9*16) :
                              target==0x7FCC21B4 ? 4*(3+5*16) :
                              target==0x7FCC2264 ? 2*(3+3*16) : 3+2*16;
     u8 scratch[42+8*(3+9*16)];
     u8* prefix=nullptr;
+    bool haltedDirect=false;
     unsigned size=0;
-    u8* cache=nullptr;
-    bool changeRow=false, changeMaterial=false;
-    u32 material=0;
-    if ((c.r[4]&3)>=2) {
-        auto* width=read(c.r[5]+0x34,2);
-        auto* matrix=read(c.r[5]+0x47C,2);
-        auto* constants=read(0x80099170,80);
-        auto* last=read(state+0x374,4);
-        cache=nativeSpan(state+0x374,4,true);
-        if (!width || !matrix || !constants || !last || !cache || last!=cache ||
-            nativeOverlap(cache,4,tile,12) || nativeOverlap(cache,4,fn,4)) return false;
-        auto* tex=read(ld32be(data+0x10)+4*(x+y*half(width)),4);
+    if (e.textured) {
+        if (nativeOverlap(e.cache,4,tile,12) || nativeOverlap(e.cache,4,fn,4)) return false;
+        auto* tex=read(e.texBase+4*(x+y*e.width),4);
         if (!tex) return false;
-        material=half(tex);
-        changeRow=half(last+2)!=y;
-        changeMaterial=u32(s32(s16(half(last))))!=material;
+        const u32 material=half(tex);
+        const bool changeRow=half(e.cache+2)!=y;
+        const bool changeMaterial=u32(s32(s16(half(e.cache))))!=material;
         u32 bp=0;
         if (changeMaterial) {
-            auto* image=read(ld32be(data+0x4C)+32*material+12,4);
-            if (!image || nativeOverlap(cache,4,image,4)) return false;
+            auto* image=read(e.imageBase+32*material+12,4);
+            if (!image || nativeOverlap(e.cache,4,image,4)) return false;
             bp=0x94000000u|(ld32be(image)&0xFFFFFFu);
         }
-        // PPC integer conversion uses a double bias stored in the retail constant pool.
-        if (ld32be(constants+0x20)!=0x43300000 || ld32be(constants+0x24)!=0x80000000) return false;
-        const double mul=s2d(ld32be(constants+0x48)), add=s2d(ld32be(constants+0x3C));
-        const double scale=s2d(ld32be(constants+0x4C)), one=s2d(ld32be(constants+0x44));
-        const double zero=s2d(ld32be(constants+0x0C));
         const unsigned header=(changeRow?37:21)+(changeMaterial?5:0);
-        prefix=gxPacketSpace(scratch,gridBytes+header);
+        // RL-NX (Stage154): no fallback below this point — write directly into halted MEM1.
+        prefix=gxCommitSpace(scratch,gridBytes+header,haltedDirect);
         auto put=[&](u32 v) {st32be(prefix+size,v);size+=4;};
         prefix[size++]=0x10;
-        put((changeRow?0x70000u:0x30000u)|((half(matrix)*2+9)*4));
-        const double tx=rsingle(add+rsingle(mul*double(x*128)));
-        put(d2s(one)); put(d2s(zero)); put(d2s(zero)); put(d2s(rsingle(tx*scale)));
+        put((changeRow?0x70000u:0x30000u)|e.xfReg);
+        const double tx=rsingle(e.add+rsingle(e.mul*double(x*128)));
+        put(d2s(e.one)); put(d2s(e.zero)); put(d2s(e.zero)); put(d2s(rsingle(tx*e.scale)));
         auto reg=[&](unsigned i,double v){c.f[i]=c.ps1[i]=v;};
-        // No fallback below this point. Mirror the frame scratch and live FP slots.
-        st32be(stack+0x48,0x43300000); st32be(stack+0x4C,(x*128)^0x80000000);
+        st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(x*128)^0x80000000);
         if (changeRow) {
-            const double ty=rsingle(rsingle(add+rsingle(mul*double(y*128)))*scale);
-            put(d2s(zero)); put(d2s(zero)); put(d2s(one)); put(d2s(ty));
-            st32be(stack+0x50,0x43300000); st32be(stack+0x54,(y*128)^0x80000000);
-            reg(0,ty); reg(1,rsingle(tx*scale)); reg(2,scale);
+            const double ty=rsingle(rsingle(e.add+rsingle(e.mul*double(y*128)))*e.scale);
+            put(d2s(e.zero)); put(d2s(e.zero)); put(d2s(e.one)); put(d2s(ty));
+            st32be(e.stack+0x50,0x43300000); st32be(e.stack+0x54,(y*128)^0x80000000);
+            reg(0,ty); reg(1,rsingle(tx*e.scale)); reg(2,e.scale);
             c.f[3]=bdbl(0x4330000080000000ull);
-            reg(4,mul); reg(5,add); reg(6,zero); reg(7,one);
-            st16beLeaf(cache+2,y);
+            reg(4,e.mul); reg(5,e.add); reg(6,e.zero); reg(7,e.one);
+            st16beLeaf(e.cache+2,y);
         } else {
-            reg(0,rsingle(tx*scale)); reg(1,tx); reg(2,mul); reg(3,add); reg(4,zero); reg(5,one);
+            reg(0,rsingle(tx*e.scale)); reg(1,tx); reg(2,e.mul); reg(3,e.add); reg(4,e.zero); reg(5,e.one);
         }
-        if (changeMaterial) {prefix[size++]=0x61;put(bp);st16beLeaf(cache,material);}
-        c.r[6]=state+0x374;
+        if (changeMaterial) {prefix[size++]=0x61;put(bp);st16beLeaf(e.cache,material);}
+        c.r[6]=TileEnv154::state+0x374;
     } else {
-        prefix=gxPacketSpace(scratch,gridBytes);
+        prefix=gxCommitSpace(scratch,gridBytes,haltedDirect);
     }
-    st32be(stack,c.r[1]); st32be(stack+164,c.lr);
-    for (unsigned i=0;i<10;++i) st32be(stack+104+4*i,c.r[22+i]);
-    wr64S(memBase(),sp+144,dbits(c.f[30]));
-    wr64S(memBase(),sp+152,dbits(c.f[31]));
+    if (writeStackFrame) {
+        st32be(e.stack,c.r[1]); st32be(e.stack+164,c.lr);
+        for (unsigned i=0;i<10;++i) st32be(e.stack+104+4*i,c.r[22+i]);
+        wr64S(memBase(),e.sp+144,dbits(c.f[30]));
+        wr64S(memBase(),e.sp+152,dbits(c.f[31]));
+    }
     for (unsigned i=5;i<=7;++i) {
         c.f[i]=s2d(d2s(c.f[i]));
         c.ps1[i]=s2d(d2s(c.ps1[i]));
     }
-    c.ca=0; c.cr[0]=2; c.r[0]=table; c.r[3]=first; c.r[4]=step; c.r[5]=entry; c.r[12]=target;
+    c.ca=0; c.cr[0]=2; c.r[0]=TileEnv154::table; c.r[3]=first; c.r[4]=step; c.r[5]=entry; c.r[12]=target;
     switch(target) {
-    case 0x7FCC20A4: writeGrid140<8,9>(c,prefix,scratch,size); break;
-    case 0x7FCC21B4: writeGrid140<4,5>(c,prefix,scratch,size); break;
-    case 0x7FCC2264: writeGrid140<2,3>(c,prefix,scratch,size); break;
-    default: writeGrid140<1,2,false>(c,prefix,scratch,size); break;
+    case 0x7FCC20A4: writeGrid140<8,9>(c,prefix,scratch,size,haltedDirect); break;
+    case 0x7FCC21B4: writeGrid140<4,5>(c,prefix,scratch,size,haltedDirect); break;
+    case 0x7FCC2264: writeGrid140<2,3>(c,prefix,scratch,size,haltedDirect); break;
+    default: writeGrid140<1,2,false>(c,prefix,scratch,size,haltedDirect); break;
     }
     s136::note138(s136::Tile);
     return true;
 }
 
-// Stage141. Continue only the material-list loop at 7FCC0EBC..7FCC0EF8.
+// Stage141/154. Continue only the material-list loop at 7FCC0EBC..7FCC0EF8.
 // The generated caller reloads r18 and reads its link after returning. Leave
 // it on the last completed node, including at a pager miss or IRQ boundary.
-static void continueTiles141(Ctx& c) {
+static void continueTiles141(Ctx& c, const TileEnv154& e) {
     if (c.lr!=0x7FCC0ED4 || c.r[27]!=0x7FDF5F20) return;
+    auto* base=nativeSpan(c.r[27],4,false);
+    auto* flags=nativeSpan(c.r[28]+4,2,false);
+    if (!base || !flags || nativeOverlap(base,4,e.stack,168) || nativeOverlap(flags,2,e.stack,168) ||
+        (e.textured && (nativeOverlap(base,4,e.cache,4) || nativeOverlap(flags,2,e.cache,4)))) return;
+    const u32 tileArrBase=ld32be(base);
+    const u32 tileFlags=(u32(flags[0])<<8)|flags[1];
+    if (((tileFlags&3)>=2) != e.textured) return;
+    // RL-NX (Stage156d/156e): For textured buckets (opaque non-overlapping heightmap tiles), pre-collect up to
+    // 64 contiguous plain tiles with all fields resolved ONCE (zero duplicate nativeSpan/nativeOverlap calls!),
+    // sort by (material, y, x), and emit directly. Only the final tile mirrors guest stack/FP scratch regs.
+    if (e.textured) {
+        struct PendingTile156 {
+            u64 sortKey;
+            u32 target, entry, bp;
+            u16 x, y, first, step, material;
+        };
+        PendingTile156 batch[64];
+        unsigned count = 0;
+        u32 curNode = c.r[18];
+        auto read=[&](u32 a,u32 n) -> const u8* {
+            const auto* p=nativeSpan(a,n,false);
+            return p && !nativeOverlap(p,n,e.stack,168) ? p : nullptr;
+        };
+        auto half=[](const u8* p){return (u32(p[0])<<8)|p[1];};
+        u32 cachedMat = u32(s32(s16(half(e.cache))));
+        u32 cachedY = half(e.cache + 2);
+        const u32 curMat = half(e.cache);
+        for (; count < 64 && !g_irqPending; ) {
+            auto* link=nativeSpan(curNode+2,2,false);
+            if (!link) break;
+            const u32 index=(u32(link[0])<<8)|link[1];
+            if (!index) break;
+            const u32 next=tileArrBase+12*index;
+            if (!next || next==curNode) break;
+            auto* tile=read(next,12);
+            if (!tile || nativeOverlap(e.cache,4,tile,12)) break;
+            const u32 x=half(tile+4), y=half(tile+6);
+            if ((x|y)&0x8000) break;
+            auto* mask=read(e.maskBase+4*((x>>5)+y*e.maskStride),4);
+            if (!mask || (ld32be(mask)&(1u<<(x&31)))) break;
+            const u32 entry=TileEnv154::table+4*tile[0];
+            auto* fn=read(entry,4);
+            if (!fn || nativeOverlap(e.cache,4,fn,4)) break;
+            const u32 target=ld32be(fn);
+            if (target!=0x7FCC20A4 && target!=0x7FCC21B4 && target!=0x7FCC2264 && target!=0x7FCC22E4) break;
+            auto* tex=read(e.texBase+4*(x+y*e.width),4);
+            if (!tex) break;
+            const u32 material=half(tex);
+            auto* image=read(e.imageBase+32*material+12,4);
+            if (!image || nativeOverlap(e.cache,4,image,4)) break;
+            const u32 bp=0x94000000u|(ld32be(image)&0xFFFFFFu);
+            const u64 matBucket = (material == curMat) ? 0ull : (1ull + u64(material));
+            batch[count++] = {(matBucket << 32) | (u64(y) << 16) | u64(x),
+                              target, entry, bp,
+                              u16(x), u16(y), u16(half(tile+8)), u16(half(tile+10)), u16(material)};
+            curNode = next;
+        }
+        if (count > 0) {
+            const u32 tailNode = curNode;
+            if (count > 1) {
+                static constexpr unsigned gaps[3] = {17, 5, 1};
+                for (unsigned gap : gaps) {
+                    for (unsigned i = gap; i < count; ++i) {
+                        const PendingTile156 key = batch[i];
+                        unsigned j = i;
+                        while (j >= gap && batch[j - gap].sortKey > key.sortKey) {
+                            batch[j] = batch[j - gap];
+                            j -= gap;
+                        }
+                        batch[j] = key;
+                    }
+                }
+            }
+            u8 scratch[42+8*(3+9*16)];
+            for (unsigned i = 0; i < count; ++i) {
+                const auto& t = batch[i];
+                const unsigned gridBytes = t.target==0x7FCC20A4 ? 8*(3+9*16) :
+                                           t.target==0x7FCC21B4 ? 4*(3+5*16) :
+                                           t.target==0x7FCC2264 ? 2*(3+3*16) : 3+2*16;
+                const bool changeRow = cachedY != t.y;
+                const bool changeMaterial = cachedMat != t.material;
+                const unsigned header = (changeRow ? 37u : 21u) + (changeMaterial ? 5u : 0u);
+                bool haltedDirect = false;
+                u8* prefix = gxCommitSpace(scratch, gridBytes + header, haltedDirect);
+                unsigned size = 0;
+                auto put = [&](u32 v) { st32be(prefix + size, v); size += 4; };
+                prefix[size++] = 0x10;
+                put((changeRow ? 0x70000u : 0x30000u) | e.xfReg);
+                const double tx = rsingle(e.add + rsingle(e.mul * double(u32(t.x) * 128u)));
+                put(d2s(e.one)); put(d2s(e.zero)); put(d2s(e.zero)); put(d2s(rsingle(tx * e.scale)));
+                if (changeRow) {
+                    const double ty = rsingle(rsingle(e.add + rsingle(e.mul * double(u32(t.y) * 128u))) * e.scale);
+                    put(d2s(e.zero)); put(d2s(e.zero)); put(d2s(e.one)); put(d2s(ty));
+                    cachedY = t.y;
+                    if (i + 1 == count) {
+                        auto reg=[&](unsigned ri,double v){c.f[ri]=c.ps1[ri]=v;};
+                        st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(u32(t.x)*128u)^0x80000000u);
+                        st32be(e.stack+0x50,0x43300000); st32be(e.stack+0x54,(u32(t.y)*128u)^0x80000000u);
+                        reg(0,ty); reg(1,rsingle(tx*e.scale)); reg(2,e.scale);
+                        c.f[3]=bdbl(0x4330000080000000ull);
+                        reg(4,e.mul); reg(5,e.add); reg(6,e.zero); reg(7,e.one);
+                    }
+                } else if (i + 1 == count) {
+                    auto reg=[&](unsigned ri,double v){c.f[ri]=c.ps1[ri]=v;};
+                    st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(u32(t.x)*128u)^0x80000000u);
+                    reg(0,rsingle(tx*e.scale)); reg(1,tx); reg(2,e.mul); reg(3,e.add); reg(4,e.zero); reg(5,e.one);
+                }
+                if (changeMaterial) {
+                    prefix[size++] = 0x61;
+                    put(t.bp);
+                    cachedMat = t.material;
+                }
+                c.r[3] = t.first; c.r[4] = t.step;
+                switch (t.target) {
+                case 0x7FCC20A4: writeGrid140<8,9>(c,prefix,scratch,size,haltedDirect); break;
+                case 0x7FCC21B4: writeGrid140<4,5>(c,prefix,scratch,size,haltedDirect); break;
+                case 0x7FCC2264: writeGrid140<2,3>(c,prefix,scratch,size,haltedDirect); break;
+                default: writeGrid140<1,2,false>(c,prefix,scratch,size,haltedDirect); break;
+                }
+                s136::note138(s136::Tile);
+                s136::note138(s136::ChainTiles);
+            }
+            st16beLeaf(e.cache, u16(cachedMat));
+            st16beLeaf(e.cache + 2, u16(cachedY));
+            for (unsigned ri = 5; ri <= 7; ++ri) {
+                c.f[ri] = s2d(d2s(c.f[ri]));
+                c.ps1[ri] = s2d(d2s(c.ps1[ri]));
+            }
+            const auto& lastT = batch[count - 1];
+            c.ca = 0; c.cr[0] = 2; c.r[0] = TileEnv154::table;
+            c.r[5] = lastT.entry; c.r[6] = TileEnv154::state + 0x374; c.r[12] = lastT.target;
+            c.r[18] = tailNode;
+        }
+        return;
+    }
     for (unsigned i=1;i<32 && !g_irqPending;++i) {
         auto* link=nativeSpan(c.r[18]+2,2,false);
         if (!link) break;
         const u32 index=(u32(link[0])<<8)|link[1];
         if (!index) break;
-        auto* base=nativeSpan(c.r[27],4,false);
-        auto* flags=nativeSpan(c.r[28]+4,2,false);
-        if (!base || !flags) break;
-        const u32 next=ld32be(base)+12*index;
+        const u32 next=tileArrBase+12*index;
         if (!next || next==c.r[18]) break;
         const u32 r3=c.r[3],r4=c.r[4],r5=c.r[5],r6=c.r[6],r18=c.r[18];
         const double f1=c.f[1];
         c.r[3]=c.r[18]=next;
-        c.r[4]=(u32(flags[0])<<8)|flags[1];
+        c.r[4]=tileFlags;
         c.r[5]=c.r[30];
         c.r[6]=c.r[1]+24;
         c.f[1]=c.f[31];
-        if (!plainTile139(c)) {
+        if (!emitPlainTile154(c,e,false)) {
             c.r[3]=r3; c.r[4]=r4; c.r[5]=r5; c.r[6]=r6; c.r[18]=r18;
             c.f[1]=f1;
             break;
@@ -1088,8 +1251,9 @@ void hle_TerrainTile139(Ctx& c) {
     if (s136::on(s136::Stage138)) {
         const bool caller=c.r[3]==c.r[18] && c.r[5]==c.r[30] && c.r[6]==c.r[1]+24;
         const auto start145=s145::start<s145::Tiles>();
-        if (plainTile139(c)) {
-            if (caller) continueTiles141(c);
+        TileEnv154 env;
+        if (initTileEnv154(c,env) && emitPlainTile154(c,env,true)) {
+            if (caller) continueTiles141(c,env);
             s145::finish(start145,s145::Tiles,s145::TileTicks);
             return;
         }
@@ -1224,22 +1388,64 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                 const bool fast142 = s136::on(s136::Stage138);
                 u32 blended = 0;
 
+                // RL-NX (Stage154): Hoist linear span proofs for c23/c24/c25 and v26/v27/v28 (1-2 segments each),
+                // eliminating 2-6 fastReadSpanLeaf() calls per vertex while falling back on cross-page spans.
+                const u32 n26 = u32(ctr) * 2u + 1u;
+                const bool rew26 = (r21 >= 2u) && ((r21 & 1u) == 0u) && (r21 < n26);
+                const u32 w26 = rew26 ? r21 : n26;
+                const u8* v26Seg0 = fastReadSpanLeaf(r26, w26 * 7u - 3u);
+                const u8* v26Seg1 = rew26 ? fastReadSpanLeaf(r26 + w26 * 7u - r19, (n26 - w26) * 7u - 3u) : nullptr;
+                const u32 w27 = (r22 && r22 < u32(ctr)) ? r22 : u32(ctr);
+                const u8* v27Seg0 = fastReadSpanLeaf(r27, w27 * 7u - 3u);
+                const u8* v27Seg1 = (w27 < u32(ctr)) ? fastReadSpanLeaf(r27 + w27 * 7u - r20, (u32(ctr) - w27) * 7u - 3u) : nullptr;
+                const u8* v28Init = fastReadSpanLeaf(r28, 4u);
+                const u8* c23Base = fastReadSpanLeaf(r23, n26);
+                const u8* c24Base = fastReadSpanLeaf(r24, u32(ctr));
+                const u8* c25Base = fastReadSpanLeaf(r25, u32(ctr) + 1u);
+                u32 step26 = 0u;
+                s32 curIter = 0;
+                auto ptr26 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* seg = step26 < w26 ? v26Seg0 : v26Seg1;
+                    return seg ? seg + 7u * (step26 < w26 ? step26 : step26 - w26) : fastReadSpanLeaf(r26, 4u);
+                };
+                auto ptr27At = [&](u32 idx) __attribute__((always_inline)) -> const u8* {
+                    const u8* seg = idx < w27 ? v27Seg0 : v27Seg1;
+                    return seg ? seg + 7u * (idx < w27 ? idx : idx - w27) : nullptr;
+                };
+                auto ptr27 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* p = ptr27At(u32(curIter));
+                    return p ? p : fastReadSpanLeaf(r27, 4u);
+                };
+                auto ptr28 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* p = (curIter == 0) ? v28Init : ptr27At(u32(curIter - 1));
+                    return p ? p : fastReadSpanLeaf(r28, 4u);
+                };
+                auto ptrC23 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c23Base ? c23Base + step26 : fastReadSpanLeaf(r23, 1u);
+                };
+                auto ptrC24 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c24Base ? c24Base + u32(curIter) : fastReadSpanLeaf(r24, 1u);
+                };
+                auto ptrC25 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c25Base ? c25Base + u32(curIter) : fastReadSpanLeaf(r25, 1u);
+                };
+
                 auto emitEven = [&]() __attribute__((always_inline)) -> bool {
                     if (s32(r8) >= 0x08000000) {
-                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        const u8* v28 = ptr28();
+                        const u8* c25 = ptrC25();
                         if (!v28 || !c25) [[unlikely]] return false;
                         out = emitTerrainVertRaw(out, r3, r4, v28, c25, blendZero);
                     } else if (s32(r8) <= 0) {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
                         if (!v26 || !c23) [[unlikely]] return false;
                         out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
                     } else {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
-                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
+                        const u8* v28 = ptr28();
+                        const u8* c25 = ptrC25();
                         if (!v26 || !c23 || !v28 || !c25) [[unlikely]] return false;
                         const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
                         const float c0 = fmaF(float(c25[0]) - float(c23[0]), t, float(c23[0]));
@@ -1250,43 +1456,44 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                 };
 
                 for (s32 iter = 0; iter < ctr; ++iter) {
+                    curIter = iter;
                     if (!emitEven()) { ok = false; break; }
                     r3 += r6; r8 += r9; r9 += r10;
-                    r26 += 7u; r23 += 1u; r21 -= 1u;
+                    r26 += 7u; r23 += 1u; r21 -= 1u; ++step26;
 
                     if (s32(r8) <= 0) {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
                         if (!v26 || !c23) [[unlikely]] { ok = false; break; }
                         out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
                     } else if (s32(r8) >= 0x08000000) {
                         if (s32(r7) == 0) {
-                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
-                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            const u8* v28 = ptr28();
+                            const u8* c25 = ptrC25();
+                            const u8* v27 = ptr27();
+                            const u8* c24 = ptrC24();
                             if (!v28 || !c25 || !v27 || !c24) [[unlikely]] { ok = false; break; }
                             const float c0 = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
                             ++blended;
                             out = mixStrip142(out,r3,r4,v28,v28,v27,65536u,c0,f28,fast142);
                         } else if (s32(r7) > 0) {
-                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            const u8* v27 = ptr27();
+                            const u8* c24 = ptrC24();
                             if (!v27 || !c24) [[unlikely]] { ok = false; break; }
                             out = emitTerrainVertRaw(out, r3 + r7, r4, v27, c24, blendZero);
                         } else {
-                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            const u8* v28 = ptr28();
+                            const u8* c25 = ptrC25();
                             if (!v28 || !c25) [[unlikely]] { ok = false; break; }
                             out = emitTerrainVertRaw(out, r3 + r7, r4, v28, c25, blendZero);
                         }
                     } else {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
-                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
-                        const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                        const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
+                        const u8* v28 = ptr28();
+                        const u8* c25 = ptrC25();
+                        const u8* v27 = ptr27();
+                        const u8* c24 = ptrC24();
                         if (!v26 || !c23 || !v28 || !c25 || !v27 || !c24) [[unlikely]] { ok = false; break; }
                         const float mc = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
                         const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
@@ -1296,11 +1503,12 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                     }
                     r3 += r6; r8 += r9; r9 += r10;
                     r28 = r27; r27 += 7u; r26 += 7u;
-                    r25 += 1u; r24 += 1u; r23 += 1u;
+                    r25 += 1u; r24 += 1u; r23 += 1u; ++step26;
                     if (--r22 == 0u) r27 -= r20;
                     if (--r21 == 0u) r26 -= r19;
                 }
 
+                curIter = ctr;
                 if (ok && emitEven()) [[likely]] {
                     r26 += 7u; r23 += 1u; r21 -= 1u;
                     st32be(w11 + 0, r28);
@@ -1378,41 +1586,80 @@ void hle_TerrainStrip37DCHot(Ctx& c) {
                 const bool fast142 = s136::on(s136::Stage138);
                 u32 blended = 0;
 
+                // RL-NX (Stage154): Hoist linear span proofs for c23/c24/c25 and v26/v27/v28 before loop.
+                const u32 n26 = u32(ctr) * 2u + 1u;
+                const u32 nRow = u32(ctr) + 1u;
+                const bool rew26 = (r20 >= 2u) && ((r20 & 1u) == 0u) && (r20 < n26);
+                const u32 w26 = rew26 ? r20 : n26;
+                const u8* v26Seg0 = fastReadSpanLeaf(r26, w26 * 7u - 3u);
+                const u8* v26Seg1 = rew26 ? fastReadSpanLeaf(r26 + w26 * 7u - r18, (n26 - w26) * 7u - 3u) : nullptr;
+                const u32 w28 = (r22 && r22 < nRow) ? r22 : nRow;
+                const u8* v28Seg0 = fastReadSpanLeaf(r28, w28 * 7u - 3u);
+                const u8* v28Seg1 = (w28 < nRow) ? fastReadSpanLeaf(r28 + w28 * 7u - r19, (nRow - w28) * 7u - 3u) : nullptr;
+                const u32 w27 = (r21 && r21 < nRow) ? r21 : nRow;
+                const u8* v27Seg0 = fastReadSpanLeaf(r27, w27 * 7u - 3u);
+                const u8* v27Seg1 = (w27 < nRow) ? fastReadSpanLeaf(r27 + w27 * 7u - r19, (nRow - w27) * 7u - 3u) : nullptr;
+                const u8* c23Base = fastReadSpanLeaf(r23, n26);
+                const u8* c24Base = fastReadSpanLeaf(r24, nRow);
+                const u8* c25Base = fastReadSpanLeaf(r25, nRow);
+                u32 step26 = 0u, step28 = 0u, step27 = 0u;
+                auto ptr26 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* seg = step26 < w26 ? v26Seg0 : v26Seg1;
+                    return seg ? seg + 7u * (step26 < w26 ? step26 : step26 - w26) : fastReadSpanLeaf(r26, 4u);
+                };
+                auto ptr28 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* seg = step28 < w28 ? v28Seg0 : v28Seg1;
+                    return seg ? seg + 7u * (step28 < w28 ? step28 : step28 - w28) : fastReadSpanLeaf(r28, 4u);
+                };
+                auto ptr27 = [&]() __attribute__((always_inline)) -> const u8* {
+                    const u8* seg = step27 < w27 ? v27Seg0 : v27Seg1;
+                    return seg ? seg + 7u * (step27 < w27 ? step27 : step27 - w27) : fastReadSpanLeaf(r27, 4u);
+                };
+                auto ptrC23 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c23Base ? c23Base + step26 : fastReadSpanLeaf(r23, 1u);
+                };
+                auto ptrC24 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c24Base ? c24Base + step27 : fastReadSpanLeaf(r24, 1u);
+                };
+                auto ptrC25 = [&]() __attribute__((always_inline)) -> const u8* {
+                    return c25Base ? c25Base + step28 : fastReadSpanLeaf(r25, 1u);
+                };
+
                 // mode: 0 = head (r4-r7, v28/c25), 1 = mid (r4, avg), 2 = tail (r4+r7, v27/c24)
                 auto emitVert = [&](int mode) __attribute__((always_inline)) -> bool {
                     if (s32(r8) <= 0) {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
                         if (!v26 || !c23) [[unlikely]] return false;
                         out = emitTerrainVertRaw(out, r3, r4, v26, c23, blendFull);
                     } else if (s32(r8) >= 0x08000000) {
                         if (mode == 0) {
-                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
+                            const u8* v28 = ptr28();
+                            const u8* c25 = ptrC25();
                             if (!v28 || !c25) [[unlikely]] return false;
                             out = emitTerrainVertRaw(out, r3, r4 - r7, v28, c25, blendZero);
                         } else if (mode == 2) {
-                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            const u8* v27 = ptr27();
+                            const u8* c24 = ptrC24();
                             if (!v27 || !c24) [[unlikely]] return false;
                             out = emitTerrainVertRaw(out, r3, r4 + r7, v27, c24, blendZero);
                         } else {
-                            const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                            const u8* c25 = fastReadSpanLeaf(r25, 1u);
-                            const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                            const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                            const u8* v28 = ptr28();
+                            const u8* c25 = ptrC25();
+                            const u8* v27 = ptr27();
+                            const u8* c24 = ptrC24();
                             if (!v28 || !c25 || !v27 || !c24) [[unlikely]] return false;
                             const float c0 = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
                             ++blended;
                             out = mixStrip142(out,r3,r4,v28,v28,v27,65536u,c0,f28,fast142);
                         }
                     } else {
-                        const u8* v26 = fastReadSpanLeaf(r26, 4u);
-                        const u8* c23 = fastReadSpanLeaf(r23, 1u);
-                        const u8* v28 = fastReadSpanLeaf(r28, 4u);
-                        const u8* c25 = fastReadSpanLeaf(r25, 1u);
-                        const u8* v27 = fastReadSpanLeaf(r27, 4u);
-                        const u8* c24 = fastReadSpanLeaf(r24, 1u);
+                        const u8* v26 = ptr26();
+                        const u8* c23 = ptrC23();
+                        const u8* v28 = ptr28();
+                        const u8* c25 = ptrC25();
+                        const u8* v27 = ptr27();
+                        const u8* c24 = ptrC24();
                         if (!v26 || !c23 || !v28 || !c25 || !v27 || !c24) [[unlikely]] return false;
                         const float mc = float(c25[0]) * 0.5f + float(c24[0]) * 0.5f;
                         const float t = float(u16(s32(r8) >> 11)) * (1.0f / 65536.0f);
@@ -1426,13 +1673,13 @@ void hle_TerrainStrip37DCHot(Ctx& c) {
                 for (s32 iter = 0; iter < ctr; ++iter) {
                     if (!emitVert(iter == 0 ? 0 : 1)) { ok = false; break; }
                     r3 += r6; r8 += r9; r9 += r10;
-                    r28 += 7u; r26 += 7u; r25 += 1u; r23 += 1u;
+                    r28 += 7u; r26 += 7u; r25 += 1u; r23 += 1u; ++step28; ++step26;
                     if (--r22 == 0u) r28 -= r19;
                     --r20;
 
                     if (!emitVert(1)) { ok = false; break; }
                     r3 += r6; r8 += r9; r9 += r10;
-                    r27 += 7u; r26 += 7u; r24 += 1u; r23 += 1u;
+                    r27 += 7u; r26 += 7u; r24 += 1u; r23 += 1u; ++step27; ++step26;
                     if (--r21 == 0u) r27 -= r19;
                     if (--r20 == 0u) r26 -= r18;
                 }
@@ -1663,6 +1910,23 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                             u32 n = ((r17-r26) >> shift142);
                             if (n > 128) n = 128;
                             if (r25 && n >= r25) n = r25-1;
+                            // RL-NX (Stage155): Clamp flat-run length to 4 KiB VM page boundaries so
+                            // fastReadSpanLeaf/fastWriteSpanLeaf don't fail the whole run on page crossings.
+                            if (n >= 4) {
+                                auto clamp7 = [](u32 addr, u32 cur) -> u32 {
+                                    if (!isVm(addr)) return cur;
+                                    const u32 rem = 4096u - (addr & 0xFFFu);
+                                    const u32 fit = (rem >= 3u) ? ((rem + 4u) / 7u) : 0u;
+                                    return fit < cur ? fit : cur;
+                                };
+                                n = clamp7(r3 + 4u, n);
+                                n = clamp7(r28 + 4u, n);
+                                n = clamp7(r29 + 4u, n);
+                                if (isVm(r7)) {
+                                    const u32 rem = 4096u - (r7 & 0xFFFu);
+                                    if (rem < n) n = rem;
+                                }
+                            }
                             u32 done = 0;
                             if (n >= 4) {
                                 const u32 bytes = 7*n-4;
@@ -1671,6 +1935,30 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                                 const u8* d = fastReadSpanLeaf(r29+4,bytes);
                                 u8* dst = fastWriteSpanLeaf(r7,n);
                                 if (a && b && d && dst) {
+                                    // RL-NX (Stage155): 4-pixel unrolled flat-run filter with branchless packed store.
+                                    while (done + 4u <= n) {
+                                        const u32 k = 7u * done;
+                                        if ((a[k+1] | a[k+8] | a[k+15] | a[k+22]) == 0u &&
+                                            s8(b[k+1]) <= 0 && s8(b[k+8]) <= 0 && s8(b[k+15]) <= 0 && s8(b[k+22]) <= 0 &&
+                                            s8(d[k+1]) <= 0 && s8(d[k+8]) <= 0 && s8(d[k+15]) <= 0 && s8(d[k+22]) <= 0) [[likely]] {
+                                            const u32 v0 = u32(a[k])    + (u32(b[k])    << 1) + u32(d[k]);
+                                            const u32 v1 = u32(a[k+7])  + (u32(b[k+7])  << 1) + u32(d[k+7]);
+                                            const u32 v2 = u32(a[k+14]) + (u32(b[k+14]) << 1) + u32(d[k+14]);
+                                            const u32 v3 = u32(a[k+21]) + (u32(b[k+21]) << 1) + u32(d[k+21]);
+                                            const u32 o0 = (r16 + (r20 << 1) + v0) >> 4;
+                                            const u32 o1 = (r20 + (v0  << 1) + v1) >> 4;
+                                            const u32 o2 = (v0  + (v1  << 1) + v2) >> 4;
+                                            const u32 o3 = (v1  + (v2  << 1) + v3) >> 4;
+                                            const u32 packed = (o0 & 0xFFu) | ((o1 & 0xFFu) << 8) |
+                                                               ((o2 & 0xFFu) << 16) | ((o3 & 0xFFu) << 24);
+                                            memcpy(dst + done, &packed, 4);
+                                            r16 = v2;
+                                            r20 = v3;
+                                            done += 4u;
+                                            continue;
+                                        }
+                                        break;
+                                    }
                                     for (; done<n; ++done) {
                                         const u32 k = 7*done;
                                         const s32 count = s8(a[k+1]);

@@ -142,34 +142,34 @@ inline void open() {
 inline void idle() {
   if (R.frameOpen)
     submit("CPU readback");
-  if (R.queue)
+  if (R.queue) {
     dkQueueWaitIdle(R.queue);
+    bump_idle_epoch(); // RL-NX (Stage152): retire Allocations after full GPU idle wait.
+  }
 }
 
-// GPU memory with a fence for its last recorded use (backend_objects.cpp).
+// RL-NX (Stage152): Frame-serial GPU memory retirement replaces per-allocation DkFence / dkCmdBufSignalFence
+// (eliminates flushing GPFIFO entries + per-upload dkFenceWait overhead on Core 2 / Core 0).
 struct Allocation {
   std::shared_ptr<const void> resourceLifetime; // RL-NX (Stage79): Includes retired GPU bytes in asset budgets.
   Block mem;
-  DkFence fence{};
-  bool pending = false;
-  uint64_t pendingAfterSubmit = 0;
+  std::atomic<uint64_t> usedFrame{0};
+  std::atomic<uint64_t> usedIdleEpoch{0};
   ~Allocation() {
     if (mem)
       block_free_deferred(mem.block, std::move(resourceLifetime)); // RL-NX:
   }
-  bool ready() {
-    // Recording SignalFence leaves an empty fence, or the completed fence from
-    // the previous use, untouched. Only QueueSubmit populates its new value.
-    // Polling it before that submit can wrongly recycle an upload still named
-    // by queued GPU copies and replace its bytes with a later upload.
-    return !pending || (submit_stats().submits >= pendingAfterSubmit &&
-                        dkFenceWait(&fence, 0) == DkResult_Success);
+  bool ready() const {
+    const uint64_t f = usedFrame.load(std::memory_order_acquire);
+    if (f == 0)
+      return true;
+    if (usedIdleEpoch.load(std::memory_order_acquire) < idle_epoch())
+      return true;
+    return frame_done(f);
   }
   void used() {
-    pendingAfterSubmit = submit_stats().submits + 1;
-    dkCmdBufSignalFence(R.cmd, &fence, true);
-    pending = true;
-    gpfifo_entries_recorded(2);  // a flushing fence ends a GPFIFO entry
+    usedIdleEpoch.store(idle_epoch(), std::memory_order_relaxed);
+    usedFrame.store(R.frame + 1, std::memory_order_release);
   }
 };
 std::shared_ptr<Allocation> allocation(uint32_t bytes, const char *label);
@@ -208,13 +208,16 @@ struct Buffer {
     if (versions.size() >= maxVersions) {
       std::shared_ptr<Allocation> oldest = versions.front();
       versions.erase(versions.begin());
-      // A bounded wait, not UINT64_MAX: if the GPU is not progressing (a queue that cannot be kicked),
-      // waiting forever hangs the whole game instead of drawing a torn frame.
-      if (oldest->pending && dkFenceWait(&oldest->fence, 2000000ull) != DkResult_Success) {
-        static std::atomic<unsigned> s_reuse {0};
-        if (++s_reuse == 1 || s_reuse % 240 == 0)
-          dklog("staging: reusing a generation whose fence has not signalled (%u times); the GPU is "
-                "not keeping up with this buffer's writes", s_reuse.load());
+      // RL-NX (Stage152): Frame-serial bounded wait (never block on current unsubmitted frame R.frame + 1).
+      const uint64_t f = oldest->usedFrame.load(std::memory_order_acquire);
+      if (f != 0 && !oldest->ready()) {
+        const bool waited = (f <= R.frame) && frame_wait(f, 2000000ull);
+        if (!waited) {
+          static std::atomic<unsigned> s_reuse {0};
+          if (++s_reuse == 1 || s_reuse % 240 == 0)
+            dklog("staging: reusing a generation whose frame %llu has not completed (%u times); the GPU is "
+                  "not keeping up with this buffer's writes", (unsigned long long)f, s_reuse.load());
+        }
       }
       active = oldest;
       versions.push_back(active);
@@ -347,7 +350,7 @@ extern State state;
 // Replay bodies shared by the WebGPU entry points and the direct renderer (direct.cpp).
 void begin_pass_native(const wgpu::TextureView &view, const wgpu::TextureView &depth, bool clear,
                        const std::array<float, 4> &color, bool clearDepth, float z);
-void end_pass_native(const wgpu::TextureView &target, const std::string &label);
+void end_pass_native(const wgpu::TextureView &target, const char *label); // RL-NX (Stage152): const char* avoids heap std::string copy.
 bool gpu_timing_sampling();
 bool draw_copy(const DkImageView &sv, const DkImageView &dv, uint32_t w, uint32_t h, const DkScissor &sc);
 void gpu_timing_pass_begin();

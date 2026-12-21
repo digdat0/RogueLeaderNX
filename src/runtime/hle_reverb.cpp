@@ -119,7 +119,8 @@ void hle_ReverbHIBatch(Ctx& c) {
                 c.f[1]=s2d(d2s(c.f[1]));c.ps1[1]=s2d(d2s(c.ps1[1]));
             }
             wr32(c.r[1]+4,c.lr); // RL-NX: Parent saves LR above its entry stack pointer.
-            // RL-NX (Stage113/124): Run channels 0+1 simultaneously in AArch64 NEON float64x2_t, then channel 2.
+            // RL-NX (Stage113/124/158b): Keep all 3 reverb channels inline on Core 1; Stage 158 Core 2 offload
+            // stalled Core 1 for 3.8-10+ ms/f in caller_wait when worker (prio 0x2D) queued behind gx_bridge/render.
 #if defined(__aarch64__)
             nr::processPair(b.channels[0], b.channels[1]);
             nr::process(b.channels[2]);

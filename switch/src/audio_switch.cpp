@@ -232,8 +232,12 @@ void processBlock(const u8* data, u32 frames, u32 rate) {
         const double measured = double(s_measureFrames) * 19200000.0 / double(now - s_measureStart);
         s_measureStart = now;
         s_measureFrames = 0;
-        if (measured > rate * 0.75 && measured < rate * 1.25)
+        // RL-NX (Stage157): Tighten adaptive rate clamp from +/-25% to +/-3% so transient stalls never
+        // pitch-bend voices underwater or trigger a dropped-buffer cascade when arrival rate recovers.
+        if (measured > rate * 0.97 && measured < rate * 1.03)
             s_inputRate = s_inputRate > 0.0 ? s_inputRate * 0.75 + measured * 0.25 : measured;
+        else if (s_inputRate > 0.0)
+            s_inputRate = s_inputRate * 0.75 + double(rate ? rate : 32000) * 0.25;
     }
     const double sourceRate = s_inputRate > 0.0 ? s_inputRate : double(rate ? rate : 32000);
     const double step = sourceRate / double(s_outRate);

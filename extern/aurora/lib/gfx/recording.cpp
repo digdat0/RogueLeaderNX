@@ -314,7 +314,30 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
                 f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
     }
     if (length > 0) {
-      memcpy(target.data() + alignedBegin, data, length);
+      // RL-NX (Stage158): Inline small copies (<=64B) to avoid out-of-line PLT memmove overhead on A57;
+      // larger buffers use libc memcpy (NEON streaming).
+      uint8_t* dst = target.data() + alignedBegin;
+      if (length <= 64) {
+        if (length >= 32) {
+          memcpy(dst, data, 32);
+          memcpy(dst + length - 32, data + length - 32, 32);
+        } else if (length >= 16) {
+          memcpy(dst, data, 16);
+          memcpy(dst + length - 16, data + length - 16, 16);
+        } else if (length >= 8) {
+          memcpy(dst, data, 8);
+          memcpy(dst + length - 8, data + length - 8, 8);
+        } else if (length >= 4) {
+          memcpy(dst, data, 4);
+          memcpy(dst + length - 4, data + length - 4, 4);
+        } else {
+          dst[0] = data[0];
+          if (length >= 2) dst[1] = data[1];
+          if (length == 3) dst[2] = data[2];
+        }
+      } else {
+        memcpy(dst, data, length);
+      }
     }
     target.commit_written((alignedBegin - begin) + length);
     return {static_cast<uint32_t>(alignedBegin), static_cast<uint32_t>(length)};
@@ -1112,7 +1135,16 @@ gx::DrawData* get_last_draw_command() {
   if (last.type != CommandType::Draw || last.data.draw.encoder != encode_draw<gx::render, gx::DrawData>) {
     return nullptr;
   }
-  return &inline_payload<gx::DrawData>(last.data.draw.payload.data());
+  auto* draw = &inline_payload<gx::DrawData>(last.data.draw.payload.data());
+  // RL-NX (Stage148): every merge appends right after the draw's vertex (and index) range, which the
+  // merge sites CHECK. A draw replaying a mesh range pushed earlier in the frame does not end at the
+  // buffer tail, so it is never offered for merging.
+  const auto& f = current_frame_packet();
+  if (draw->vertRange.offset + draw->vertRange.size != f.verts.size() ||
+      (draw->idxRange.size != 0 && draw->idxRange.offset + draw->idxRange.size != f.indices.size())) {
+    return nullptr;
+  }
+  return draw;
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
@@ -1868,6 +1900,15 @@ Range push_storage(const uint8_t* data, size_t length) {
     return {};
   }
   return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+}
+
+// RL-NX (Stage148): the matrix pool appends 48-byte rows; the device storage offset alignment
+// would waste most of each slot. Shaders address these rows by word, so 16 bytes is enough.
+Range push_storage_packed(const uint8_t* data, size_t length) {
+  if (!check_recording("push_storage_packed")) {
+    return {};
+  }
+  return push(current_frame_packet().storage, data, length, 16);
 }
 
 bool frame_has_room(size_t verts, size_t indices, size_t uniforms, size_t storage) noexcept {

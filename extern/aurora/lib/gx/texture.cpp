@@ -7,6 +7,7 @@
 #include "../gfx/texture_convert.hpp"
 #include "../gfx/texture_replacement.hpp"
 #include "shader_info.hpp"
+#include "stage136.h" // RL-NX (Stage147): STAGE 142 package switch.
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -133,6 +134,9 @@ std::atomic<uint64_t> s_pendingCacheClears = 0;
 // RL-NX (Stage106): Per-slot once-per-frame touch cache skips s_textureObjectCaches.find() on repeat draws.
 uint64_t s_slotTouchFrame[MaxTextures]{};
 u32 s_slotTouchId[MaxTextures]{};
+// RL-NX (Stage147): copy textures that feed dynamic palette conversions. Their bindings must be
+// re-resolved after every copy so the conversion reruns. Erased when the copy entry retires.
+absl::flat_hash_set<const void*> s_paletteCopySources;
 
 #if DEBUG
 constexpr bool BuildSourceKeyForDebug = true;
@@ -263,6 +267,7 @@ void retire_copy_texture(const GXState::CopyTextureRef& copy) {
     absl::erase_if(cache.dynamicPaletteTextures,
                    [&](const auto& entry) { return entry.first.sourceIdentity == copy.handle.get(); });
   }
+  s_paletteCopySources.erase(copy.handle.get()); // RL-NX (Stage147)
   ++s_stats.copyCacheEvictions;
 }
 
@@ -410,6 +415,7 @@ gfx::TextureHandle resolve_dynamic_palette_texture(const GXTexObj_& obj, const G
   auto& tlutCache = s_tlutObjectCaches[tlut.tlutObjId];
   tlutCache.lastUsedFrame = s_frameCount;
   auto& entry = tlutCache.dynamicPaletteTextures[make_dynamic_palette_key(obj, source)];
+  s_paletteCopySources.insert(source.handle.get()); // RL-NX (Stage147)
   entry.lastUsedFrame = s_frameCount;
   if (!entry.handle) {
     // Use source size instead of target (logical) size.
@@ -523,10 +529,23 @@ bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> 
 const TextureStats& texture_stats() noexcept { return s_stats; }
 
 namespace texture {
+// RL-NX (Stage147): exact conditions under which a copy cannot change any resolved binding.
+std::atomic<uint64_t> s_copyInvalidations{0}, s_copyInvalidationsSkipped{0};
+bool copy_binding_unchanged(const void* previousHandle, bool previousSameKey, const void* handle) noexcept {
+  return s136::on(s136::Stage138) && previousSameKey && previousHandle != nullptr && previousHandle == handle &&
+         !s_paletteCopySources.contains(handle);
+}
+void copy_invalidation_counts(uint64_t& invalidated, uint64_t& skipped) noexcept {
+  invalidated = s_copyInvalidations.load(std::memory_order_relaxed);
+  skipped = s_copyInvalidationsSkipped.load(std::memory_order_relaxed);
+}
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept {
   ZoneScoped;
   auto* copy = s_copyCache.pin(key);
   auto& current = g_gxState.copyTextures[key.dest];
+  // RL-NX (Stage147): remember what this destination resolved to before the copy.
+  const void* const previousHandle = current ? current.handle.get() : nullptr;
+  const bool previousSameKey = current && current.key == key;
   if (current && current.key != key) {
     s_copyCache.unpin(current.key);
   }
@@ -544,7 +563,16 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
   current = *copy;
   current.frame = s_frameCount;
   update_cache_stats();
-  invalidate_bindings();
+  // RL-NX (Stage147): a repeat copy into the same destination, key and texture handle leaves every
+  // existing binding pointing at the same view, so the global generation bump (which clears all
+  // texture and bind-group caches) is unnecessary. New handles, key changes and palette sources
+  // still invalidate.
+  if (copy_binding_unchanged(previousHandle, previousSameKey, current.handle.get())) {
+    s_copyInvalidationsSkipped.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    s_copyInvalidations.fetch_add(1, std::memory_order_relaxed);
+    invalidate_bindings();
+  }
   return current;
 }
 
@@ -853,7 +881,7 @@ void evict_copy_texture(const void* dest) noexcept {
   texture::invalidate_bindings();
 }
 
-void resolve_sampled_textures(const ShaderInfo& info) noexcept {
+void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { // RL-NX (Stage155): dirtyMask fast path
   ZoneScoped;
   apply_pending_invalidations();
 
@@ -885,6 +913,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
   static u64 s_slotMruGen = 0;
   if (s_slotMruGen != s_bindGeneration) {
     s_slotMruGen = s_bindGeneration;
+    dirtyMask = 0xFFu; // RL-NX (Stage155): generation bump forces full refresh of sampled slots.
     s_genPinnedRefs.clear();
     if (s_genPinnedRefs.capacity() < 1024) s_genPinnedRefs.reserve(1024);
     for (auto& set : s_texMru) {
@@ -896,9 +925,9 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
   }
 
-  // RL-NX (Stage117/133/134): Iterate only set bits of sampledTextures; O(1) direct-mapped lookup covers regular + palette textures,
+  // RL-NX (Stage117/133/134/155): Iterate only set & dirty bits of sampledTextures; O(1) direct-mapped lookup covers regular + palette textures,
   // and MRU hits use non-owning rawRef (zero std::shared_ptr _M_add_ref / _M_release atomic traffic).
-  unsigned mask = static_cast<unsigned>(info.sampledTextures.to_ulong());
+  unsigned mask = static_cast<unsigned>(info.sampledTextures.to_ulong()) & static_cast<unsigned>(dirtyMask);
   while (mask != 0) {
     const u32 i = static_cast<u32>(__builtin_ctz(mask));
     mask &= mask - 1u;

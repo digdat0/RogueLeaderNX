@@ -46,7 +46,11 @@ struct CodeSec {
     std::vector<u8> bytes;
 };
 std::vector<CodeSec> s_vmCode;
-void captureVmCode() {
+// RL-NX (Stage151): returns whether the image is held. A failed attempt (header not yet in place) is retried from
+// oracleProbe at later entries; only the first failure is logged.
+bool captureVmCode() {
+    if (!s_vmCode.empty()) return true;
+    static bool s_failLogged = false;
     constexpr u32 kAt = 0x80100000u;
     auto be = [&](u32 o) { return rd32(kAt + o); };
     u32 total = 0;
@@ -54,10 +58,12 @@ void captureVmCode() {
         const u32 off = be(i * 4), addr = be(0x48 + i * 4), size = be(0x90 + i * 4);
         if (!size) continue;
         if (addr < 0x7E000000u || addr >= 0x80000000u || size > (4u << 20) || off > (8u << 20)) {
-            logf("oracle", "no VM module header at %08X (section %d: %08X %08X %08X): VM functions stay unprobed",
-                 kAt, i, off, addr, size);
+            if (!s_failLogged)  // RL-NX (Stage151)
+                logf("oracle", "no VM module header at %08X yet (section %d: %08X %08X %08X): retrying at later entries",
+                     kAt, i, off, addr, size);
+            s_failLogged = true;
             s_vmCode.clear();
-            return;
+            return false;
         }
         CodeSec s{addr, size, std::vector<u8>(size)};
         memcpy(s.bytes.data(), memPtr(kAt + off), size);
@@ -65,6 +71,7 @@ void captureVmCode() {
         total += size;
     }
     logf("oracle", "VM module text captured: %zu section(s), %u KiB", s_vmCode.size(), total >> 10);
+    return !s_vmCode.empty();
 }
 bool oracleCode(u32 pc, u32& w) {
     for (const CodeSec& s : s_vmCode)
@@ -126,6 +133,25 @@ GuestFn findFn(u32 pc) {
         if (g_funcTable[i].addr == pc) return g_funcTable[i].fn;
     return nullptr;
 }
+// RL-NX (Stage151): the translated original of a hooked function named in R2_ORACLE_REF_ORIG, else nullptr.
+GuestFn origReference(u32 pc) {
+    static const std::unordered_set<u32> s_ref = [] {
+        std::unordered_set<u32> set;
+        if (const char* e = getenv("R2_ORACLE_REF_ORIG"))
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const unsigned long a = strtoul(p, &end, 16);
+                if (end == p) break;
+                set.insert(u32(a));
+                p = *end == ',' ? end + 1 : end;
+            }
+        return set;
+    }();
+    if (s_ref.empty() || !s_ref.count(pc)) return nullptr;
+    for (const FuncEntry* e = g_origTable; e->fn; e++)
+        if (e->addr == pc) return e->fn;
+    return nullptr;
+}
 
 // One engine's run of one function, from the live bytes, on a private copy, with the devices muted.
 // Returns the hash of the resulting Ctx + memory, or 0 with hitLimit set if it did not return.
@@ -178,6 +204,11 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     s_probeSafepoints = 0;
     if (rt_setjmp(&esc) != 0) {
         // RL-NX (9.55): abandoned (g_oracleTaint is set); fall through to the cleanup below
+    } else if (GuestFn ref = interpreted ? origReference(pc) : nullptr) {
+        // RL-NX (Stage151): R2_ORACLE_REF_ORIG=<hex>,... makes the reference pass the hooked function's translated
+        // original (g_origTable) instead of the interpreter, for natives whose original carries the recompiler's
+        // dead-register model (7FCBE5F0's f1 and ps1 halves differ from the interpreter in the original too).
+        ref(work);
     } else if (interpreted) {
         interpretBounded(work, pc, kSteps);
         hitLimit = g_interpHitLimit;
@@ -275,12 +306,22 @@ void oracleProbe(u32 pc, Ctx& c) {
     if (fixtureOnly && pc==0x7fc09b68u && !hotCollisionFixtureActive) return;
     if (fixtureOnly && pc==0x7fd2f26cu && !hotLightFixtureActive) return;
     if(terrainNativeOnly&&pc==0x7fcbad28u&&!nativeTerrainOracleEligible(c))return;
+    // RL-NX (Stage151): R2_ORACLE_BEGIN_DIRTY=1 spends the 80033130 probe on a dirty-state call (state+0x4F0 or state[0] set),
+    // and R2_ORACLE_BOUNDS_SLOW=1 the 7FC09B68 probe on a call whose f1 is not the threshold constant.
+    static const bool beginDirtyOnly=envFlag("R2_ORACLE_BEGIN_DIRTY");
+    if(beginDirtyOnly&&pc==0x80033130u){const u32 s=rd32(0x80095b60u);if(!s||(!rd32(s+0x4f0u)&&!rd32(s)))return;}
+    static const bool boundsSlowOnly=envFlag("R2_ORACLE_BOUNDS_SLOW");
+    if(boundsSlowOnly&&pc==0x7fc09b68u&&c.f[1]==s2d(rd32(0x80096b80u)))return;
 #endif
     // Let the guest get past bring-up before touching it: the first entries run before the guest arena
     // exists and are not worth the 256 MiB copy (an earlier build that probed from entry hung in a run
     // with no log at all).
     static u32 s_seen = 0;
     if (++s_seen <= 256) return;
+    // RL-NX (Stage151): keep trying for the VM text until it is captured (every 256th entry), so a probe that fires
+    // before the module header is in place does not leave every 7Fxxxxxx function unprobeable for the whole run.
+    static bool s_vmHeld = false;
+    if (!s_vmHeld && (s_seen & 255u) == 0) s_vmHeld = captureVmCode();
     // RL-NX (9.55): a sweep instead of the first few entries. R2_ORACLE_EVERY=<k> probes only every k-th entry,
     // and each function is probed once, so a budget of a few hundred covers a few hundred different functions
     // across the run (the locals v2 emitter is gated on this).

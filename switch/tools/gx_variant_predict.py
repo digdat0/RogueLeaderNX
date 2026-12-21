@@ -28,6 +28,7 @@ Prediction axes (scored by empirical support):
 import argparse
 from collections import Counter, defaultdict
 import hashlib
+import math
 from pathlib import Path
 import sqlite3
 import struct
@@ -177,8 +178,8 @@ def main():
     ap.add_argument("inputs", nargs="+", type=Path, help="Input pipeline_cache.db files")
     ap.add_argument("--bake-out", type=Path, required=True, help="Output DB with recorded + all predicted variants for PC uam baking")
     ap.add_argument("--seed-out", type=Path, required=True, help="Output DB with recorded + top predicted variants for fast boot preload")
-    ap.add_argument("--max-predicted", type=int, default=3000, help="Max predicted configs to add to bake DB")
-    ap.add_argument("--seed-predicted", type=int, default=600, help="Max top-scored predicted configs to add to seed DB")
+    ap.add_argument("--max-predicted", type=int, default=5500, help="Max predicted configs to add to bake DB")
+    ap.add_argument("--seed-predicted", type=int, default=900, help="Max top-scored predicted configs to add to seed DB")
     args = ap.parse_args()
 
     clear_map = {}
@@ -247,18 +248,18 @@ def main():
         tcg_templates[t].append(c)
 
     # ------------------------------------------------------------------
-    # Axis 1 (FS): Deduplicated fog-mode twins (fogType in {0, 2, 4})
-    # One representative config per unseen (fogType, fs_core) covers 100%
-    # of fog-mode FS DKSH shaders with only ~250-350 configs!
+    # RL-NX (Stage157): Axis 1 (FS): Expanded FS predictions
+    #   1a. Fog-mode twins (fogType in {0, 2, 4, 5}, including Exp2 fog)
+    #   1b. zFreeze twins (flip bit 3 of byte 10) for top 60 fs_cores
+    #   1c. alphaCompare twins across all observed alphaCompares for top 60 fs_cores
     # ------------------------------------------------------------------
     fs_predictions = {}  # (fog, fsc) -> (score, cfg)
-    fog_weights = {0: 1.0, 2: 0.9, 4: 1.0}
+    fog_weights = {0: 1.0, 2: 0.9, 4: 1.0, 5: 0.7}
     for fsc, cfgs in fsc_templates.items():
-        # Pick highest-frequency template for this fs_core
         tmpl = max(cfgs, key=lambda c: vtx_counts[vtx_fmt_key(c)])
         vtx_b, col_b, tcg_b = vtx_fmt_key(tmpl), col_key(tmpl), tcg_key(tmpl)
         base_score = 1000.0 + min(200.0, fsc_counts[fsc] * 2.0)
-        for ft in (0, 2, 4):
+        for ft in (0, 2, 4, 5):
             fk = (ft, fsc)
             if fk in seen_fs_keys:
                 continue
@@ -269,59 +270,109 @@ def main():
             if fk not in fs_predictions or sc > fs_predictions[fk][0]:
                 fs_predictions[fk] = (sc, nc)
 
-    # ------------------------------------------------------------------
-    # Axis 2 (VS): Deduplicated (vtx_fmt, col, tcg) combinations
-    # One representative config per unseen VS key bakes a unique VS DKSH!
-    # ------------------------------------------------------------------
-    vs_predictions = {}  # (v, co, t) -> (score, cfg)
+    # 1b: zFreeze twins for top 60 fs_cores
+    for fsc, cnt in fsc_counts.most_common(60):
+        tmpl = max(fsc_templates[fsc], key=lambda c: vtx_counts[vtx_fmt_key(c)])
+        zf_fsc = bytes([fsc[0] ^ 0x08]) + fsc[1:]
+        for ft in (0, 2, 4):
+            fk = (ft, zf_fsc)
+            if fk in seen_fs_keys or fk in fs_predictions:
+                continue
+            b = bytearray(tmpl)
+            b[8] = ft
+            fog_range = (b[10] & 0x04) if ft != 0 else 0
+            b[10] = ((b[10] ^ 0x08) & 0x0B) | fog_range
+            nc = bytes(b)
+            if nc in recorded or not valid_config(nc):
+                continue
+            fs_predictions[fk] = (600.0 + min(150.0, cnt * 1.5), nc)
 
-    def propose_vs(v: bytes, co: bytes, t: bytes, score: float):
-        vk = (v, co, t)
-        if vk in seen_vs_keys:
-            return
-        prev = vs_predictions.get(vk)
-        if prev is not None and score <= prev[0]:
-            return
-        # Pick a recorded template that uses this tcg (so FS expects the same texcoords)
+    # 1c: alphaCompare twins across observed alphaCompare configs for top 60 fs_cores
+    ac_counts = Counter(c[2640:2660] for c in recorded)
+    for fsc, cnt in fsc_counts.most_common(60):
+        tmpl = max(fsc_templates[fsc], key=lambda c: vtx_counts[vtx_fmt_key(c)])
+        for ac, ac_cnt in ac_counts.items():
+            ac_fsc = fsc[:2181] + ac + fsc[2201:]
+            for ft in (0, 2, 4):
+                fk = (ft, ac_fsc)
+                if fk in seen_fs_keys or fk in fs_predictions:
+                    continue
+                b = bytearray(tmpl)
+                b[8] = ft
+                if ft == 0:
+                    b[10] &= ~0x04
+                b[2640:2660] = ac
+                nc = bytes(b)
+                if nc in recorded or not valid_config(nc):
+                    continue
+                fs_predictions[fk] = (400.0 + min(150.0, cnt * 1.0) + min(50.0, math.sqrt(ac_cnt)), nc)
+
+    # ------------------------------------------------------------------
+    # RL-NX (Stage157): Axis 2 (VS): Expanded (vtx_fmt, col, tcg) pool + RRF scoring
+    #   Includes all observed v sharing an observed vtx_attr_mask for t (91.7% recall ceiling)
+    #   and ranks with Reciprocal Rank Fusion of prod_marginal + factored_sum.
+    # ------------------------------------------------------------------
+    vtx_by_mask = defaultdict(list)
+    for v in vtx_counts:
+        vtx_by_mask[vtx_attr_mask(v)].append(v)
+    masks_for_tcg = defaultdict(set)
+    for c in recorded:
+        masks_for_tcg[tcg_key(c)].add(vtx_attr_mask(vtx_fmt_key(c)))
+
+    vs_cands = set()
+    top_cols = [co for co, _ in col_counts.most_common(32)]
+    for (v, t) in vt_counts:
+        for co in set(col_for_vtx[v]) | set(col_for_tcg[t]) | set(top_cols):
+            if (v, co, t) not in seen_vs_keys and vtx_compatible(v, co, t):
+                vs_cands.add((v, co, t))
+
+    top_vtx = [v for v, _ in vtx_counts.most_common(64)]
+    for (co, t) in ct_counts:
+        mask_vtx = set()
+        for m in masks_for_tcg[t]:
+            mask_vtx.update(vtx_by_mask[m])
+        for v in set(vtx_for_tcg[t]) | mask_vtx | set(top_vtx):
+            if (v, co, t) not in seen_vs_keys and vtx_compatible(v, co, t):
+                vs_cands.add((v, co, t))
+
+    for (v, co) in vc_counts:
+        for t in tcg_for_vtx[v]:
+            if (v, co, t) not in seen_vs_keys and vtx_compatible(v, co, t):
+                vs_cands.add((v, co, t))
+
+    # Score pool with two complementary models and fuse ranks via RRF (k=200)
+    def score_prod_marginal(vk):
+        v, co, t = vk
+        vt, vc, ct = vt_counts[(v, t)], vc_counts[(v, co)], ct_counts[(co, t)]
+        same_m = 1.0 if vtx_attr_mask(v) in masks_for_tcg[t] else 0.15
+        return same_m * ((vt + 0.25) * (vc + 0.25) * (ct + 0.25)) ** 0.5 * (
+            (vtx_counts[v] * col_counts[co] * tcg_counts[t]) ** 0.2
+        )
+
+    def score_factored(vk):
+        v, co, t = vk
+        vt, vc, ct = vt_counts[(v, t)], vc_counts[(v, co)], ct_counts[(co, t)]
+        same_m = 1.0 if vtx_attr_mask(v) in masks_for_tcg[t] else 0.2
+        pA = vt * (vc + ct + 0.1 * col_counts[co])
+        pB = ct * (vt + vc + 0.25 * vtx_counts[v]) * same_m
+        pC = vc * (vt + ct + 0.1 * tcg_counts[t]) * same_m
+        return pA + pB + pC
+
+    cand_list = list(vs_cands)
+    rank_pm = {vk: i for i, vk in enumerate(sorted(cand_list, key=score_prod_marginal, reverse=True))}
+    rank_fs = {vk: i for i, vk in enumerate(sorted(cand_list, key=score_factored, reverse=True))}
+
+    vs_predictions = {}  # (v, co, t) -> (score, cfg)
+    for vk in cand_list:
+        v, co, t = vk
+        rrf = 1.0 / (200.0 + rank_pm[vk]) + 1.0 / (200.0 + rank_fs[vk])
         tmpl = tcg_templates[t][0]
         nc = rebuild_config(tmpl, tmpl[8], v, co, t)
         if nc in recorded or not valid_config(nc):
-            return
-        vs_predictions[vk] = (score, nc)
+            continue
+        vs_predictions[vk] = (rrf, nc)
 
-    # 2a: ColorChannel transfer on observed (vtx_fmt, tcg)
-    top_cols = [co for co, _ in col_counts.most_common(24)]
-    for (v, t), cnt in vt_counts.items():
-        cands = set(col_for_vtx[v]) | set(col_for_tcg[t]) | set(top_cols)
-        for co in cands:
-            if not vtx_compatible(v, co, t):
-                continue
-            sc = 2.0 * col_for_vtx[v][co] + 2.0 * col_for_tcg[t][co] + 0.5 * col_counts[co] + 1.5 * cnt
-            propose_vs(v, co, t, sc)
-
-    # 2b: Vertex-layout transfer on observed (col, tcg)
-    top_vtx = [v for v, _ in vtx_counts.most_common(48)]
-    for (co, t), cnt in ct_counts.items():
-        seen_masks = {vtx_attr_mask(v) for v in vtx_for_tcg[t]}
-        cands = set(vtx_for_tcg[t]) | set(top_vtx)
-        for v in cands:
-            if not vtx_compatible(v, co, t):
-                continue
-            m = vtx_attr_mask(v)
-            same_m = 1.0 if m in seen_masks else 0.3
-            sc = same_m * (2.0 * vtx_for_tcg[t][v] + 0.4 * vtx_counts[v] + 1.5 * cnt + 1.0 * col_for_vtx[v][co])
-            propose_vs(v, co, t, sc)
-
-    # 2c: TCG transfer on observed (vtx_fmt, col)
-    for (v, co), cnt in vc_counts.items():
-        for t, tcnt in tcg_for_vtx[v].items():
-            if not vtx_compatible(v, co, t):
-                continue
-            sc = 1.5 * tcnt + 1.5 * cnt + 1.0 * col_for_tcg[t][co]
-            propose_vs(v, co, t, sc)
-
-    # 2d: Per-channel ColorChannel recombination for unseen 4-channel col configs
-    # (Each of the 4 channels has only 2..8 observed configs across the entire game.)
+    # 2d: Per-channel ColorChannel recombination for unseen 4-channel col configs (tail priority)
     ch_counts = [Counter(co[ch * 20 : (ch + 1) * 20] for co in col_counts) for ch in range(4)]
     recomb_cols = []
     for c0, n0 in ch_counts[0].most_common(6):
@@ -335,9 +386,14 @@ def main():
     top_recomb_cols = [cb for cb, _ in recomb_cols[:24]]
     for (v, t), cnt in vt_counts.most_common(40):
         for co in top_recomb_cols:
-            if not vtx_compatible(v, co, t):
+            vk = (v, co, t)
+            if vk in seen_vs_keys or vk in vs_predictions or not vtx_compatible(v, co, t):
                 continue
-            propose_vs(v, co, t, 0.4 * cnt + 2.0)
+            tmpl = tcg_templates[t][0]
+            nc = rebuild_config(tmpl, tmpl[8], v, co, t)
+            if nc in recorded or not valid_config(nc):
+                continue
+            vs_predictions[vk] = (1e-6 * (0.4 * cnt + 2.0), nc)
 
     ranked_fs = [cfg for _, (_, cfg) in sorted(fs_predictions.items(), key=lambda kv: kv[1][0], reverse=True)]
     vs_budget = max(0, args.max_predicted - len(ranked_fs))

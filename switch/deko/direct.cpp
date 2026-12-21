@@ -100,7 +100,7 @@ struct DirectPass {
   std::shared_ptr<kd::Group> sceneTransientStorage; // RL-NX (Stage94): Bindings 0:0, 0:1, 0:2 for transient scene draws.
   std::shared_ptr<kd::Buffer> index;
   wgpu::TextureView target;
-  std::string label;
+  std::array<char, 48> label{}; // RL-NX (Stage152): fixed-size label avoids heap std::string alloc/copy per pass.
   uint64_t gxDraws = 0; // RL-NX: Includes destination-alpha prepass draws.
   uint64_t clears = 0; // RL-NX: EFB partial-clear draw count.
   // RL-NX: One retained tuple bounds the cache and prevents handle reuse during the pass.
@@ -387,8 +387,8 @@ void retain_buffer_lifetime(WGPUBuffer buffer, std::shared_ptr<const void> lifet
 
 // Starts recording a pass into the encoder's command list. The shared_ptrs captured here keep the
 // targets, uniform buffer and index buffer alive until the frame is replayed.
+// RL-NX (Stage152): Narrow kd::mutex to registry lookups only and merge begin_pass commands into one lambda.
 void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassResources& res) {
-  Lock l(mutex);
   if (g_pass.commands)
     swdk::fatal("direct: pass begun inside a pass");
   g_pass.cacheObjects = aurora_native_cache(); // RL-NX: A live toggle takes effect at the next pass.
@@ -407,28 +407,31 @@ void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassReso
   if (g_frame.retainedPipeOwners.capacity() < 512) g_frame.retainedPipeOwners.reserve(512);
   if (g_frame.retainedTexOwners.capacity() < 1024) g_frame.retainedTexOwners.reserve(1024);
   if (g_frame.retainedBufOwners.capacity() < 256) g_frame.retainedBufOwners.reserve(256);
-  g_pass.commands = required(encoders, encoder, __func__);
+  std::shared_ptr<Group> staticGrp, emptyTexGrp;
+  {
+    Lock l(mutex);
+    g_pass.commands = required(encoders, encoder, __func__);
+    g_pass.uniforms = group_or_null(res.uniformGroup);
+    g_pass.sceneUniforms = group_or_null(res.sceneConstantGroup); // RL-NX:
+    g_pass.sceneTransientStorage = group_or_null(res.sceneTransientGroup); // RL-NX (Stage94):
+    auto ib = buffers.find(res.indexBuffer);
+    g_pass.index = ib == buffers.end() ? nullptr : ib->second;
+    staticGrp = group_or_null(res.staticGroup);
+    emptyTexGrp = group_or_null(res.emptyTextures);
+  }
   g_pass.directTexSets = res.directTexSets;
   g_pass.directTexSetCount = res.directTexSetCount;
-  g_pass.uniforms = group_or_null(res.uniformGroup);
-  g_pass.sceneUniforms = group_or_null(res.sceneConstantGroup); // RL-NX:
-  g_pass.sceneTransientStorage = group_or_null(res.sceneTransientGroup); // RL-NX (Stage94):
-  auto ib = buffers.find(res.indexBuffer);
-  g_pass.index = ib == buffers.end() ? nullptr : ib->second;
   g_pass.target = keep(desc.color);
-  g_pass.label = desc.label ? desc.label : "";
+  std::snprintf(g_pass.label.data(), g_pass.label.size(), "%s", desc.label ? desc.label : "");
   auto depth = desc.depth ? keep(desc.depth) : wgpu::TextureView{};
   const std::array<float, 4> c{desc.clearValue[0], desc.clearValue[1], desc.clearValue[2], desc.clearValue[3]};
   g_pass.commands->emplace_back([view = g_pass.target, depth, c, clear = desc.clearColor,
-                                 clearDepth = desc.clearDepth && desc.depth, z = desc.depthClearValue] {
-    begin_pass_native(view, depth, clear, c, clearDepth, z);
-  });
-  // encoding.cpp render_pass: group 0 and the empty texture group for the whole pass.
-  // RL-NX: Eligible direct passes contain GX and clear draws, both of which share these buffers.
-  g_pass.commands->emplace_back([s = group_or_null(res.staticGroup), e = group_or_null(res.emptyTextures),
+                                 clearDepth = desc.clearDepth && desc.depth, z = desc.depthClearValue,
+                                 s = std::move(staticGrp), e = std::move(emptyTexGrp),
                                  uniforms = g_pass.cacheObjects ? g_pass.uniforms : nullptr,
                                  index = g_pass.cacheObjects ? g_pass.index : nullptr,
                                  cache = g_pass.cacheObjects] {
+    begin_pass_native(view, depth, clear, c, clearDepth, z);
     state.groups[0] = {s, {}};
     state.groups[2] = {e, {}};
     if (cache) {
@@ -669,11 +672,11 @@ void end_pass() {
   flush_gx_batch();
   // RL-NX (Stage132): Frame-scoped retainedPipes/Groups/Buffers live in g_frame through wgpuQueueSubmit replay
   // and are recycled once per frame in end_frame(), eliminating per-pass cache teardown & AddRef/Release churn.
-  g_pass.commands->emplace_back([target = std::move(g_pass.target), label = std::move(g_pass.label),
+  g_pass.commands->emplace_back([target = std::move(g_pass.target), label = g_pass.label,
                                  draws = g_pass.gxDraws, clears = g_pass.clears,
                                  cache = g_pass.cacheObjects, hits = g_pass.cacheHits,
                                  misses = g_pass.cacheMisses, blendSkips = g_pass.blendSkips] { // RL-NX: Replay records cache coverage.
-    end_pass_native(target, label);
+    end_pass_native(target, label.data()); // RL-NX (Stage152)
     static unsigned long long passes = 0;
     static unsigned long long totalDraws = 0;
     static unsigned long long totalClears = 0;
@@ -690,7 +693,7 @@ void end_pass() {
     if (passes <= 4 || firstHeavy || (passes % 1024) == 0) {
       swdk::dklog("[native-gx] passes=%llu draws=%llu clears=%llu pass_draws=%llu pass_clears=%llu last=%s",
                   passes, totalDraws, totalClears, (unsigned long long)draws, (unsigned long long)clears,
-                  label.c_str());
+                  label.data()); // RL-NX (Stage152)
       if (cache) {
         swdk::dklog("[native-cache] hits=%llu misses=%llu pass_hits=%llu pass_misses=%llu pass_bindings=%llu blend_skips=%llu",
                     totalHits, totalMisses, (unsigned long long)hits, (unsigned long long)misses,

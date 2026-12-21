@@ -245,6 +245,15 @@ extern "C" int rlnxFifoLightBlockOn(); extern "C" void rlnxFifoLightBlockTotals(
 extern "C" int rlnxLightCacheOn(); extern "C" void rlnxLightCacheTotals(uint64_t*,uint64_t*);
 extern "C" int rlnxIndexPatternsOn();
 extern "C" void rlnxIndexPatternsTotals(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
+// RL-NX (Stage147): cumulative copy-texture binding invalidations kept and skipped (texture.cpp).
+namespace aurora::gx::texture { void copy_invalidation_counts(uint64_t& invalidated, uint64_t& skipped) noexcept; }
+extern "C" void rlnxMatrixPoolTotals(uint64_t* out); // RL-NX (Stage148): shader_info.cpp
+extern "C" void rlnxBurstTotals(uint64_t* out); // RL-NX (Stage149): gx_fifo.cpp burst-path totals
+extern "C" void rlnxMeshReuseTotals(uint64_t* out);  // RL-NX (Stage148): command_processor.cpp
+extern "C" void rlnxMtxBatchTotals(uint64_t* out);   // RL-NX (Stage156c): command_processor.cpp
+// RL-NX (Stage150): decline reasons of the GXBegin and SegmentBounds natives (hle_hot_ranks/hle_hot_collision).
+namespace rt { extern "C" void rlnxBeginCleanWhy(uint64_t* out); extern "C" void rlnxSegmentBoundsWhy(uint64_t* out);
+extern "C" void rlnxTerrainWalkTotals(uint64_t* out); }  // RL-NX (Stage150): native HeightTerrainWalk calls/fallbacks
 extern "C" int rlnxUniformDirectOn();
 extern "C" void rlnxUniformDirectTotals(uint64_t*, uint64_t*, uint64_t*);
 namespace {
@@ -285,6 +294,48 @@ struct Window138 {
             x[Tiles],x[TileTicks],x[Grids],x[GridTicks],tape,tape?firstPoll:0,tape?lastPoll:0);
         pc_log_line("[pm-geo] t=%.1f packets=%llu verts=%llu indices=%llu storage=%llu ubo=%llu reused=%llu sent=%llu candidate=%llu grid_v=%llu grid_i=%llu",
             t,x[Frames],x[Vert],x[Index],x[Storage],x[Ubo],x[Reused],x[Sent],x[Candidate],x[GridVert],x[GridIndex]);
+        // RL-NX (Stage147): cumulative totals; difference consecutive lines for a window.
+        uint64_t copyInvalidated=0, copySkipped=0;
+        aurora::gx::texture::copy_invalidation_counts(copyInvalidated,copySkipped);
+        pc_log_line("[pm-147] t=%.1f copy_invalidations_total=%llu copy_skips_total=%llu",
+            t,(unsigned long long)copyInvalidated,(unsigned long long)copySkipped);
+        // RL-NX (Stage148): cumulative matrix pool and mesh reuse totals; difference consecutive lines.
+        uint64_t pool[4]{}, reuse[3]{};
+        rlnxMatrixPoolTotals(pool);
+        rlnxMeshReuseTotals(reuse);
+        pc_log_line("[pm-148] t=%.1f pool=%llu pool_appends_total=%llu pool_bytes_total=%llu pool_tables_total=%llu mesh_reuse_total=%llu mesh_copies_total=%llu mesh_reuse_bytes_total=%llu",
+            t,(unsigned long long)pool[3],(unsigned long long)pool[0],(unsigned long long)pool[1],(unsigned long long)pool[2],
+            (unsigned long long)reuse[0],(unsigned long long)reuse[1],(unsigned long long)reuse[2]);
+        uint64_t mb156[10]{}; // RL-NX (Stage156c)
+        rlnxMtxBatchTotals(mb156);
+        pc_log_line("[pm-156] t=%.1f hits=%llu flushes=%llu r_dirty=%llu r_tex=%llu r_nopool=%llu r_mask=%llu r_vtx=%llu r_cap=%llu r_prev=%llu r_other=%llu",
+            t,(unsigned long long)mb156[0],(unsigned long long)mb156[1],(unsigned long long)mb156[2],
+            (unsigned long long)mb156[3],(unsigned long long)mb156[4],(unsigned long long)mb156[5],
+            (unsigned long long)mb156[6],(unsigned long long)mb156[7],(unsigned long long)mb156[8],
+            (unsigned long long)mb156[9]);
+        // RL-NX (Stage149): cumulative burst-path totals (gx_fifo.cpp B149 order); difference consecutive lines.
+        // Entry: gather_miss/small_miss = inline 32-byte guard failed, loop = append tail loop.
+        // Outcome inside burst32: dual (fast), push (raw window full or no sink), walk, halted, cprun, unlinked, lost.
+        // Guard (linked slow path only): noread, bp, rp, wp, async.
+        uint64_t b[15]{};
+        rlnxBurstTotals(b);
+        pc_log_line("[pm-149] t=%.1f gather_miss=%llu small_miss=%llu loop=%llu lost=%llu unlinked=%llu dual=%llu push=%llu walk=%llu halted=%llu cprun=%llu g_noread=%llu g_bp=%llu g_rp=%llu g_wp=%llu g_async=%llu",
+            t,(unsigned long long)b[0],(unsigned long long)b[1],(unsigned long long)b[2],(unsigned long long)b[3],
+            (unsigned long long)b[4],(unsigned long long)b[5],(unsigned long long)b[6],(unsigned long long)b[7],
+            (unsigned long long)b[8],(unsigned long long)b[9],(unsigned long long)b[10],(unsigned long long)b[11],
+            (unsigned long long)b[12],(unsigned long long)b[13],(unsigned long long)b[14]);
+        // RL-NX (Stage150): cumulative native decline reasons; difference consecutive lines.
+        // begin (80033130): calls, guard, fifo, span, dirty0, dirty1264. bounds (7FC09B68): calls, guard, gqr, f1, span.
+        // walk (7FCBE5F0): native calls, fallbacks to the original.
+        uint64_t bw[6]{}, sw[5]{}, ww[2]{};
+        rt::rlnxBeginCleanWhy(bw);
+        rt::rlnxSegmentBoundsWhy(sw);
+        rt::rlnxTerrainWalkTotals(ww);
+        pc_log_line("[pm-150] t=%.1f begin=%llu b_guard=%llu b_fifo=%llu b_span=%llu b_dirty0=%llu b_dirty1264=%llu bounds=%llu s_guard=%llu s_gqr=%llu s_f1=%llu s_span=%llu walk=%llu walk_fb=%llu",
+            t,(unsigned long long)bw[0],(unsigned long long)bw[1],(unsigned long long)bw[2],(unsigned long long)bw[3],
+            (unsigned long long)bw[4],(unsigned long long)bw[5],(unsigned long long)sw[0],(unsigned long long)sw[1],
+            (unsigned long long)sw[2],(unsigned long long)sw[3],(unsigned long long)sw[4],
+            (unsigned long long)ww[0],(unsigned long long)ww[1]);
     }
     uint64_t ns[256]{}, active[256]{}, previous[s136::Events138]{};
     unsigned count=0, over[5]{}, streak=0, longest=0;

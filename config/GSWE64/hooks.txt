@@ -152,6 +152,8 @@ abi TerrainMeterBB73C
 hle SelectCachedLights
 # RL-NX: Stage 42 opaque until caller-summary reads are proven.
 hle SegmentBoundsHot
+# RL-NX (Stage150): native heightmap walk (src/runtime/hle_terrain_walk.cpp); opaque, the original is its fallback.
+hle HeightTerrainWalk
 # RL-NX: Stage 43 opaque hooks retain translated originals.
 hle SphereCullHot
 hle BoxCullHot
@@ -228,4 +230,52 @@ abi TerrainShadowFilterHot
 
 # RL-NX Stage139 guarded tile submission
 hle TerrainTile139
-abi TerrainTile139
+
+# RL-NX (Stage154): NEON model/animation math leaves
+hle SinCos3Hot
+abi SinCos3Hot
+hle EulerToQuatHot
+abi EulerToQuatHot
+hle TrsToMtx1Hot
+abi TrsToMtx1Hot
+hle TrsToMtx2Hot
+abi TrsToMtx2Hot
+
+
+# RL-NX (Stage153): ABI summaries for verified non-context-switching HLE hooks (prevents opacity propagation
+# across callers and unlocks REGCALL on hot gameplay/model/collision chains). OSSaveContext/OSLoadContext/OSInitContext stay opaque.
+abi OSReport
+abi PPCHalt
+abi salBuildCommandList
+abi GameFrameDelta
+abi LoseLife
+abi CraftDestroy
+abi WeaponInit
+abi WeaponUpdate
+abi SceneSkipAllowed
+abi CameraSetup
+abi CameraHFovAtan
+abi MTXPerspective
+abi TargetingPass
+abi ReticleDraw
+abi CutsceneVideoDraw
+abi HeapAlloc
+abi HeapFree
+abi HeapAllocFrom
+abi TerrainRows
+abi HeightTerrainSpans
+abi HeightTerrainTiles
+abi MissionResults
+abi DitherStrength
+abi AreaTriggerUpdate
+abi MawShieldPanelHit
+abi CraftMask
+abi AllMissionsMedal
+abi MissionMedal
+abi SelectCachedLights
+abi SegmentBoundsHot
+abi HeightTerrainWalk
+abi SphereCullHot
+abi BoxCullHot
+abi ObjectCullHot
+abi MovingBoxSlabHot

@@ -143,6 +143,7 @@ private:
   uint64_t m_mruBindGen = 0;
   PipelineConfig m_mruPipeline{};
   ShaderConfig m_mruShaderConfig{};
+  ShaderInfo m_mruShaderInfo{}; // RL-NX (Stage158): Cached ShaderInfo for DirtyTextures-only fast path.
   std::shared_ptr<const ResolvedMaterial> m_mruResolved;
 
   // Last-frozen component versions for O(1) cross-draw deduplication.

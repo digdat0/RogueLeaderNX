@@ -387,7 +387,8 @@ inline Binding *binding(BoundGroup &g, uint32_t b) {
   return binding_raw(g.group.get(), b);
 }
 // A buffer binding's offset plus its dynamic offset, if it has one.
-uint64_t offset(BoundGroup &g, Binding &b) {
+// RL-NX (Stage152): inline hot offset calculation inside bind_stage.
+static inline uint64_t offset(const BoundGroup &g, const Binding &b) noexcept {
   return b.offset +
          (b.dynamic >= 0 && size_t(b.dynamic) < g.offsets.size() ? g.offsets[b.dynamic] : 0);
 }
@@ -440,6 +441,40 @@ void bind_stage(Stage &s, DkStage stage) {
                              state.fastTexSetId == state.lastBoundDirectTexSetId[cacheStage] && prevGroups[2] == nullptr)
                           : ((sameStage || (hadPrev && state.lastBoundG2Hash[cacheStage] == s.g2LayoutHash)) &&
                              state.lastBoundDirectTexSetId[cacheStage] == 0 && curG2 == prevGroups[2]);
+  // RL-NX (Stage129/135/152): Fast path when sameStage && G0/G2 unchanged and all remaining slots are
+  // leading dynamic Uniform/Immediates slots: skips texBatch setup, flushTexBatch, and lastBound* rewrites.
+  const size_t slotEnd = (skipG0 && skipG2 && s.onlyG0G2Static) ? s.dynamicSlotCount : s.slots.size();
+  if (sameStage && skipG0 && skipG2 && s.onlyG0G2Static) [[likely]] {
+    for (size_t si = 0; si < slotEnd; ++si) {
+      const auto &slot = s.slots[si];
+      if (slot.kind == SlotBinding::Kind::Immediates) {
+        const DkGpuAddr address = current_immediates();
+        if (state.bindings.uniform(cacheStage, slot.slot, address, kImmediateSlotBytes))
+          dkCmdBufBindUniformBuffer(R.cmd, stage, slot.slot, address, kImmediateSlotBytes);
+        continue;
+      }
+      if (slot.group >= state.groups.size())
+        fatal("Invalid bind group");
+      const auto &g = state.groups[slot.group];
+      Group *grp = curGrps[slot.group];
+      const auto *b = binding_raw(grp, slot.binding);
+      if (b && b->buffer) {
+        const uint64_t off = offset(g, *b);
+        if (off > b->buffer->size)
+          fatal("Buffer binding offset out of bounds");
+        const uint64_t n = std::min(b->size, b->buffer->size - off);
+        if (slot.kind == SlotBinding::Kind::Uniform) {
+          if (state.bindings.uniform(cacheStage, slot.slot, b->buffer->mem.gpu + off, n))
+            dkCmdBufBindUniformBuffer(R.cmd, stage, slot.slot, b->buffer->mem.gpu + off, n);
+        } else if (slot.kind == SlotBinding::Kind::Storage) {
+          if (state.bindings.storage(cacheStage, slot.slot, b->buffer->mem.gpu + off, n))
+            dkCmdBufBindStorageBuffer(R.cmd, stage, slot.slot, b->buffer->mem.gpu + off, n);
+        }
+      } else
+        fatal("Missing buffer binding %u:%u", slot.group, slot.binding);
+    }
+    return;
+  }
   DkResHandle texBatch[16];
   uint32_t texBatchStart = 0;
   uint32_t texBatchCount = 0;
@@ -449,11 +484,6 @@ void bind_stage(Stage &s, DkStage stage) {
       texBatchCount = 0;
     }
   };
-  // RL-NX (Stage129/135): When G0 & G2 are unchanged and all remaining slots are G0 storage / G2 samplers,
-  // iterate only the leading dynamicSlotCount (Immediates/Uniform) slots; early-out when 0.
-  const size_t slotEnd = (skipG0 && skipG2 && s.onlyG0G2Static) ? s.dynamicSlotCount : s.slots.size();
-  if (sameStage && slotEnd == 0) [[likely]]
-    return;
   for (size_t si = 0; si < slotEnd; ++si) {
     auto &slot = s.slots[si];
     if (slot.kind == SlotBinding::Kind::Immediates) {
@@ -596,9 +626,66 @@ static bool s_passClearedDepth = false;
 // the viewport's z range (clear::render sets min == max == clear_depth_value()), so this is the number that names
 // it - and deko passes the range straight into DkViewport, so a collapsed range really does write that value.
 static float s_viewportDepthNear = 0.f, s_viewportDepthFar = 1.f;
+// RL-NX (Stage117/118/152): Namespace-scope hoisted diagnostic env eliminates per-draw __cxa_guard checks
+// and enables fast_draw() to bypass OptDrawCheckpoint / diag_draw / repeat loop in steady state.
+namespace {
+struct DrawDiagEnv {
+  const char *range;
+  unsigned long long from, to;
+  bool skipClearDraw, poisonAfterClear, clearAfterClear, clearLog, anyClear, anyFastBlock;
+  uint64_t poisonStride;
+  uint64_t repeat;
+};
+const DrawDiagEnv &draw_diag_env() noexcept {
+  static const DrawDiagEnv e = []() {
+    DrawDiagEnv d{};
+    d.range = getenv("R2_SKIP_DRAW_RANGE");
+    if (d.range) {
+      d.from = std::strtoull(d.range, nullptr, 10);
+      const char *colon = std::strchr(d.range, ':');
+      d.to = colon ? std::strtoull(colon + 1, nullptr, 10) : ~0ull;
+    }
+    d.skipClearDraw = getenv("R2_SKIP_CLEAR_DRAW") != nullptr;
+    const char *poisonEnv = getenv("R2_DEPTH_POISON_AFTER_CLEAR");
+    d.poisonStride = poisonEnv ? std::strtoull(poisonEnv, nullptr, 10) : 0;
+    d.poisonAfterClear = poisonEnv != nullptr;
+    d.clearAfterClear = getenv("R2_DEPTH_CLEAR_AFTER_CLEAR") != nullptr;
+    d.clearLog = getenv("R2_CLEAR_LOG") != nullptr;
+    d.anyClear = d.skipClearDraw || d.poisonAfterClear || d.clearAfterClear || d.clearLog;
+    const char *repeatEnv = getenv("R2_DRAW_REPEAT");
+    d.repeat = repeatEnv ? std::max<uint64_t>(1, std::strtoull(repeatEnv, nullptr, 10)) : 1;
+    d.anyFastBlock = (d.range != nullptr) || d.anyClear || (d.repeat != 1);
+    return d;
+  }();
+  return e;
+}
+} // namespace
+
 // Issues one draw during replay: binds the pipeline (or skips the draw), then draws once.
 void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t base,
           uint32_t firstInstance) {
+  const auto &s_diag = draw_diag_env();
+#if !defined(COS_DK_GPU_CHECKPOINTS) && !defined(COS_DK_DEBUG_LIB)
+  // RL-NX (Stage152): Steady-state fast_draw bypasses OptDrawCheckpoint, diag_draw, blendTag packing, and repeat loop.
+  if (!s_diag.anyFastBlock && !diag_draw_active() && !gpu_timing_draw_sampling() &&
+      !steady_v9() && kartpad_gpu_transition_guard == nullptr) [[likely]] {
+    if (!bind_pipeline())
+      return;
+    ++state.draws;
+    Pipeline *p = state.active_pipeline();
+    if (indexed) {
+      Buffer *idxBuf = state.active_index();
+      if (!idxBuf)
+        fatal("Missing index buffer");
+      if (state.bindings.index(idxBuf->mem.gpu + state.indexOffset, state.indexFormat))
+        dkCmdBufBindIdxBuffer(R.cmd, state.indexFormat, idxBuf->mem.gpu + state.indexOffset);
+      dkCmdBufDrawIndexed(R.cmd, p->topology, count, instances, first, base, firstInstance);
+    } else {
+      dkCmdBufDraw(R.cmd, p->topology, count, instances, first, firstInstance);
+    }
+    return;
+  }
+#endif
   // RL-NX (Stage129): Skip per-draw GpuCheckpoint / steady_v9 / gpuRecent overhead in steady state
   // when neither GPU checkpoints, gpu_steady_v9, nor a course transition guard is active.
 #if defined(COS_DK_GPU_CHECKPOINTS)
@@ -615,33 +702,6 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
   } checkpoint(steady_v9() || kartpad_gpu_transition_guard != nullptr, indexed ? "indexed draw" : "draw", count,
                instances, first);
 #endif
-  // RL-NX (Stage117/Stage118): Single hoisted diagnostic gate replaces per-draw static-guard getenv checks (incl. R2_DRAW_REPEAT).
-  struct DrawDiagEnv {
-    const char *range;
-    unsigned long long from, to;
-    bool skipClearDraw, poisonAfterClear, clearAfterClear, clearLog, anyClear;
-    uint64_t poisonStride;
-    uint64_t repeat;
-  };
-  static const DrawDiagEnv s_diag = []() {
-    DrawDiagEnv e{};
-    e.range = getenv("R2_SKIP_DRAW_RANGE");
-    if (e.range) {
-      e.from = std::strtoull(e.range, nullptr, 10);
-      const char *colon = std::strchr(e.range, ':');
-      e.to = colon ? std::strtoull(colon + 1, nullptr, 10) : ~0ull;
-    }
-    e.skipClearDraw = getenv("R2_SKIP_CLEAR_DRAW") != nullptr;
-    const char *poisonEnv = getenv("R2_DEPTH_POISON_AFTER_CLEAR");
-    e.poisonStride = poisonEnv ? std::strtoull(poisonEnv, nullptr, 10) : 0;
-    e.poisonAfterClear = poisonEnv != nullptr;
-    e.clearAfterClear = getenv("R2_DEPTH_CLEAR_AFTER_CLEAR") != nullptr;
-    e.clearLog = getenv("R2_CLEAR_LOG") != nullptr;
-    e.anyClear = e.skipClearDraw || e.poisonAfterClear || e.clearAfterClear || e.clearLog;
-    const char *repeatEnv = getenv("R2_DRAW_REPEAT");
-    e.repeat = repeatEnv ? std::max<uint64_t>(1, std::strtoull(repeatEnv, nullptr, 10)) : 1;
-    return e;
-  }();
   if (s_diag.range) [[unlikely]] {
     const unsigned long long index = kd::state.draws;
     if (index >= s_diag.from && index < s_diag.to) {
@@ -988,7 +1048,7 @@ void __wrap_wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
   const auto &pass = kd::required(kd::passes, p, __func__);
   auto target = pass.target;
   auto label = pass.label;
-  kd::record_pass(p, [target, label] { kd::end_pass_native(target, label); });
+  kd::record_pass(p, [target, label] { kd::end_pass_native(target, label.c_str()); }); // RL-NX (Stage152)
   __real_wgpuRenderPassEncoderEnd(p);
   kd::passes.erase(p);
 }
@@ -1115,7 +1175,8 @@ void begin_pass_native(const wgpu::TextureView &view, const wgpu::TextureView &d
 }
 // Replay of a pass end: GPU timing stamp, and in a capture frame (deko-capture.flag) a dump of the target
 // and every texture the last pipeline sampled.
-void end_pass_native(const wgpu::TextureView &target, const std::string &label) {
+void end_pass_native(const wgpu::TextureView &target, const char *label) { // RL-NX (Stage152)
+    const char *labelStr = label ? label : "";
     // RL-NX (R2_DEKO_FRAME_LOG): the pass's draw count and its target, kept for the frame's line. The
     // target is named by label, size and creation id: Aurora labels every render target "Render texture",
     // so without the other two the field cannot say which target a frame's world geometry went into.
@@ -1131,7 +1192,7 @@ void end_pass_native(const wgpu::TextureView &target, const std::string &label) 
       else
         std::snprintf(id, sizeof id, "%s %ux%u#%u/z none", tv->tex->label.c_str(), tv->tex->width,
                       tv->tex->height, tv->tex->id);
-      kd::diag_pass_end(label.c_str(), id, kd::state.draws);
+      kd::diag_pass_end(labelStr, id, kd::state.draws);
       // RL-NX (R2_DEPTH_SHOT): the frame's biggest pass's depth, copied for the break trigger - the
       // recordings leave one question open and it is whether those draws ever wrote depth.
       if (kd::state.depthTarget) {
@@ -1152,18 +1213,18 @@ void end_pass_native(const wgpu::TextureView &target, const std::string &label) 
       kd::barrier();
     {
       auto *tv = kd::find_view(target.Get());
-      kd::gpu_timing_pass_end(label.c_str(), tv ? tv->tex->label.c_str() : "?",
+      kd::gpu_timing_pass_end(labelStr, tv ? tv->tex->label.c_str() : "?",
                               tv ? tv->tex->width >> tv->baseMip : 0, tv ? tv->tex->height >> tv->baseMip : 0,
                               kd::state.draws);
     }
     if (swdk::capture_frame()) {
       auto *v = kd::find_view(target.Get());
       if (v && v->tex->valid) {
-        swdk::dklog("pixel pass: %s target=%s draws=%llu", label.c_str(), v->tex->label.c_str(),
+        swdk::dklog("pixel pass: %s target=%s draws=%llu", labelStr, v->tex->label.c_str(),
                     (unsigned long long)kd::state.draws);
         swdk::capture_image(v->view, std::max(1u, v->tex->width >> v->baseMip),
                             std::max(1u, v->tex->height >> v->baseMip), v->tex->format,
-                            label.c_str());
+                            labelStr);
       }
       if (auto pipeline = kd::state.pipeline) {
         for (const auto *stage : {&pipeline->vs, &pipeline->fs}) {
@@ -1173,7 +1234,7 @@ void end_pass_native(const wgpu::TextureView &target, const std::string &label) 
             auto *b = kd::binding(kd::state.groups[slot.group], slot.binding);
             auto *source = b ? kd::find_view(b->view.Get()) : nullptr;
             swdk::dklog("pixel input: %s binding=%u:%u native_slot=%u texture=%s valid=%d",
-                        label.c_str(), slot.group, slot.binding, slot.slot,
+                        labelStr, slot.group, slot.binding, slot.slot,
                         source ? source->tex->label.c_str() : "MISSING",
                         source && source->tex->valid);
             if (source && source->tex->valid) {

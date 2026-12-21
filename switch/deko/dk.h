@@ -46,7 +46,7 @@ constexpr uint32_t kStreamSliceSize = 8u << 20;    // per frame: the renderer's 
 constexpr uint32_t kCmdSliceSize = 4u << 20;       // per frame: command memory
 constexpr uint32_t kCmdChunk = 64u << 10;          // fed at frame_begin, then as the command buffer asks
 constexpr uint32_t kImageChunkSize = 32u << 20;    // bound unused space retained across scenes
-constexpr uint32_t kCodeSize = 32u << 20;          // shader code (DKSH), bump allocated, never freed
+constexpr uint32_t kCodeSize = 64u << 20;          // RL-NX (Stage157): 64 MiB shader code (DKSH), bump allocated, never freed
 constexpr uint32_t kImageDescriptors = 8192, kSamplerDescriptors = 1024;
 constexpr uint32_t kQueueCommandMemory = 1u << 20; // the queue's own command memory
 // Thread priorities: 0x3B at most. SwitchWakerHD's first deko3d NRO died at start on a thread created
@@ -75,10 +75,14 @@ struct Block {
 };
 
 void memory_init();
+void present_shaders_preload(); // RL-NX (Stage157): Preload presentation DKSH before shader caches.
 uint32_t memory_release_all();  // Restart: destroys the command buffer and every memory block; returns the block count
 void frame_begin(uint64_t frame);   // waits for the slot's fence, resets its stream and command memory
 void frame_end();                   // the fence after this frame's commands (recorded into the command buffer)
 bool frame_done(uint64_t frame);    // the GPU has finished that frame's commands (no wait; render worker)
+bool frame_wait(uint64_t frame, uint64_t timeoutNs); // RL-NX (Stage152): bounded wait for frame fence (prepare_map)
+uint64_t idle_epoch();              // RL-NX (Stage152): incremented on dkQueueWaitIdle for Allocation retirement
+void bump_idle_epoch();             // RL-NX (Stage152): call after dkQueueWaitIdle(R.queue)
 // held while the queue writes the fences (every submit) and while they are polled
 std::mutex& fence_mutex();
 void fence_submitted();  // under fence_mutex after submitting the frame command buffer (memory.cpp)
@@ -298,6 +302,7 @@ void diag_pass_end(const char* label, const char* target, uint64_t draws);
 // what separates an ordinary alpha blend from the subtract-with-zero-alpha mode that paints nothing, so a pass
 // whose draws change mode between frames is visible in the frame line.
 void diag_draw(bool issued, unsigned blendTag, bool depthTest, unsigned compareOp);
+bool diag_draw_active(); // RL-NX (Stage152): true if R2_DEKO_FRAME_LOG / R2_CAPTURE_ON_BREAK / R2_CAPTURE_FLICKER is set
 // Bytes of one texture-to-texture copy; `label` is the destination's, so the XFB's share is separable, and
 // `source` is the image it read - the target the frame's picture actually came from.
 void diag_copy_bytes(uint32_t bytes, const char* label, const char* source);

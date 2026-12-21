@@ -1084,8 +1084,13 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   }
   // Indexed by XF matrix row / 3: position matrices (rows 0-27), texture matrices (rows 30-57),
   // then row 60 = GX_IDENTITY, which games also use as a position matrix (screen-space quads).
-  uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx + 1);
-  uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
+  if (info.mtxPool) {
+    // RL-NX (Stage148): word offsets of the 31 matrices in abuf (postex 0-20, nrm 21-30).
+    uniBufAttrs += "\n    mtx_idx: array<vec4u, 8>,";
+  } else {
+    uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx + 1);
+    uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
+  }
   std::string fragmentFnPre;
   std::string fragmentFn;
 
@@ -1749,11 +1754,51 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     Log.info("Generated shader (hash {:x}): {}", hash, shaderSource);
   }
 
+  // RL-NX (Stage148): matrix pool. Every ubuf.postex_mtx[e] / ubuf.nrm_mtx[e] becomes a pool read.
+  // The min() keeps the fixed-array clamping the old index had (postex 0-20, nrm 0-9).
+  if (info.mtxPool) {
+    const auto route = [&](std::string_view from, std::string_view to) {
+      for (size_t i = shaderSource.find(from); i != std::string::npos; i = shaderSource.find(from, i)) {
+        size_t depth = 1, j = i + from.size();
+        for (; j < shaderSource.size() && depth; ++j) {
+          if (shaderSource[j] == '[') ++depth;
+          else if (shaderSource[j] == ']') --depth;
+        }
+        if (depth) std::abort();
+        shaderSource[j - 1] = ')';
+        shaderSource.replace(i, from.size(), to);
+      }
+    };
+    // RL-NX (Stage156): pass vidx into pool_postex/pool_nrm so ubuf.mtx_idx[7u].w can point to a
+    // per-4-vertex abuf[] matrix-offset table ([slot, word0, word1, ...]) for merged multi-tile draws.
+    route("ubuf.postex_mtx[", "pool_postex(vidx, ");
+    route("ubuf.nrm_mtx[", "pool_nrm(vidx, ");
+    shaderSource +=
+        "\nfn pool_mtx(vidx: u32, e: u32) -> mat3x4f {"
+        "\n    let bb = ubuf.mtx_idx[7u].w;"
+        "\n    var o = ubuf.mtx_idx[e / 4u][e % 4u];"
+        "\n    if (bb != 0u && e == abuf[bb]) {"
+        "\n        o = abuf[bb + 1u + (vidx >> 2u)];"
+        "\n    }"
+        "\n    return mat3x4f("
+        "\n        bitcast<vec4f>(vec4u(abuf[o], abuf[o + 1u], abuf[o + 2u], abuf[o + 3u])),"
+        "\n        bitcast<vec4f>(vec4u(abuf[o + 4u], abuf[o + 5u], abuf[o + 6u], abuf[o + 7u])),"
+        "\n        bitcast<vec4f>(vec4u(abuf[o + 8u], abuf[o + 9u], abuf[o + 10u], abuf[o + 11u])));"
+        "\n}"
+        "\nfn pool_postex(vidx: u32, i: u32) -> mat3x4f {"
+        "\n    return pool_mtx(vidx, min(i, 20u));"
+        "\n}"
+        "\nfn pool_nrm(vidx: u32, i: u32) -> mat3x4f {"
+        "\n    return pool_mtx(vidx, 21u + min(i, 9u));"
+        "\n}\n";
+  }
 #ifdef __SWITCH__
   // Stage137: keep the same field offsets for complete-block fallback and uber
   // draws. A material hit binds a prior complete block at binding 1. The shader
   // cache keys the resulting WGSL, including the second declaration.
-  if (!config.sceneConstants && !info.usesPTTexMtx.any() && !info.usedIndTexMtxs.any() &&
+  // RL-NX (Stage137/156b): also include usesPTTexMtx shaders (Hoth terrain fog/dither) since postmtx lives
+  // in the static material137 tail after byte 224.
+  if (!config.sceneConstants && !info.usedIndTexMtxs.any() &&
       !info.zFreeze && !info.nbtCache && info.lineMode == 0) {
     constexpr std::string_view decl = "var<uniform> ubuf: Uniform;";
     const auto start = shaderSource.find(decl);
@@ -1763,7 +1808,7 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
       const size_t end=shaderSource.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789",i+5);
       const auto field=shaderSource.substr(i+5,end-i-5);
       if (field!="render_viewport_size" && field!="logical_viewport_size" && field!="proj" &&
-          field!="depth_range" && field!="postex_mtx" && field!="nrm_mtx")
+          field!="depth_range" && field!="postex_mtx" && field!="nrm_mtx" && field!="mtx_idx") // RL-NX (Stage148)
         shaderSource.replace(i,4,"material137");
     }
   }

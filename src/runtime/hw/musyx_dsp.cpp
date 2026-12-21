@@ -759,6 +759,8 @@ bool s_dtOn = true;                     // game thread: the row (R2_DSP_THREAD, 
 bool s_dtInit = false;
 bool s_dtAllowed = true;                // not deterministic / no debug trail
 bool s_dtQueued = false;                // under s_dtMx: a list for the worker
+bool s_dtSleeping = false;              // RL-NX (Stage158): under s_dtMx: worker parked in s_dtCv.wait_for
+bool s_dtWaitingDone = false;           // RL-NX (Stage158): under s_dtMx: game thread parked in s_dtDoneCv.wait
 u32 s_dtAddr = 0;                       // under s_dtMx: its address
 bool s_inFlight = false;                // game thread: a list handed over and its reply not yet posted
 std::atomic<bool> s_dtDone{false};      // worker -> game thread: the list handed over is mixed
@@ -781,18 +783,24 @@ void dtMain() {
         {
             std::unique_lock<std::mutex> lk(s_dtMx);
             // 100 ms slices so a stop is seen even if nobody notifies (port skill 3.4: no thread left parked at exit)
-            s_dtCv.wait_for(lk, std::chrono::milliseconds(100), [] { return s_dtQueued || s_dtStop.load(std::memory_order_relaxed); });
+            if (!s_dtQueued && !s_dtStop.load(std::memory_order_relaxed)) {
+                s_dtSleeping = true;
+                s_dtCv.wait_for(lk, std::chrono::milliseconds(100), [] { return s_dtQueued || s_dtStop.load(std::memory_order_relaxed); });
+                s_dtSleeping = false;
+            }
             if (s_dtStop.load(std::memory_order_relaxed)) break;
             if (!s_dtQueued) continue;
             s_dtQueued = false;
             addr = s_dtAddr;
         }
         runList(addr);
+        bool wakeDone = false;
         {
             std::lock_guard<std::mutex> lk(s_dtMx);
             s_dtDone.store(true, std::memory_order_release);
+            wakeDone = s_dtWaitingDone;
         }
-        s_dtDoneCv.notify_all();
+        if (wakeDone) s_dtDoneCv.notify_all(); // RL-NX (Stage158): Only syscall when game thread is waiting.
     }
     s_dtExited.store(true, std::memory_order_release);
 }
@@ -815,7 +823,11 @@ bool dtUse() {
 void dtWait() {
     if (!s_inFlight || s_dtDone.load(std::memory_order_acquire)) return;
     std::unique_lock<std::mutex> lk(s_dtMx);
-    s_dtDoneCv.wait(lk, [] { return s_dtDone.load(std::memory_order_acquire); });
+    if (!s_dtDone.load(std::memory_order_acquire)) {
+        s_dtWaitingDone = true;
+        s_dtDoneCv.wait(lk, [] { return s_dtDone.load(std::memory_order_acquire); });
+        s_dtWaitingDone = false;
+    }
 }
 
 }  // namespace
@@ -878,14 +890,16 @@ bool musyxDspMail(u32 mail, u32& reply) {
             musyxDspCollect(r, true);
         }
         if (dtUse()) {  // RL-NX (Stage 13): DSP THREAD - the worker mixes it, hw.cpp's EV_DSP posts the reply
+            bool wake = false;
             {
                 std::lock_guard<std::mutex> lk(s_dtMx);
                 s_dtAddr = mail;
                 s_dtQueued = true;
                 s_dtDone.store(false, std::memory_order_relaxed);
+                wake = s_dtSleeping;
             }
             s_inFlight = true;
-            s_dtCv.notify_one();
+            if (wake) s_dtCv.notify_one(); // RL-NX (Stage158): Only syscall when worker is parked.
             return false;
         }
         runList(mail);

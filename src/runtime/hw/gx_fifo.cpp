@@ -1009,7 +1009,53 @@ void gpWalk(const u8* src, size_t n) {
 // Feed the bytes between the CP read and write pointers to the command splitter. With the
 // breakpoint enabled the GP stops when its read pointer reaches it (the game keeps one trailing
 // its own write pointer and moves it from the breakpoint interrupt).
+// RL-NX (Stage152): Single-check linear halted-burst window (covers 99.7% of 32B bursts in gxNativeFifoAppend /
+// gxGatherBurst without evaluating the 13-condition active-raw guard or wrap/OVF checks). Strictly preserves MEM1 copy.
+struct GpFastWin {
+    u32 remain = 0;
+    u32 wp = 0;
+    u32 wrap = 0;
+    u8* mem1 = nullptr;
+};
+GpFastWin s_gpFast{};
+__attribute__((always_inline)) inline void gpFastInvalidate() noexcept { s_gpFast.remain = 0; }
+inline void gpFastTryArm(u32 wp) noexcept {
+    // RL-NX (Stage159): Arm GpFastWin even when CR_OVFINT/CR_UNFINT are enabled by clamping `remain`
+    // so cpDistance() cannot cross s_cpHi, s_cpLo, or wrap past s_cpRp inside the linear window.
+    if ((s_cpCr & CR_LINK) &&
+        s_piEnd > s_piBase && s_cpEnd == s_piEnd && s_cpBase == s_piBase &&
+        s_cpWp == wp && wp >= s_piBase && wp < s_piEnd && s_piEnd <= kGuestRamSize &&
+        (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp))) {
+        u32 maxRem = s_piEnd - wp; // stops strictly before wrap (s_piEnd + 32)
+        if (s_cpCr & (CR_OVFINT | CR_UNFINT)) {
+            if (s_cpRp > wp) {
+                const u32 toRp = (s_cpRp - wp) & ~31u;
+                if (toRp <= 32u) { s_gpFast.remain = 0; return; }
+                if (toRp - 32u < maxRem) maxRem = toRp - 32u;
+            }
+            const u32 dist = cpDistance();
+            if ((s_cpCr & CR_OVFINT) && dist <= s_cpHi) {
+                const u32 room = (s_cpHi - dist) & ~31u;
+                if (room < maxRem) maxRem = room;
+            }
+            if ((s_cpCr & CR_UNFINT) && dist < s_cpLo) {
+                const u32 room = (s_cpLo - dist > 0u) ? ((s_cpLo - dist - 1u) & ~31u) : 0u;
+                if (room < maxRem) maxRem = room;
+            }
+        }
+        if (maxRem >= 32u) {
+            s_gpFast.wp = wp;
+            s_gpFast.wrap = s_piWp & 0x20000000u;
+            s_gpFast.mem1 = g_ram + wp;
+            s_gpFast.remain = maxRem;
+            return;
+        }
+    }
+    s_gpFast.remain = 0;
+}
+
 void cpRun() {
+    gpFastInvalidate(); // RL-NX (Stage152)
     if (!(s_cpCr & CR_READ)) return;  // GP FIFO reading disabled
     if (!s_cpEnd || s_cpEnd <= s_cpBase) return;
     int guard = 0;
@@ -1256,7 +1302,17 @@ u8 (&s_gp)[64] = s_gpBuf;
 inline u32 gpLen() { return u32(g_gpCur - s_gp); }
 inline void gpSetLen(u32 n) { g_gpCur = s_gp + n; }
 
+// RL-NX (Stage149): why 32-byte bursts leave the inline fast paths. Cumulative, single writer (the game thread
+// owns the gather pipe), relaxed load+store instead of an atomic add. Printed as [pm-149] with PERF LOG.
+// Entry: inline guard missed in gxGatherBurst / small append, or the append tail loop. Outcome: what burst32 did.
+// Guard: first linked fast-path condition that failed inside burst32.
+enum B149 { BGatherMiss, BSmallMiss, BLoop, BLost, BUnlinked, BFastDual, BFastPush, BFastWalk, BHalted, BCpRun,
+            GNoRead, GBp, GRp, GWp, GAsync, BCount149 };
+std::atomic<u64> s_b149[BCount149];
+inline void b149(B149 k) { s_b149[k].store(s_b149[k].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+
 void burst32(const u8* src32) {
+    gpFastInvalidate(); // RL-NX (Stage152)
     const u32 wp = s_piWp & 0x03FFFFE0;
 #if defined(__SWITCH__)
     u8* dst = (wp + 32u <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, 32);
@@ -1264,6 +1320,7 @@ void burst32(const u8* src32) {
     u8* dst = physPtr(wp, 32);
 #endif
     if (!dst || !s_piEnd) {
+        b149(BLost);  // RL-NX (Stage149)
         static int n = 0;
         if (n++ < 8) logf("gx", "gather pipe burst lost: no CPU FIFO (base %08X end %08X wp %08X)", s_piBase, s_piEnd, s_piWp);
         return;
@@ -1286,35 +1343,73 @@ void burst32(const u8* src32) {
             if (s_gpRaw) {
                 u8* cur = g_rlnxRawFast.cur;
                 if (s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit) [[likely]] {
+                    b149(BFastDual);  // RL-NX (Stage149)
                     copy32xN_dual(dst, cur, src32, 32u);
                     g_rlnxRawFast.cur = cur + 32u;
                     g_rlnxRawFast.len += 32u;
                     g_rlnxRawFast.wrLocal += 32u;
                     // RL-NX (Stage134): headPtr store deferred to rawFastSync(); cpLagPushPos deferred to window-end / gxCpRead.
                 } else {
+                    b149(BFastPush);  // RL-NX (Stage149): no sink or the raw fast window is full
                     copy32xN(dst, src32, 32u);
                     pushRawLocal32(src32, s_cpRp);
                 }
             } else {
+                b149(BFastWalk);  // RL-NX (Stage149)
                 copy32xN(dst, src32, 32u);
                 gpWalk(src32, 32);
             }
             return;
         }
+        // RL-NX (Stage149): first linked fast-path condition that failed (evaluated only on this slow path).
+        b149(!(s_cpCr & CR_READ) ? GNoRead : ((s_cpCr & CR_BP) && prevWp == s_cpBp) ? GBp :
+             (s_cpEnd <= s_cpBase || s_cpRp != prevWp) ? GRp : prevWp != wp ? GWp : GAsync);
         copy32xN(dst, src32, 32u);
         // RL-NX (Stage117): When already halted at breakpoint (or CR_READ off), cpRun() cannot advance s_cpRp;
         // avoid entering cpRun() on every 32B burst and only evaluate watermarks if OVF/UNF IRQ is enabled.
         if (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp)) {
+            b149(BHalted);  // RL-NX (Stage149)
             if (s_cpCr & (CR_OVFINT | CR_UNFINT)) cpUpdateIrq();
             return;
         }
+        b149(BCpRun);  // RL-NX (Stage149)
         cpRun();
         return;
     }
+    b149(BUnlinked);  // RL-NX (Stage149): display-list recording or an unlinked FIFO
     copy32xN(dst, src32, 32u);
 }
 void burst() { burst32(s_gp); }
+// RL-NX (Stage150): burst32's linked halted case, inlined for gxGatherBurst and the small append. [pm-149] showed
+// 1,900-4,500 bursts per frame reach burst32 only because the GP is parked at the game's trailing breakpoint.
+// Same guard order and effects as burst32: the linked fast path cannot hold here (it needs rp == prevWp != bp, or
+// CR_READ), so only the halted branch applies. Advances s_piWp (with the wrap bit) and s_cpWp, copies to MEM1,
+// and evaluates watermarks only when OVF/UNF interrupts are on. Returns false to fall back to burst32.
+inline bool haltedBurst(u32 wp) {
+    if ((s_cpCr & CR_LINK) && s_piEnd && wp + 32u <= kGuestRamSize &&
+        (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp))) [[likely]] {
+        u32 nwp = wp + 32u;
+        u32 wrap = s_piWp & 0x20000000u;
+        if (nwp >= s_piEnd + 32u) {
+            nwp = s_piBase;
+            wrap ^= 0x20000000u;
+        }
+        s_piWp = nwp | wrap;
+        s_cpWp += 32;
+        if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
+        b149(BHalted);
+        copy32xN(g_ram + wp, s_gp, 32u);
+        if (s_cpCr & (CR_OVFINT | CR_UNFINT)) cpUpdateIrq();
+        gpFastTryArm(nwp); // RL-NX (Stage159): always arm watermark-clamped linear window for subsequent halted bursts
+        return true;
+    }
+    return false;
+}
 }  // namespace
+// RL-NX (Stage149): cumulative burst totals for perfmon_switch.cpp [pm-149] (15 values, B149 order).
+extern "C" void rlnxBurstTotals(uint64_t* out) {
+    for (unsigned i = 0; i < BCount149; ++i) out[i] = s_b149[i].load(std::memory_order_relaxed);
+}
 
 // RL-NX: Caller checks readiness before its first side effect. Debug caller attribution uses the original.
 bool gxNativeFifoReady() { return g_oracleIo || (s_fastPipe && !s_callerOn); }
@@ -1343,6 +1438,7 @@ u8* gxPacketSpace(u8* scratch, u32 bytes) {
     return scratch;
 }
 void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
+    gpFastInvalidate(); // RL-NX (Stage152)
     if (packet==scratch) {
 #ifdef __SWITCH__
         // Stage 142. Only committed scratch packets can take this path.
@@ -1396,6 +1492,50 @@ void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
     s136::add(s136::DirectBytes,run);
 #endif
 }
+// RL-NX (Stage154): Direct-to-MEM1 halted-GP reservation for guaranteed-commit packets.
+// Eliminates stack scratch[] + copy32xN double-copy on all ~2,505 Hoth terrain tiles/frame.
+u8* gxCommitSpace(u8* scratch, u32 bytes, bool& haltedDirect) {
+    haltedDirect = false;
+#ifdef __SWITCH__
+    const bool linked = (s_cpCr & CR_LINK) != 0;
+    const u32 wp = s_piWp & 0x03FFFFE0u;
+    const u32 prefix = gpLen();
+    if (!g_oracleIo && bytes >= 32u && bytes <= 16384u && prefix < 32u &&
+        s_piEnd > s_piBase && wp >= s_piBase && wp + prefix + bytes <= s_piEnd &&
+        wp + prefix + bytes <= kGuestRamSize &&
+        (!linked || (s_cpBase == s_piBase && s_cpEnd == s_piEnd && s_cpWp == wp &&
+         !(s_cpCr & (CR_OVFINT | CR_UNFINT)) &&
+         (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp)))) &&
+        s136::on(s136::Stage138) && s136::on(s136::Pack)) {
+        if (prefix) copySmall32(g_ram + wp, s_gp, prefix);
+        haltedDirect = true;
+        return g_ram + wp + prefix;
+    }
+#endif
+    return gxPacketSpace(scratch, bytes);
+}
+void gxCommitFinish(u8* packet, u8* scratch, u32 bytes, bool haltedDirect) {
+#ifdef __SWITCH__
+    if (haltedDirect) {
+        gpFastInvalidate();
+        const bool linked = (s_cpCr & CR_LINK) != 0;
+        const u32 wp = s_piWp & 0x03FFFFE0u;
+        const u32 prefix = gpLen();
+        const u32 total = prefix + bytes;
+        const u32 run = total & ~31u;
+        const u32 tail = total - run;
+        if (tail) copySmall32(s_gp, g_ram + wp + run, tail);
+        gpSetLen(tail);
+        s_piWp = (s_piWp & 0x20000000u) | (wp + run);
+        if (linked) s_cpWp = wp + run;
+        s_stats.bytes += run;
+        s136::add(s136::FifoBytes, bytes);
+        s136::note138(linked ? s136::Halted : s136::Unlinked, run);
+        return;
+    }
+#endif
+    gxPacketFinish(packet, scratch, bytes);
+}
 void gxNativeFifoAppend(const u8* bytes,u32 length) {
     if(g_oracleIo)return;
 #ifdef __SWITCH__
@@ -1404,42 +1544,62 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
     // RL-NX (Stage130): Single-shot fast path for <=32B GX packets (BP/CP/XF/DL) using the 64B s_gp buffer.
     // Eliminates head+tail split and 5-branch bit-decomposition ladder on every small packet.
     if (length <= 32u) [[likely]] {
+        u8* const gp = s_gp; // RL-NX (Stage158): Keep gather-pipe base in register + inline 32B NEON burst store.
         u8* dst = g_gpCur;
         if (length) copySmall32(dst, bytes, length);
         u8* end = dst + length;
-        if (end < s_gp + 32u) [[likely]] {
+        if (end < gp + 32u) [[likely]] {
             g_gpCur = end;
             return;
         }
         s_stats.bytes += 32;
-        // RL-NX (Stage132): Inline linked active GP FIFO burst32 fast path to eliminate out-of-line burst() call.
-        const u32 wp = s_piWp & 0x03FFFFE0u;
-        u8* cur = g_rlnxRawFast.cur;
-        if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
-            (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
-            s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
-            wp + 32u <= kGuestRamSize) [[likely]] {
-            u32 nwp = wp + 32u;
-            u32 wrap = s_piWp & 0x20000000u;
-            if (nwp >= s_piEnd + 32u) {
-                nwp = s_piBase;
-                wrap ^= 0x20000000u;
-            }
-            s_piWp = nwp | wrap;
-            u32 ncp = wp + 32u;
-            if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
-            s_cpWp = ncp;
-            s_cpRp = ncp;
-#ifdef __SWITCH__
-            s136::add(s136::DualBytes,32);
+        // RL-NX (Stage152/158): Single-check linear halted-burst fast path with inline 32B NEON store.
+        if (s_gpFast.remain >= 32u) [[likely]] {
+#if defined(__aarch64__)
+            const uint8x16_t b0 = vld1q_u8(gp);
+            const uint8x16_t b1 = vld1q_u8(gp + 16);
+            vst1q_u8(s_gpFast.mem1, b0);
+            vst1q_u8(s_gpFast.mem1 + 16, b1);
+#else
+            copy32xN(s_gpFast.mem1, gp, 32u);
 #endif
-            copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
-            g_rlnxRawFast.cur = cur + 32u;
-            g_rlnxRawFast.len += 32u;
-            g_rlnxRawFast.wrLocal += 32u;
-            // RL-NX (Stage134): headPtr store deferred to rawFastSync(); cpLagPushPos deferred to window-end / gxCpRead.
+            s_gpFast.mem1 += 32u;
+            s_gpFast.wp += 32u;
+            s_gpFast.remain -= 32u;
+            s_piWp = s_gpFast.wp | s_gpFast.wrap;
+            s_cpWp = s_gpFast.wp;
+            b149(BHalted);
         } else {
-            burst();
+            // RL-NX (Stage132): Inline linked active GP FIFO burst32 fast path to eliminate out-of-line burst() call.
+            const u32 wp = s_piWp & 0x03FFFFE0u;
+            u8* cur = g_rlnxRawFast.cur;
+            if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
+                (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
+                s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
+                wp + 32u <= kGuestRamSize) {
+                u32 nwp = wp + 32u;
+                u32 wrap = s_piWp & 0x20000000u;
+                if (nwp >= s_piEnd + 32u) {
+                    nwp = s_piBase;
+                    wrap ^= 0x20000000u;
+                }
+                s_piWp = nwp | wrap;
+                u32 ncp = wp + 32u;
+                if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
+                s_cpWp = ncp;
+                s_cpRp = ncp;
+#ifdef __SWITCH__
+                s136::add(s136::DualBytes,32);
+#endif
+                copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
+                g_rlnxRawFast.cur = cur + 32u;
+                g_rlnxRawFast.len += 32u;
+                g_rlnxRawFast.wrLocal += 32u;
+                // RL-NX (Stage134): headPtr store deferred to rawFastSync(); cpLagPushPos deferred to window-end / gxCpRead.
+            } else if (!haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
+                b149(BSmallMiss);  // RL-NX (Stage149)
+                burst();
+            }
         }
         const u32 rest = u32(end - (s_gp + 32u));
         if (rest) {
@@ -1466,6 +1626,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
     }
     // RL-NX (Stage105/106/111): bulk contiguous copy + single raw FIFO push when linked active GP FIFO matches.
     // Allow CR_OVFINT/CR_UNFINT (distance is 0 before & after); push L1-hot `bytes` instead of reading back `dst`.
+    gpFastInvalidate(); // RL-NX (Stage152): bulk loops advance s_piWp/s_cpWp directly.
     while (length >= 32 && (s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) &&
            s_piEnd && s_cpEnd == s_piEnd && s_cpBase == s_piBase && s_cpEnd > s_cpBase && s_gpAsync && s_gpRaw) {
         const u32 wp = s_piWp & 0x03FFFFE0u;
@@ -1574,6 +1735,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
     }
     while (length >= 32) {
         s_stats.bytes += 32;
+        b149(BLoop);  // RL-NX (Stage149)
         burst32(bytes);
         bytes += 32;
         length -= 32;
@@ -1620,30 +1782,42 @@ void gxFifoWrite(u32 v, int size) {
 // here, per burst, since the inline path no longer passes through gxFifoWrite.
 void gxGatherBurst() {
     s_stats.bytes += 32;
-    // RL-NX (Stage134): Inline linked+active raw fast path directly in gxGatherBurst() to eliminate burst32 call overhead.
-    const u32 wp = s_piWp & 0x03FFFFE0u;
-    u8* cur = g_rlnxRawFast.cur;
-    if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
-        (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
-        s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
-        wp + 32u <= kGuestRamSize) [[likely]] {
-        u32 nwp = wp + 32u;
-        u32 wrap = s_piWp & 0x20000000u;
-        if (nwp >= s_piEnd + 32u) {
-            nwp = s_piBase;
-            wrap ^= 0x20000000u;
-        }
-        s_piWp = nwp | wrap;
-        u32 ncp = wp + 32u;
-        if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
-        s_cpWp = ncp;
-        s_cpRp = ncp;
-        copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
-        g_rlnxRawFast.cur = cur + 32u;
-        g_rlnxRawFast.len += 32u;
-        g_rlnxRawFast.wrLocal += 32u;
+    // RL-NX (Stage152): Single-check linear halted-burst fast path (99.7% of bursts; strictly preserves MEM1 copy).
+    if (s_gpFast.remain >= 32u) [[likely]] {
+        copy32xN(s_gpFast.mem1, s_gp, 32u);
+        s_gpFast.mem1 += 32u;
+        s_gpFast.wp += 32u;
+        s_gpFast.remain -= 32u;
+        s_piWp = s_gpFast.wp | s_gpFast.wrap;
+        s_cpWp = s_gpFast.wp;
+        b149(BHalted);
     } else {
-        burst();
+        // RL-NX (Stage134): Inline linked+active raw fast path directly in gxGatherBurst() to eliminate burst32 call overhead.
+        const u32 wp = s_piWp & 0x03FFFFE0u;
+        u8* cur = g_rlnxRawFast.cur;
+        if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
+            (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
+            s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
+            wp + 32u <= kGuestRamSize) {
+            u32 nwp = wp + 32u;
+            u32 wrap = s_piWp & 0x20000000u;
+            if (nwp >= s_piEnd + 32u) {
+                nwp = s_piBase;
+                wrap ^= 0x20000000u;
+            }
+            s_piWp = nwp | wrap;
+            u32 ncp = wp + 32u;
+            if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
+            s_cpWp = ncp;
+            s_cpRp = ncp;
+            copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
+            g_rlnxRawFast.cur = cur + 32u;
+            g_rlnxRawFast.len += 32u;
+            g_rlnxRawFast.wrLocal += 32u;
+        } else if (!haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
+            b149(BGatherMiss);  // RL-NX (Stage149)
+            burst();
+        }
     }
     const u32 rest = gpLen() - 32;
     if (rest) {
@@ -1720,6 +1894,7 @@ bool fifoLog() {
 }
 
 void gxPiWrite(u32 off, u32 v) {
+    gpFastInvalidate(); // RL-NX (Stage152)
     if (fifoLog()) logf("fifo", "PI %02X = %08X (gp pending %u)", off, v, gpLen());
     switch (off) {
     case 0x0C: s_piBase = v & 0x03FFFFE0; break;
@@ -1780,6 +1955,7 @@ u16 gxCpRead(u32 off) {
     }
 }
 void gxCpWrite(u32 off, u16 v) {
+    gpFastInvalidate(); // RL-NX (Stage152)
     off &= 0x7E;
     if (fifoLog() && off >= 0x02) {
         logf("fifo", "CP %02X = %04X (rp %08X wp %08X pi wp %08X)", off, v, s_cpRp, s_cpWp, s_piWp);
@@ -1888,6 +2064,7 @@ void gxFifoSaveState(state::Writer& w) {
 }
 
 void gxFifoLoadState(state::Reader& r) {
+    gpFastInvalidate(); // RL-NX (Stage152)
     flushDecodedLocal(); // RL-NX (Stage100)
     flushRawLocal();     // RL-NX (Stage102)
     s_walkHead = 0;

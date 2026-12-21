@@ -178,6 +178,7 @@ bool s_topCopied = false;  // this frame already has a display copy at the XFB's
 u32 s_bpMask = 0xFFFFFF;
 u32 s_bp[256] = {};
 u32 s_vcdLo = 0, s_vcdHi = 0, s_vatA[8] = {}, s_vatB[8] = {}, s_vatC[8] = {};
+u8 s_vtxLayoutDirtyMask = 0xFF; // RL-NX (Stage152): per-format dirty mask gating prepareArrays() register compare.
 u32 s_cpMtxA = 0;         // CP 0x30: position matrix index (draws without per-vertex indices)
 float s_xfMtx[256] = {};  // XF 0x000-0x0FF: position/texture matrices (where sprites are, drawExtentX)
 // RL-NX: a position matrix, kept inside that shadow. `(s_cpMtxA & 0x3F) * 4` reaches word 252, so its
@@ -1428,6 +1429,7 @@ struct CachedArrayLayout {
     std::array<u32, 5> registers;
     ArrayLayout layout;
     bool valid;
+    bool gridOk; // RL-NX (Stage154): cached rlnxGridRun format-0 layout eligibility
 };
 CachedArrayLayout s_arrayLayouts[8]{};
 std::atomic<bool> s_vertexLayoutCache{false};
@@ -1446,22 +1448,35 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
 #endif
     const u32 fmt = p[0] & 7;
     const u32 count = be16(p + 1);
-    const std::array<u32, 5> registers = {s_vcdLo, s_vcdHi, s_vatA[fmt], s_vatB[fmt], s_vatC[fmt]};
     const ArrayLayout* layout = nullptr;
-    // RL-NX (Stage133): Avoid unconditional 248B ArrayLayout stack zero-init on every draw (~695 KiB/f saved).
+    // RL-NX (Stage133/152): Per-format dirty mask skips registers array construction & compare on clean draws.
 #ifdef __SWITCH__
     static const bool s_layoutCacheOn = rlnxGxTranslatorActive() || rlnxGxPreparedOn() || s_vertexLayoutCache.load(std::memory_order_relaxed);
     if (s_layoutCacheOn) [[likely]] {
         auto& cached = s_arrayLayouts[fmt];
-        if (!cached.valid || cached.registers != registers) [[unlikely]] {
-            decodeArrayLayout(cached.layout, registers);
-            cached.registers = registers;
-            cached.valid = true;
+        if ((s_vtxLayoutDirtyMask & (1u << fmt)) || !cached.valid) [[unlikely]] {
+            const std::array<u32, 5> registers = {s_vcdLo, s_vcdHi, s_vatA[fmt], s_vatB[fmt], s_vatC[fmt]};
+            if (!cached.valid || cached.registers != registers) {
+                decodeArrayLayout(cached.layout, registers);
+                cached.registers = registers;
+                cached.valid = true;
+                if (fmt == 0) { // RL-NX (Stage154): keep rlnxGridRun eligibility bit in sync with format-0 decode.
+                    const auto& l = cached.layout;
+                    bool ok = (l.stride==8 && l.count==4 && l.posType==3 && !(((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9))));
+                    for (unsigned i=0; ok && i<4; ++i) {
+                        const auto& ref = l.refs[i];
+                        if (ref.offset!=2*i || ref.bytes!=2 || ref.count!=1) ok = false;
+                    }
+                    cached.gridOk = ok;
+                }
+            }
+            s_vtxLayoutDirtyMask &= static_cast<u8>(~(1u << fmt));
         }
         layout = &cached.layout;
     } else
 #endif
     {
+        const std::array<u32, 5> registers = {s_vcdLo, s_vcdHi, s_vatA[fmt], s_vatB[fmt], s_vatC[fmt]};
         static ArrayLayout s_fallbackLayout;
         decodeArrayLayout(s_fallbackLayout, registers);
         layout = &s_fallbackLayout;
@@ -2222,6 +2237,7 @@ void prepareTextures() {
     if (s_texLastFrame != s_frames) {
         s_texLastFrame = s_frames;
         s_texDirtyMask = 0xFF;
+    s_vtxLayoutDirtyMask = 0xFF; // RL-NX (Stage152): invalidate cached vertex layouts on savestate load.
     }
     if (!s_texDirtyMask) return;
 #ifdef __SWITCH__
@@ -4051,49 +4067,72 @@ extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
         s136::note138(s136::StateReject);
         return false;
     }
-    const std::array<u32,5> regs={s_vcdLo,s_vcdHi,s_vatA[0],s_vatB[0],s_vatC[0]};
+    // RL-NX (Stage154): Use s_vtxLayoutDirtyMask bit 0 to skip registers copy/compare & 4-ref loop on clean tiles.
     auto& cached=s_arrayLayouts[0];
-    if (!cached.valid || cached.registers!=regs) {
-        decodeArrayLayout(cached.layout,regs);
-        cached.registers=regs;
-        cached.valid=true;
+    if ((s_vtxLayoutDirtyMask & 1u) || !cached.valid) [[unlikely]] {
+        const std::array<u32,5> regs={s_vcdLo,s_vcdHi,s_vatA[0],s_vatB[0],s_vatC[0]};
+        if (!cached.valid || cached.registers!=regs) {
+            decodeArrayLayout(cached.layout,regs);
+            cached.registers=regs;
+            cached.valid=true;
+        }
+        const auto& l=cached.layout;
+        bool ok = (l.stride==8 && l.count==4 && l.posType==3 && !(((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9))));
+        for (unsigned i=0; ok && i<4; ++i) {
+            const auto& ref=l.refs[i];
+            if (ref.offset!=2*i || ref.bytes!=2 || ref.count!=1) ok=false;
+        }
+        cached.gridOk=ok;
+        s_vtxLayoutDirtyMask &= static_cast<u8>(~1u);
     }
-    const auto& layout=cached.layout;
-    if (layout.stride!=8 || layout.count!=4 || layout.posType!=3 ||
-        (((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9)))) {
+    if (!cached.gridOk) [[unlikely]] {
         s136::note138(s136::LayoutReject);
         return false;
     }
-    for (unsigned i=0;i<4;++i) {
-        const auto& ref=layout.refs[i];
-        if (ref.offset!=2*i || ref.bytes!=2 || ref.count!=1) {
-            s136::note138(s136::LayoutReject);
-            return false;
-        }
-    }
-    auto peak=vdupq_n_u16(0);
-    const u8* row=src;
-    for (unsigned i=0;i<run.rows;++i) {
-        unsigned n=row[2];
-        row+=3;
-        for (unsigned j=0;j<n;j+=2,row+=16)
-            peak=vmaxq_u16(peak,vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(row))));
-    }
-    u16 maxima[4];
-    vst1_u16(maxima,vmax_u16(vget_low_u16(peak),vget_high_u16(peak)));
-    u32 need[4];
-    for (unsigned i=0;i<4;++i) {
+    const auto& layout=cached.layout;
+    // RL-NX (Stage154): Skip NEON max-index scan when all 4 arrays already cover the full 16-bit index range;
+    // otherwise specialize the dominant LOD 3 (1 row, 4 verts = 80% of Hoth tiles) with 2 unrolled NEON loads.
+    bool allCovered=true;
+    for (unsigned i=0; i<4; ++i) {
         const auto& a=s_arrays[layout.refs[i].array];
-        need[i]=(u32(maxima[i])+1)*(a.stride?a.stride:16)+16;
-        if (!a.base || a.base>=kMem1Mapped || need[i]>kMem1Mapped-a.base) {
-            s136::note138(s136::LayoutReject);
-            return false;
+        const u32 maxNeed=65536u*(a.stride?a.stride:16u)+16u;
+        if (!a.base || a.base>=kMem1Mapped || a.sentSize<maxNeed || maxNeed>kMem1Mapped-a.base) {
+            allCovered=false;
+            break;
         }
     }
-    // No observable effects before every precondition passes.
-    for (unsigned i=0;i<4;++i) {
-        const unsigned slot=layout.refs[i].array;
-        if (s_arrays[slot].sentSize<need[i]) sendArray(slot,need[i]);
+    if (!allCovered) {
+        uint16x8_t peak;
+        if (run.rows==1 && run.vertices==4) [[likely]] {
+            const uint16x8_t v0=vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(src+3)));
+            const uint16x8_t v1=vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(src+19)));
+            peak=vmaxq_u16(v0,v1);
+        } else {
+            peak=vdupq_n_u16(0);
+            const u8* row=src;
+            for (unsigned i=0;i<run.rows;++i) {
+                unsigned n=row[2];
+                row+=3;
+                for (unsigned j=0;j<n;j+=2,row+=16)
+                    peak=vmaxq_u16(peak,vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(row))));
+            }
+        }
+        u16 maxima[4];
+        vst1_u16(maxima,vmax_u16(vget_low_u16(peak),vget_high_u16(peak)));
+        u32 need[4];
+        for (unsigned i=0;i<4;++i) {
+            const auto& a=s_arrays[layout.refs[i].array];
+            need[i]=(u32(maxima[i])+1)*(a.stride?a.stride:16)+16;
+            if (!a.base || a.base>=kMem1Mapped || need[i]>kMem1Mapped-a.base) {
+                s136::note138(s136::LayoutReject);
+                return false;
+            }
+        }
+        // No observable effects before every precondition passes.
+        for (unsigned i=0;i<4;++i) {
+            const unsigned slot=layout.refs[i].array;
+            if (s_arrays[slot].sentSize<need[i]) sendArray(slot,need[i]);
+        }
     }
     if (s_texLastFrame!=s_frames || s_texDirtyMask) prepareTextures();
     s_frameDraws+=run.rows;
@@ -4260,11 +4299,11 @@ void onCommand(const u8* p,u32 len) {
                 return;
             }
             if (reg >= 0xB0 && reg <= 0xBF) s_arrays[reg - 0xB0].stride = v & 0xFF;
-            else if (reg == 0x50) s_vcdLo = v;
-            else if (reg == 0x60) s_vcdHi = v;
-            else if ((reg & 0xF8) == 0x70) s_vatA[reg & 7] = v;
-            else if ((reg & 0xF8) == 0x80) s_vatB[reg & 7] = v;
-            else if ((reg & 0xF8) == 0x90) s_vatC[reg & 7] = v;
+            else if (reg == 0x50) { s_vcdLo = v; s_vtxLayoutDirtyMask = 0xFF; } // RL-NX (Stage152)
+            else if (reg == 0x60) { s_vcdHi = v; s_vtxLayoutDirtyMask = 0xFF; }
+            else if ((reg & 0xF8) == 0x70) { s_vatA[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+            else if ((reg & 0xF8) == 0x80) { s_vatB[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+            else if ((reg & 0xF8) == 0x90) { s_vatC[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
             else if (reg == 0x30) s_cpMtxA = v;
             if (nat) native::cp(reg, v);
             else outCp(reg, v);
@@ -4464,11 +4503,11 @@ void onCommandSlow(const u8* p, u32 len) {
             return;
         }
         if (reg >= 0xB0 && reg <= 0xBF) s_arrays[reg - 0xB0].stride = v & 0xFF;
-        else if (reg == 0x50) s_vcdLo = v;
-        else if (reg == 0x60) s_vcdHi = v;
-        else if ((reg & 0xF8) == 0x70) s_vatA[reg & 7] = v;
-        else if ((reg & 0xF8) == 0x80) s_vatB[reg & 7] = v;
-        else if ((reg & 0xF8) == 0x90) s_vatC[reg & 7] = v;
+        else if (reg == 0x50) { s_vcdLo = v; s_vtxLayoutDirtyMask = 0xFF; } // RL-NX (Stage152)
+        else if (reg == 0x60) { s_vcdHi = v; s_vtxLayoutDirtyMask = 0xFF; }
+        else if ((reg & 0xF8) == 0x70) { s_vatA[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+        else if ((reg & 0xF8) == 0x80) { s_vatB[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+        else if ((reg & 0xF8) == 0x90) { s_vatC[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
         else if (reg == 0x30) s_cpMtxA = v;
         outCp(reg,v); // RL-NX: Stage 67.
         return;
@@ -4585,6 +4624,7 @@ void onCommandSlow(const u8* p, u32 len) {
             s_tlutLoads[v & 0x3FF] = {(s_bp[0x64] & 0x1FFFFF) << 5, ((v >> 10) & 0x7FF) * 16};
             ++s_tlutGen;
             s_texDirtyMask = 0xFF;
+    s_vtxLayoutDirtyMask = 0xFF; // RL-NX (Stage152): invalidate cached vertex layouts on savestate load.
             return;
         } else if (reg == 0x52) {
             if (s_seamPending) seamBlend();  // before the copy takes the background
@@ -5291,6 +5331,7 @@ void bridgeAfterLoad() {
     for (Array& a : s_arrays) a.sentSize = 0;
     for (TexMap& t : s_tex) t.dirty = true;
     s_texDirtyMask = 0xFF;
+    s_vtxLayoutDirtyMask = 0xFF; // RL-NX (Stage152): invalidate cached vertex layouts on savestate load.
     ++s_texEpoch;
     ++s_tlutGen;
     for (TlutSlot& t : s_tlutSlots) t = TlutSlot{};

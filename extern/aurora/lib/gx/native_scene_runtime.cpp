@@ -551,12 +551,28 @@ bool NativeSceneRuntime::resolve_material_fast(const GXState& state, GXPrimitive
                                                ShaderConfig& outShaderConfig) noexcept {
   const u64 targetKey = gfx::get_render_target_layout().key;
   const uint64_t curBindGen = texture::current_bind_generation();
-  // RL-NX (Stage91): 5-instruction clean-state MRU hit skips populate_pipeline_config + XXH3 + memcmp.
-  if (m_hasMruMat && (state.dirty & (DirtyPipeline | DirtyTextures)) == 0 &&
-      m_mruPrim == prim && m_mruFmt == fmt && m_mruTargetKey == targetKey && m_mruBindGen == curBindGen) {
-    outMat = m_mruResolved;
-    outShaderConfig = m_mruShaderConfig;
-    sSceneCounters[4].fetch_add(1, std::memory_order_relaxed);
+  // RL-NX (Stage91/158): 5-instruction clean-state MRU hit, plus DirtyTextures-only fast path
+  // that skips populate_pipeline_config + XXH3_64bits + build_shader_info when DirtyPipeline == 0.
+  if (m_hasMruMat && (state.dirty & DirtyPipeline) == 0 &&
+      m_mruPrim == prim && m_mruFmt == fmt && m_mruTargetKey == targetKey) {
+    if ((state.dirty & DirtyTextures) == 0 && m_mruBindGen == curBindGen) {
+      outMat = m_mruResolved;
+      outShaderConfig = m_mruShaderConfig;
+      sSceneCounters[4].fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    resolve_sampled_textures(m_mruShaderInfo);
+    const auto bindGroups = build_bind_groups(m_mruShaderInfo);
+    wgpu::BindGroup texBg = bindGroups.textureBindGroup ? gfx::find_bind_group(bindGroups.textureBindGroup) : g_emptyTextureBindGroup;
+    if (!texBg) texBg = g_emptyTextureBindGroup;
+    if (!texBg) return false;
+    if (!resolve_cached_material(state, prim, fmt, m_mruPipeline, m_mruMatHash,
+                                 bindGroups.textureBindGroup, texBg, outMat, outShaderConfig)) {
+      return false;
+    }
+    m_mruBindGen = texture::current_bind_generation();
+    m_mruShaderConfig = outShaderConfig;
+    m_mruResolved = outMat;
     return true;
   }
   PipelineConfig key{};
@@ -590,6 +606,7 @@ bool NativeSceneRuntime::resolve_material_fast(const GXState& state, GXPrimitive
   m_mruBindGen = texture::current_bind_generation();
   m_mruPipeline = key;
   m_mruShaderConfig = outShaderConfig;
+  m_mruShaderInfo = shaderInfo; // RL-NX (Stage158)
   m_mruResolved = outMat;
   return true;
 }

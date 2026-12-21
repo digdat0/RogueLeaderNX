@@ -359,6 +359,7 @@ struct Summary {
     SlotSet pres;  // RL-NX (Stage 8): callee-saved slots its prologue saves (and its epilogue restores)
     std::set<u32> callees;
     bool opaque = false;
+    bool abiBoundary = false; // RL-NX (Stage153): callers see standard PowerPC ABI while body keeps full internal spills.
     bool indirect = false;  // RL-NX (Stage 8): calls through a pointer (dispatch), taken as an ABI call
 };
 std::map<u32, Summary> g_summ;  // by entry; filled by Emitter::write's first pass
@@ -371,6 +372,8 @@ struct RegCallFpArg {
 struct RegCallSpec {
     std::vector<unsigned> args;
     std::vector<RegCallFpArg> fargs;
+    std::vector<unsigned> pureArgs;      // RL-NX (Stage153): leaf args never read from Ctx in _reg body
+    std::vector<RegCallFpArg> pureFargs; // RL-NX (Stage153): leaf fp args never read from Ctx in _reg body
     bool retR3 = false;
     bool retF1 = false;
     bool retF1Float = false;
@@ -1743,7 +1746,7 @@ void solveReads() {
     }
     std::vector<u32> work;
     for (auto& [e, sm] : g_summ)
-        if (!sm.opaque && g_ir.count(e)) sm.read.reset(), work.push_back(e);
+        if (!sm.opaque && !sm.abiBoundary && g_ir.count(e)) sm.read.reset(), work.push_back(e); // RL-NX (Stage153)
     std::set<u32> queued(work.begin(), work.end());
     size_t steps = 0;
     LvOut o;
@@ -1758,7 +1761,7 @@ void solveReads() {
         if ((r & ~sm.read).none()) continue;
         sm.read |= r;
         for (u32 c : callers[e])
-            if (!g_summ[c].opaque && queued.insert(c).second) work.push_back(c);
+            if (!g_summ[c].opaque && !g_summ[c].abiBoundary && queued.insert(c).second) work.push_back(c); // RL-NX (Stage153)
     }
     size_t bits = 0, fns = 0;
     for (auto& [e, sm] : g_summ)
@@ -2226,6 +2229,16 @@ bool Emitter::write(const std::string& outDir, int files) {
             for (auto& [a, sm] : g_summ)
                 if (!sm.opaque && sm.indirect) sm.read |= ar, sm.write |= vw & ~sm.pres, ind++;
             fprintf(stderr, "r2recomp: ABI2: %zu functions with indirect calls summarised as ABI calls\n", ind);
+            // RL-NX (Stage153): __OSReschedule (0x8002E5EC) performs fiber context-switch round-trips that preserve
+            // all PowerPC callee-saved registers for its callers. Summarize its boundary as standard ABI while
+            // keeping its own internal spills and excluding it from REGCALL (breaks opacity across ~2,200 callers).
+            if (auto it = g_summ.find(0x8002E5ECu); it != g_summ.end() && it->second.opaque) {
+                it->second.opaque = false;
+                it->second.abiBoundary = true;
+                it->second.read = ar;
+                it->second.write = vw;
+                it->second.callees.clear();
+            }
         }
         for (bool changed = true; changed;) {
             changed = false;
@@ -2286,8 +2299,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         function(*f, bodies[idx], fn(f->entry));
         if (!g_regCall || !g_live || !g_abiOn) continue;
         const auto& summary = g_summ[f->entry];
-        if (summary.opaque || cfg_.saveCtx.count(f->entry) || !f->tailEntries.empty() ||
-            f->insns.empty() || f->insns.front() != f->entry) continue;
+        if (summary.opaque || summary.abiBoundary || cfg_.saveCtx.count(f->entry) || !f->tailEntries.empty() ||
+            f->insns.empty() || f->insns.front() != f->entry) continue; // RL-NX (Stage153)
         const std::string& body = bodies[idx];
         if (body.find("rfi(c") != std::string::npos || body.find("RT_SAVECTX") != std::string::npos) continue;
         const size_t declStart = body.find("    u8* const M");
@@ -2321,13 +2334,74 @@ bool Emitter::write(const std::string& outDir, int files) {
         spec.isLeaf = summary.callees.empty() && !summary.indirect && !summary.opaque &&
                       body.find("safepoint(") == std::string::npos &&
                       body.find("illegal(") == std::string::npos;
+        // RL-NX (Stage153/Stage159): Record register-passed args that are never read from Ctx after the entry
+        // load (either inside the body, by any callee/safepoint via needEntry, or by a caller/return reloading
+        // an unwritten Ctx slot on an early-return path).
+        auto hasPostEntryCtxRead = [&](const std::string& ref, size_t afterPos) -> bool {
+            for (size_t p = body.find(ref, afterPos); p != std::string::npos; p = body.find(ref, p + ref.size())) {
+                const size_t end = p + ref.size();
+                // Pure write "c.r[N] = ..." (not "==") does not read Ctx; anything else may read it.
+                const bool prevOk = (p == 0 || body[p - 1] == ' ' || body[p - 1] == ';' || body[p - 1] == '{' || body[p - 1] == '\n');
+                const bool nextWrite = (end + 3 <= body.size() && body.compare(end, 3, " = ") == 0);
+                if (!prevOk || !nextWrite) return true;
+            }
+            return false;
+        };
+        // If summary.write includes a slot, every return statement in the body must explicitly write it to Ctx
+        // (otherwise an early return leaves the caller's stale Ctx slot for `return c.r[3]` or caller reload).
+        auto allReturnsWrite = [&](const std::string& ref) -> bool {
+            const std::string writePrefix = ref + " = ";
+            for (size_t rp = body.find("return;"); rp != std::string::npos; rp = body.find("return;", rp + 7)) {
+                const size_t lineStart = body.rfind('\n', rp);
+                const size_t segStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+                const size_t wp = body.find(writePrefix, segStart);
+                if (wp == std::string::npos || wp >= rp) return false;
+            }
+            return true;
+        };
+        SlotSet needEntry;
+        if (spec.isLeaf) {
+            needEntry.reset();
+        } else if (g_live && g_ir.count(f->entry)) {
+            LvOut lv;
+            analyze(g_ir[f->entry], lv);
+            needEntry = lv.needEntry;
+        } else {
+            needEntry.set();
+        }
+        for (unsigned r : spec.args) {
+            if (needEntry.test(size_t(r))) continue;
+            const std::string ref = fmt("c.r[%u]", r);
+            if (summary.write.test(size_t(r)) && !allReturnsWrite(ref)) continue;
+            const size_t first = body.find(ref, declStart);
+            if (first != std::string::npos && !hasPostEntryCtxRead(ref, first + ref.size()))
+                spec.pureArgs.push_back(r);
+        }
+        for (const auto& fa : spec.fargs) {
+            if (needEntry.test(size_t(32 + fa.reg))) continue;
+            const std::string ref = fmt("c.f[%u]", fa.reg);
+            if (summary.write.test(size_t(32 + fa.reg)) && !allReturnsWrite(ref)) continue;
+            const size_t first = body.find(ref, declStart);
+            if (first != std::string::npos && !hasPostEntryCtxRead(ref, first + ref.size()))
+                spec.pureFargs.push_back(fa);
+        }
         if (!spec.args.empty() || !spec.fargs.empty() || spec.retR3 || spec.retF1)
             g_regCalls.emplace(f->entry, std::move(spec));
     }
     fprintf(stderr, "r2recomp: REGCALL full-ABI candidates: %zu\n", g_regCalls.size());
 
-    // header
-    {
+    // RL-NX (Stage159): Top 23 tiny hot pure-leaf _reg functions (<= 35 PPC insns, ~3.4% of Core 1 in 4901
+    // DS+Hoth profile) emitted as `inline` in funcs.h (when !RL_NX_ORACLE) so PGO can inline them across TUs.
+    static const std::set<u32> kInlineHotLeafFns = {
+        0x80036468u, 0x800364E8u, 0x7FC8E954u, 0x7FD27240u, 0x8003506Cu, 0x80032AA4u, 0x800368B4u, 0x7FC08AF8u,
+        0x8004F5DCu, 0x7FC8FBECu, 0x7FC8FC40u, 0x7FC8F94Cu, 0x800370F8u, 0x80036920u, 0x80036848u, 0x800322F4u,
+        0x80036C8Cu, 0x80029C18u, 0x8003477Cu, 0x80037170u, 0x7FC08AF0u, 0x7FC1074Cu, 0x7FD2A940u,
+    };
+    std::set<u32> inlineLeafDone;
+    std::string inlineHeaderDefs;
+
+    // header (written after loop if inlineHeaderDefs are populated)
+    auto writeFuncsHeader = [&]() -> bool {
         std::string h = "// Generated by r2recomp. Do not edit.\n#pragma once\n#include \"ctx.h\"\n\nnamespace rt {\n";
         for (auto* f : list) {
             h += "void " + fn(f->entry) + "(Ctx& __restrict c);";
@@ -2335,13 +2409,24 @@ bool Emitter::write(const std::string& outDir, int files) {
             h += "\n";
             if (cfg_.hooks.count(f->entry)) h += "void " + fn(f->entry) + "_orig(Ctx& __restrict c);\n";
         }
-        for (const auto& [entry, spec] : g_regCalls)
-            h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", regCallRetType(spec).c_str(),
-                     fn(entry).c_str(), regCallParams(entry, false).c_str());
+        for (const auto& [entry, spec] : g_regCalls) {
+            if (inlineLeafDone.count(entry)) {
+                h += "#if defined(RL_NX_ORACLE)\n";
+                h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", regCallRetType(spec).c_str(),
+                         fn(entry).c_str(), regCallParams(entry, false).c_str());
+                h += "#endif\n";
+            } else {
+                h += fmt("%s %s_reg(Ctx& __restrict c%s);\n", regCallRetType(spec).c_str(),
+                         fn(entry).c_str(), regCallParams(entry, false).c_str());
+            }
+        }
         for (auto& [a, n] : cfg_.hooks) h += "void hle_" + n + "(Ctx& c);\n";
+        if (!inlineHeaderDefs.empty()) {
+            h += "\n#if !defined(RL_NX_ORACLE)\n" + inlineHeaderDefs + "#endif\n";
+        }
         h += "}  // namespace rt\n";
-        if (!writeFile(outDir + "/funcs.h", h)) return false;
-    }
+        return writeFile(outDir + "/funcs.h", h);
+    };
     // Rewrite direct call sites branch-free and emit 1-line forwarding stubs
     auto isIdentChar = [](char ch) -> bool {
         return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
@@ -2370,11 +2455,20 @@ bool Emitter::write(const std::string& outDir, int files) {
                         if (it != g_regCalls.end()) {
                             const auto& spec = it->second;
                             std::string params;
+                            std::vector<std::string> toErase; // RL-NX (Stage153): leaf caller arg spills to erase
+                            auto isPureArg = [&](unsigned r) {
+                                return std::find(spec.pureArgs.begin(), spec.pureArgs.end(), r) != spec.pureArgs.end();
+                            };
+                            auto isPureFarg = [&](unsigned r) {
+                                for (const auto& pf : spec.pureFargs) if (pf.reg == r) return true;
+                                return false;
+                            };
                             for (unsigned r : spec.args) {
                                 const std::string spill = fmt("c.r[%u] = r%u;", r, r);
                                 const size_t sp = line.find(spill);
                                 if (sp != std::string::npos && sp < pos) {
                                     params += fmt(", r%u", r);
+                                    if (isPureArg(r)) toErase.push_back(spill);
                                 } else {
                                     params += fmt(", c.r[%u]", r);
                                 }
@@ -2384,12 +2478,14 @@ bool Emitter::write(const std::string& outDir, int files) {
                                 const size_t fsp = line.find(fspill);
                                 if (fsp != std::string::npos && fsp < pos) {
                                     params += fa.isFloat ? fmt(", f%u", fa.reg) : fmt(", s2d(fbits(f%u))", fa.reg);
+                                    if (isPureFarg(fa.reg)) toErase.push_back(fspill);
                                     continue;
                                 }
                                 const std::string dspill = fmt("c.f[%u] = f%u;", fa.reg, fa.reg);
                                 const size_t dsp = line.find(dspill);
                                 if (dsp != std::string::npos && dsp < pos) {
                                     params += fa.isFloat ? fmt(", bflt(d2s(f%u))", fa.reg) : fmt(", f%u", fa.reg);
+                                    if (isPureFarg(fa.reg)) toErase.push_back(dspill);
                                     continue;
                                 }
                                 params += fa.isFloat ? fmt(", bflt(d2s(c.f[%u]))", fa.reg) : fmt(", c.f[%u]", fa.reg);
@@ -2425,6 +2521,15 @@ bool Emitter::write(const std::string& outDir, int files) {
                             if (reloadAt != std::string::npos) {
                                 const size_t newReloadAt = reloadAt + (callExpr.size() - 14);
                                 line.erase(newReloadAt, reload.size());
+                            }
+                            for (const auto& spStr : toErase) {
+                                const size_t spAt = line.find(spStr);
+                                if (spAt != std::string::npos && spAt < pos) {
+                                    const size_t eraseLen = spStr.size() + (spAt + spStr.size() < line.size() && line[spAt + spStr.size()] == ' ' ? 1 : 0);
+                                    line.erase(spAt, eraseLen);
+                                    pos -= eraseLen;
+                                    ++g_regCallSpillsErased;
+                                }
                             }
                             ++g_regCallSites;
                             pos += callExpr.size();
@@ -2535,6 +2640,19 @@ bool Emitter::write(const std::string& outDir, int files) {
                 }
                 body.replace(at, load.size(), fmt("f%u = argf%u", fa.reg, fa.reg));
             }
+            // RL-NX (Stage153): For pure leaf _reg callees whose caller spills were erased, restore Ctx slots
+            // ONLY under RL_NX_ORACLE right before oracleProbe so oracle verification sees full Ctx coherence.
+            if (!spec.pureArgs.empty() || !spec.pureFargs.empty()) {
+                const size_t probeAt = body.find("    oracleProbe(");
+                if (probeAt != std::string::npos) {
+                    std::string sync;
+                    for (unsigned r : spec.pureArgs) sync += fmt("    c.r[%u] = arg%u;\n", r, r);
+                    for (const auto& fa : spec.pureFargs)
+                        sync += fa.isFloat ? fmt("    c.f[%u] = s2d(fbits(argf%u));\n", fa.reg, fa.reg)
+                                           : fmt("    c.f[%u] = argf%u;\n", fa.reg, fa.reg);
+                    body.insert(probeAt, sync);
+                }
+            }
             if (spec.retR3) {
                 for (size_t at = body.find("return;"); at != std::string::npos; at = body.find("return;", at + 15))
                     body.replace(at, 7, "return c.r[3];");
@@ -2545,7 +2663,20 @@ bool Emitter::write(const std::string& outDir, int files) {
                     body.replace(at, 7, retStmt);
                 body.insert(body.rfind("}\n"), "    " + retStmt + "\n");
             }
-            o += body;
+            // RL-NX (Stage159): Header-inline tiny hot pure-leaf _reg functions in non-oracle builds.
+            if (spec.isLeaf && !l1iMinSize && !cfg_.hooks.count(f->entry) && kInlineHotLeafFns.count(f->entry)) {
+                inlineLeafDone.insert(f->entry);
+                std::string hdrBody = body;
+                const size_t fnSigEnd = hdrBody.find("_reg(");
+                if (fnSigEnd != std::string::npos) {
+                    const size_t lineStart = hdrBody.rfind('\n', fnSigEnd);
+                    hdrBody.insert(lineStart == std::string::npos ? 0 : lineStart + 1, "inline ");
+                }
+                inlineHeaderDefs += hdrBody;
+                o += "#if defined(RL_NX_ORACLE)\n" + body + "#endif\n";
+            } else {
+                o += body;
+            }
             o += fmt("void %s(Ctx& __restrict c) { %s%s_reg(c%s); }\n\n",
                      fn(f->entry).c_str(), (spec.retR3 || spec.retF1) ? "(void)" : "",
                      fn(f->entry).c_str(), regCallParams(f->entry, true).c_str());
@@ -2563,8 +2694,9 @@ bool Emitter::write(const std::string& outDir, int files) {
         }
     }
     if (!flush()) return false;
-    fprintf(stderr, "r2recomp: REGCALL direct sites: %llu, leaf caller spills erased: %llu\n",
-            g_regCallSites, g_regCallSpillsErased); // RL-NX: generation evidence.
+    if (!writeFuncsHeader()) return false; // RL-NX (Stage159)
+    fprintf(stderr, "r2recomp: REGCALL direct sites: %llu, caller spills erased: %llu, header-inlined leaves: %zu\n",
+            g_regCallSites, g_regCallSpillsErased, inlineLeafDone.size()); // RL-NX (Stage159)
     if (g_vmInline)  // RL-NX (Stage 9)
         fprintf(stderr, "r2recomp: VM sites: %zu instructions + %zu functions listed, %llu instructions given the V forms (both passes)\n", cfg_.vmSites.size(), cfg_.vmFns.size(), g_vmSiteCount);
     if (g_floatOn && g_locals)  // RL-NX (9.58)

@@ -7,5 +7,7 @@ extern "C" bool rlnxNativeJobsEnabled();
 void rlnxNativeJobsSet(bool on);
 // RL-NX: False means no work was started. The caller then runs the original serial kernel.
 extern "C" bool rlnxNativeArray(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain);
+// RL-NX (Stage158): Run workerRun(workerCtx) on Core 2 while caller runs callerRun(callerCtx) on Core 1, then join.
+extern "C" bool rlnxNativeCore2(void(*workerRun)(void*),void* workerCtx,void(*callerRun)(void*),void* callerCtx);
 RlNativeJobTotals rlnxNativeJobTotals();
 void rlnxNativeJobsShutdown();

@@ -8,7 +8,10 @@ namespace aurora::gfx { class UniformWriter; }
 namespace aurora::gx {
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept;
 void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info, u32 numTexGens) noexcept;
-gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept;
+gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOnly = false) noexcept; // RL-NX (Stage154)
+// RL-NX (Stage156/156c): Owner-only matrix pool helpers for O(1) multi-tile draw batching in append_grid().
+bool pool_capture_header_224(u8 out224[224], u32 slot, u32& outSlotWord) noexcept;
+u32 pool_push_single_mtx(u32 slot) noexcept;
 // RL-NX: Worker-safe explicit-state serializers. Resolved texture leases must remain immutable/alive.
 void write_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderInfo& info) noexcept;
 void write_uber_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderConfig& config, const ShaderInfo& info) noexcept;

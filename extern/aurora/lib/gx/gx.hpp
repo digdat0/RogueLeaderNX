@@ -73,7 +73,8 @@ enum DirtyFlag : u8 {
   DirtyTextures = 1 << 1,
   DirtyUniform = 1 << 2,
   DirtyImmediates = 1 << 3,
-  DirtyAll = DirtyPipeline | DirtyTextures | DirtyUniform | DirtyImmediates,
+  DirtyUniformMtx = 1 << 4, // RL-NX (Stage154): pos/nrm/tex matrix-only uniform change
+  DirtyAll = DirtyPipeline | DirtyTextures | DirtyUniform | DirtyImmediates | DirtyUniformMtx,
 };
 
 struct DrawImmediateData {
@@ -367,6 +368,7 @@ struct GXState {
   u64 posMtxGen = 1; // RL-NX (Stage121): Monotonic posMtx mutation counter for cached contiguous pack.
   u64 nrmMtxGen = 1; // RL-NX (Stage121): Monotonic nrmMtx mutation counter for cached contiguous pack.
   u64 texMtxGen = 1; // RL-NX (Stage122): Monotonic texMtx mutation counter for unified matrix block.
+  u64 ptTexMtxGen = 1; // RL-NX (Stage156b): Monotonic ptTexMtx mutation counter for split/cached uniforms.
   u64 texScaleGen = 1; // RL-NX (Stage121): Monotonic texCoordScales mutation counter for cached float4 pack.
   u64 fogGen = 1; // RL-NX (Stage122): Monotonic fog mutation counter for cached Fog uniform block.
   u16 posMtxDirtyMask = 0x3FFu; // RL-NX (Stage121): Dirty bitmask of pnMtx[0..9].pos slots.
@@ -470,6 +472,7 @@ struct GXState {
   u16 lastVtxSize = 0;
   GXVtxFmt lastVtxFmt = GX_MAX_VTXFMT;
   u8 dirty = DirtyAll;
+  u8 dirtyTexMask = 0xFFu; // RL-NX (Stage152): Per-slot dirty texture mask to skip unused-slot rebinds.
 
   // Shadow registers
   std::array<u32, 0x100> bpRegCache = [] {
@@ -533,7 +536,7 @@ void copy_disp(GXBool clear) noexcept;
 void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearColor, bool clearAlpha, bool clearDepth,
                GXColor color, u32 z) noexcept;
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
-void resolve_sampled_textures(const ShaderInfo& info) noexcept;
+void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask = 0xFFu) noexcept; // RL-NX (Stage155): dirtyMask fast path
 
 inline float clear_depth_value(u32 z) {
   const float normalizedDepth = static_cast<float>(z) / 16777215.f;
@@ -628,6 +631,8 @@ struct ShaderInfo {
   u8 lineMode : 2 = 0;
   bool zFreeze : 1 = false;
   bool nbtCache : 1 = false; // binormal / tangent read without NBT data: GXState::nbtCache (uniform)
+  // RL-NX (Stage148): matrices come from the frame's storage pool; the uniform holds 31 word offsets.
+  bool mtxPool : 1 = false;
 };
 struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
@@ -646,7 +651,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
                                 DstAlphaMode dstAlphaMode) noexcept;
 void clear_prepared_resources() noexcept; // RL-NX: Stage69 FIFO-owned bounded reuse.
-GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept;
+GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask = 0xFFu) noexcept; // RL-NX (Stage155): dirtyMask fast path
 
 u8 comp_type_size(GXAttr attr, GXCompType type) noexcept;
 u8 comp_cnt_count(GXAttr attr, GXCompCnt cnt) noexcept;

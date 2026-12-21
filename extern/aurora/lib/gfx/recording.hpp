@@ -118,6 +118,8 @@ Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
 Range push_storage(const uint8_t* data, size_t length);
+// RL-NX (Stage148): storage push at 16-byte alignment (matrix pool rows, read as u32 words).
+Range push_storage_packed(const uint8_t* data, size_t length);
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
   return push_storage(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));

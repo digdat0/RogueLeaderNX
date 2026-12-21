@@ -103,6 +103,7 @@ void hotCullingBoot(bool); void setHotCulling(bool); bool hotCullingOn(); // RL-
 void hotObjectsBoot(bool); void setHotObjects(bool); bool hotObjectsOn(); // RL-NX: Stage 45.
 void hotDrawingBoot(bool); void setHotDrawing(bool); bool hotDrawingOn(); // RL-NX: Stage 46.
 void hotRanksBoot(bool); void setHotRanks(bool); bool hotRanksOn(); // RL-NX: Stage 48.
+void hotTerrainWalkBoot(); // RL-NX (Stage150): native HeightTerrainWalk per-address control (hle_terrain_walk.cpp)
 void hotOtherGroupsBoot(bool,bool); void setHotTerrain(bool); void setHotLarge(bool); bool hotTerrainOn(); bool hotLargeOn();
 void setPsqLoop(bool on); // RL-NX: single-loop quantization specialization.
 bool psqLoopOn(); // RL-NX: // RL-NX: Stage 24.
@@ -563,6 +564,7 @@ void menuApplyBootPrefs() {
     rt::setPsq37(envOn("R2_QPS_37DC")); // RL-NX: Stage 39 default off until an explicit A/B.
     rt::setPsq33(envOn("R2_QPS_33C4")); // RL-NX:
     rt::hotRanksBoot(!getenv("R2_HOT_RANKS") || envOn("R2_HOT_RANKS")); // RL-NX: Stage 48.
+    rt::hotTerrainWalkBoot(); // RL-NX (Stage150): default on under HOT NATIVES, no new menu row
     rt::hotOtherGroupsBoot(!getenv("R2_HOT_TERRAIN") || envOn("R2_HOT_TERRAIN"),!getenv("R2_HOT_LARGE") || envOn("R2_HOT_LARGE"));
     rt::hotDrawingBoot(!getenv("R2_HOT_DRAWING") || envOn("R2_HOT_DRAWING")); // RL-NX: Stage 46.
     rt::hotObjectsBoot(!getenv("R2_HOT_OBJECTS") || envOn("R2_HOT_OBJECTS")); // RL-NX: Stage 45.

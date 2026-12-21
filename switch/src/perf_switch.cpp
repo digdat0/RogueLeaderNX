@@ -357,8 +357,14 @@ extern "C" void melee_nx_perf_background_thread(const char* name) {
             cores[count++] = i;
     // RL-NX (9.35): the lowest core, beside the GX FIFO processor, which is waiting for work ~85% of a frame.
     // The old mask allowed the highest core as well, which is now the render worker's alone.
-    if (R_SUCCEEDED(mask_rc) && count >= 3 && affinity != Affinity::Baseline)
-        mask_rc = svcSetThreadCoreMask(handle, cores[0], 1ull << cores[0]);
+    // RL-NX (Stage147): 4865 heavy Hoth measured Core 0 at 87% (FIFO 78% + DSP mix 7%) and Core 2 at 56%.
+    // With the default-on STAGE 142 package, DSP mix, audio out, DVD read and the perf reporter move to the
+    // highest core (bridge + render). Priorities are unchanged; the game thread's core is never used.
+    const bool core147 = s136::on(s136::Stage138);
+    if (R_SUCCEEDED(mask_rc) && count >= 3 && affinity != Affinity::Baseline) {
+        const int target = core147 ? cores[count - 1] : cores[0];
+        mask_rc = svcSetThreadCoreMask(handle, target, 1ull << target);
+    }
     s32 preferred = -1, priority = 0;
     u64 actual = 0;
     svcGetThreadCoreMask(&preferred, &actual, handle);

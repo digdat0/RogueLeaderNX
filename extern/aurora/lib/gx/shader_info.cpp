@@ -51,9 +51,29 @@ extern "C" int rlnxLightCacheOn() { return s_lightCache.load(std::memory_order_r
 extern "C" void rlnxLightCacheTotals(uint64_t* hits,uint64_t* misses) {
   *hits=s_lightHits.load(std::memory_order_relaxed); *misses=s_lightMisses.load(std::memory_order_relaxed);
 }
+#ifdef __SWITCH__
+extern "C" int rlnxNativeSceneOn(); // RL-NX (Stage148): native_scene_runtime.cpp, boot setting.
+#endif
 namespace aurora::gx {
 namespace {
 constexpr Module Log{"aurora::gx"};
+// RL-NX (Stage148): matrix pool. 31 word offsets (postex 0-20, nrm 21-30), padded to 8 vec4u.
+constexpr u32 kPoolIndexBytes = 128;
+// Latched once, at the first shader info (boot pipeline seeding), from the STAGE 142 row. Writers
+// follow ShaderInfo::mtxPool, never the live flag, so a later menu toggle cannot split the layout.
+// Native scene workers cannot append storage: the pool stays off whenever NATIVE SCENE is wanted.
+bool matrix_pool_latched() noexcept {
+#ifdef __SWITCH__
+  static const bool on = [] {
+    const bool v = s136::on(s136::Stage138) && !rlnxNativeSceneOn();
+    Log.info("MATRIX POOL {} (Stage148: STAGE 142 row at boot, off with NATIVE SCENE)", v ? "on" : "off");
+    return v;
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
 
 bool is_alpha_bump_channel(GXChannelID id) { return id == GX_ALPHA_BUMP || id == GX_ALPHA_BUMPN; }
 
@@ -475,6 +495,14 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.uniformSize += MaxIndTexMtxs * sizeof(Mat2x4<float>);
   }
   info.uniformSize += info.sampledTextures.count() * sizeof(Vec4<float>);
+  // RL-NX (Stage148/156b): the split-uniform family (same test as shader.cpp material137, including usesPTTexMtx)
+  // reads its 31 matrices from the frame's storage pool. The uniform keeps 31 word offsets (128 bytes) instead.
+  if (!config.sceneConstants && !info.usedIndTexMtxs.any() && !info.zFreeze &&
+      !info.nbtCache && info.lineMode == 0 && matrix_pool_latched()) {
+    info.mtxPool = true;
+    info.uniformSize -= sizeof(Mat3x4<float>) * 31;
+    info.uniformSize += kPoolIndexBytes;
+  }
   info.uniformSize = gfx::align_uniform(info.uniformSize);
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
@@ -562,6 +590,24 @@ static Mat4x4<float> draw_projection(const GXState& gx) noexcept {
   return proj;
 }
 
+// RL-NX (Stage152): Owner-thread cached draw_projection keyed on projGen + widescreen scale/add fields.
+static const Mat4x4<float>& draw_projection_owner(const GXState& gx) noexcept {
+  static Mat4x4<float> s_proj{};
+  static u64 s_gen = UINT64_MAX;
+  static float s_xs = 0.f, s_xos = 0.f, s_xa = 0.f, s_ys = 0.f, s_ya = 0.f;
+  if (s_gen != gx.projGen || s_xs != gx.projXScale || s_xos != gx.projXOffsetScale ||
+      s_xa != gx.projXAdd || s_ys != gx.projYScale || s_ya != gx.projYAdd) [[unlikely]] {
+    s_proj = draw_projection(gx);
+    s_gen = gx.projGen;
+    s_xs = gx.projXScale;
+    s_xos = gx.projXOffsetScale;
+    s_xa = gx.projXAdd;
+    s_ys = gx.projYScale;
+    s_ya = gx.projYAdd;
+  }
+  return s_proj;
+}
+
 // The viewport's depth range is applied in the vertex shader (the render pass viewport always
 // spans 0-1): games may use ranges WebGPU cannot express, e.g. far = 10, where hardware
 // saturates the 24-bit depth.
@@ -612,6 +658,14 @@ struct alignas(16) OwnerBlock {
 static_assert(offsetof(OwnerBlock, matrices)==96 && offsetof(OwnerBlock, material)==1584);
 static OwnerBlock ownerBlock{};
 static u64 matrixRevision = 0;
+// RL-NX (Stage148): matrix pool state, FIFO owner only. Bit i of s_poolStale means matrix i of the
+// owner block (UnifiedMtxBlock order: pos 0-9, tex 10-19, identity 20, nrm 21-30) has no copy in the
+// current frame's storage yet. A new frame packet makes every slot stale.
+static u32 s_poolFrame = UINT32_MAX;
+static u32 s_poolStale = 0x7FFFFFFFu;
+static std::array<u32, 32> s_poolWord{};
+static std::atomic<uint64_t> s_poolAppends{0}, s_poolAppendBytes{0}, s_poolTables{0};
+static u64 s_posBlockGen = 0, s_texBlockGen = 0, s_nrmBlockGen = 0; // RL-NX (Stage156): hoisted for pool_capture_header_224/pool_push_single_tex_mtx.
 static const UnifiedMtxBlock& owner_matrices(const GXState& gx, bool compare=false) noexcept {
     auto& s_mtxBlock = ownerBlock.matrices;
     bool changed = false;
@@ -620,10 +674,10 @@ static const UnifiedMtxBlock& owner_matrices(const GXState& gx, bool compare=fal
       if (!changed && compare && std::memcmp(&dst,&value,sizeof(dst))==0) return;
       changed=true;
       dst=value;
+      // RL-NX (Stage148): every store also needs a new pool copy (a revision bump goes with it).
+      s_poolStale |= 1u << ((reinterpret_cast<const u8*>(&dst) - reinterpret_cast<const u8*>(&s_mtxBlock)) /
+                            sizeof(Mat3x4<float>));
     };
-    static u64 s_posBlockGen = 0;
-    static u64 s_texBlockGen = 0;
-    static u64 s_nrmBlockGen = 0;
     if (s_posBlockGen != gx.posMtxGen) {
       u16 dirty = (s_posBlockGen == 0) ? 0x3FFu : g_gxState.posMtxDirtyMask;
       while (dirty) {
@@ -656,6 +710,115 @@ static const UnifiedMtxBlock& owner_matrices(const GXState& gx, bool compare=fal
     }
     if (changed) ++matrixRevision;
     return s_mtxBlock;
+}
+// RL-NX (Stage148/152): write the 31 pool word offsets for the owner block as it stands (call after
+// owner_matrices). Single-writer relaxed stores replace per-draw LL/SC fetch_add atomics, and
+// unchanged poolBlock.index skips redundant 128B memcpy.
+static bool s_poolBlockSynced = false;
+static uint64_t s_poolAppendsLocal = 0, s_poolAppendBytesLocal = 0, s_poolTablesLocal = 0;
+static void pool_index(u32* out, u32 frame, bool isPoolBlock = false) noexcept {
+    if (s_poolFrame != frame) [[unlikely]] {
+      s_poolFrame = frame;
+      s_poolStale = 0x7FFFFFFFu;
+      s_poolBlockSynced = false;
+    }
+    u32 stale = s_poolStale;
+    if (stale) {
+      const auto* block = reinterpret_cast<const u8*>(&ownerBlock.matrices);
+      while (stale) {
+        const u32 first = static_cast<u32>(__builtin_ctz(stale));
+        u32 end = first;
+        while (end < 31u && ((stale >> end) & 1u)) ++end;
+        const u32 bytes = (end - first) * u32(sizeof(Mat3x4<float>));
+        const gfx::Range r = gfx::push_storage_packed(block + size_t(first) * sizeof(Mat3x4<float>), bytes);
+        for (u32 i = first; i < end; ++i) {
+          s_poolWord[i] = (r.offset + (i - first) * u32(sizeof(Mat3x4<float>))) / 4u;
+          stale &= ~(1u << i);
+        }
+        ++s_poolAppendsLocal;
+        s_poolAppendBytesLocal += bytes;
+      }
+      s_poolAppends.store(s_poolAppendsLocal, std::memory_order_relaxed);
+      s_poolAppendBytes.store(s_poolAppendBytesLocal, std::memory_order_relaxed);
+      s_poolStale = 0;
+      s_poolBlockSynced = false;
+    }
+    if (!isPoolBlock || !s_poolBlockSynced) {
+      std::memcpy(out, s_poolWord.data(), kPoolIndexBytes);
+      if (isPoolBlock) s_poolBlockSynced = true;
+    }
+    s_poolTables.store(++s_poolTablesLocal, std::memory_order_relaxed);
+}
+// RL-NX (Stage148): pool shaders keep the header, then the offset table, then the material, at the
+// same field offsets as the shader's Uniform struct.
+struct alignas(16) PoolOwnerBlock {
+  uint8_t header[96];
+  u32 index[32];
+  uint8_t material[MaxUniformSize - 96 - kPoolIndexBytes];
+};
+static_assert(offsetof(PoolOwnerBlock, index)==96 && offsetof(PoolOwnerBlock, material)==224);
+static PoolOwnerBlock poolBlock{};
+// RL-NX (Stage148): cumulative pool appends, appended bytes and offset tables written ([pm-148]).
+void matrix_pool_totals(uint64_t* out) noexcept {
+  out[0]=s_poolAppends.load(std::memory_order_relaxed);
+  out[1]=s_poolAppendBytes.load(std::memory_order_relaxed);
+  out[2]=s_poolTables.load(std::memory_order_relaxed);
+  out[3]=matrix_pool_latched() ? 1 : 0;
+}
+
+// RL-NX (Stage156/156c): Capture the live 224-byte Uniform header + pool index for an active mtxPool draw
+// before appending a posMtx- or texMtx-differing tile to it.
+bool pool_capture_header_224(u8 out224[224], u32 slot, u32& outSlotWord) noexcept {
+  const u32 curFrame = gfx::current_frame();
+  // RL-NX (Stage156d): Require ALL 31 pool slots to be live in curFrame (s_poolStale == 0) so no
+  // stale previous-frame abuf offset can ever be copied into header224.
+  if (s_poolFrame != curFrame || slot >= 20u || s_poolStale != 0u) return false;
+  if (slot < MaxPnMtx) {
+    if (s_texBlockGen != g_gxState.texMtxGen || s_nrmBlockGen != g_gxState.nrmMtxGen) return false;
+  } else {
+    if (s_posBlockGen != g_gxState.posMtxGen || s_nrmBlockGen != g_gxState.nrmMtxGen) return false;
+  }
+  const auto& gx = g_gxState;
+  const float vp4[4] = {gx.renderViewport.width, gx.renderViewport.height,
+                        gx.logicalViewport.width, gx.logicalViewport.height};
+  std::memcpy(out224, vp4, 16);
+  const auto& proj = draw_projection_owner(gx);
+  std::memcpy(out224 + 16, &proj, 64);
+  const auto dr = draw_depth_range(gx);
+  std::memcpy(out224 + 80, &dr, 16);
+  std::memcpy(out224 + 96, s_poolWord.data(), kPoolIndexBytes);
+  outSlotWord = s_poolWord[slot];
+  return true;
+}
+
+// RL-NX (Stage156/156c): Append a single updated posMtx (slot 0..9) or texMtx (slot 10..19) to the matrix pool
+// and sync owner caches so append_grid() can batch consecutive same-texture tiles without build_uniform().
+u32 pool_push_single_mtx(u32 slot) noexcept {
+  auto& gx = g_gxState;
+  const bool isPos = slot < MaxPnMtx;
+  const u32 idx = isPos ? slot : (slot - MaxPnMtx);
+  const auto& mtx = isPos ? gx.pnMtx[idx].pos : gx.texMtxs[idx];
+  auto& dst = isPos ? ownerBlock.matrices.pos[idx] : ownerBlock.matrices.tex[idx];
+  if (std::memcmp(&dst, &mtx, sizeof(Mat3x4<float>)) != 0) {
+    dst = mtx;
+    ++matrixRevision;
+    const gfx::Range r = gfx::push_storage_packed(reinterpret_cast<const u8*>(&mtx), sizeof(Mat3x4<float>));
+    s_poolWord[slot] = r.offset / 4u;
+    ++s_poolAppendsLocal;
+    s_poolAppendBytesLocal += sizeof(Mat3x4<float>);
+    s_poolAppends.store(s_poolAppendsLocal, std::memory_order_relaxed);
+    s_poolAppendBytes.store(s_poolAppendBytesLocal, std::memory_order_relaxed);
+    s_poolBlockSynced = false;
+  }
+  s_poolStale &= ~(1u << slot);
+  if (isPos) {
+    gx.posMtxDirtyMask = 0;
+    s_posBlockGen = gx.posMtxGen;
+  } else {
+    gx.texMtxDirtyMask = 0;
+    s_texBlockGen = gx.texMtxGen;
+  }
+  return s_poolWord[slot];
 }
 
 template<bool OwnerCaches, typename Writer>
@@ -824,7 +987,11 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
       buf.template append<u32>(line_texcoord_mask(gx));
     }
   }
-  buf.append(draw_projection(gx));
+  if constexpr (OwnerCaches) {
+    buf.append(draw_projection_owner(gx)); // RL-NX (Stage152): cached projection on projGen.
+  } else {
+    buf.append(draw_projection(gx));
+  }
   buf.append(draw_depth_range(gx));
   if (info.zFreeze) {
     buf.append(gx.zFreezePlane);
@@ -834,6 +1001,18 @@ static void fill_uniform_state(Writer& buf, const ShaderInfo& info, const GXStat
     buf.append(gx.nbtCache[1]);
   }
 
+  // RL-NX (Stage148): pool shaders carry the 31 storage word offsets instead of the matrices.
+  // Only the FIFO owner may append storage; a worker reaching a pool shader is a layout error.
+  if (info.mtxPool) {
+    if constexpr (OwnerCaches) {
+      (void)owner_matrices(gx);
+      alignas(16) u32 index[32];
+      pool_index(index, gfx::current_frame(), false);
+      buf.append(index, kPoolIndexBytes);
+    } else {
+      Log.fatal("matrix pool shader reached a non-owner uniform writer");
+    }
+  } else
   // RL-NX (Stage106/121/122): Unified contiguous 1488B matrix block (pos + tex + id + nrm) copied in 1 memcpy instead of 4.
   if constexpr (OwnerCaches) {
     const auto& s_mtxBlock = owner_matrices(gx);
@@ -872,18 +1051,19 @@ void write_uniform(gfx::UniformWriter& writer, const GXState& state, const Shade
 }
 
 
-gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOnly) noexcept { // RL-NX (Stage154)
   ZoneScoped;
   // RL-NX (Stage132): Frame-local 64-entry uniform-range dedup cache for the common path
   // (!usesPTTexMtx && !usedIndTexMtxs && !zFreeze && !nbtCache && lineMode == 0).
   // Exact key compare on generation counters + scalar uniform inputs reuses the already-written
   // GPU uniform Range with zero fill_uniform_state / memmove work.
-  const bool cacheable = !info.usesPTTexMtx.any() && !info.usedIndTexMtxs.any() && !info.zFreeze &&
+  // RL-NX (Stage132/156b): Frame-local 64-entry uniform-range dedup cache (includes usesPTTexMtx via ptTexMtxGen).
+  const bool cacheable = !info.usedIndTexMtxs.any() && !info.zFreeze &&
                          !info.nbtCache && info.lineMode == 0;
   struct UniformKey {
     u64 layoutBits = 0;
     u64 projGen = 0, posMtxGen = 0, texMtxGen = 0, nrmMtxGen = 0, texScaleGen = 0;
-    u64 fogGen = 0, lightsGen = 0;
+    u64 fogGen = 0, lightsGen = 0, ptTexMtxGen = 0; // RL-NX (Stage156b)
     u32 vp[8]{}; // rvp.left, rvp.w, rvp.h, lvp.left, lvp.w, lvp.h, lvp.znear, lvp.zfar
     u32 lightMasks[4]{};
     u64 scalarHash = 0; // exact hash of active colorRegs/kcolors/amb/mat/texSizeBias
@@ -894,7 +1074,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
     // and the hash derived from them. Compare the remaining inputs in place.
     bool sameMaterial(const UniformKey& o) const noexcept {
       return layoutBits == o.layoutBits && texScaleGen == o.texScaleGen &&
-             fogGen == o.fogGen && lightsGen == o.lightsGen &&
+             fogGen == o.fogGen && lightsGen == o.lightsGen && ptTexMtxGen == o.ptTexMtxGen &&
              scalarLen == o.scalarLen && chanSrcMask == o.chanSrcMask &&
              std::memcmp(vp, o.vp, sizeof(vp)) == 0 &&
              std::memcmp(lightMasks, o.lightMasks, sizeof(lightMasks)) == 0 &&
@@ -912,6 +1092,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       nrmMtxGen = o.nrmMtxGen;
       fogGen = o.fogGen;
       lightsGen = o.lightsGen;
+      ptTexMtxGen = o.ptTexMtxGen;
       texScaleGen = o.texScaleGen;
       scalarHash = o.scalarHash;
       chanSrcMask = o.chanSrcMask;
@@ -942,8 +1123,118 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
   ukey.scalarLen = 0;
   size_t uSlotIdx = 0;
   const u32 curFrame = gfx::current_frame();
+#ifdef __SWITCH__
+  // RL-NX (Stage137/154): Hoist SplitCache/Prefix138/Tail138 above UniformKey so the mtxOnly fast path
+  // can bypass UniformKey construction, texture_size_bias, hashing, s_uCache probe, and 96B header rebuild
+  // on consecutive draws whose only change is posMtx/nrmMtx/texMtx (~2,417 Hoth terrain tiles/frame).
+  struct SplitCache {
+    u32 donor = UINT32_MAX;
+    size_t writeLength = 0;
+    UniformKey key{};
+    u32 frame = UINT32_MAX;
+    gfx::Range range{};
+    u64 revision = 0;
+    size_t length = 0;
+    const u8* base = nullptr; // RL-NX (Stage148): ownerBlock or poolBlock, for emit.
+    bool pool = false;        // RL-NX (Stage154)
+    bool mtxOnlyValid = false;// RL-NX (Stage154): true iff last matches the immediately preceding uniform.
+  };
+  static SplitCache last;
+  struct Prefix138 {
+    u32 frame=UINT32_MAX;
+    u64 revision=0;
+    uint8_t header[96]{};
+    gfx::Range range{};
+    bool pool=false; // RL-NX (Stage148): a prefix serves only its own layout.
+  };
+  static Prefix138 prefix;
+  struct Tail138 {
+    u32 frame=UINT32_MAX, donor=UINT32_MAX;
+    size_t length=0;
+    bool pool=false; // RL-NX (Stage148): a donor serves only its own layout.
+    uint8_t bytes[MaxUniformSize];
+  };
+  static Tail138 tails[16];
+  static bool rejected = false;
+
+  if (mtxOnly && cacheable && !rejected && s136::on(s136::Split) && s136::on(s136::Pack) &&
+      !s136::on(s136::Detail) && s_uniformDirect.load(std::memory_order_relaxed) &&
+      last.mtxOnlyValid && last.frame == curFrame && last.donor != UINT32_MAX &&
+      last.pool == info.mtxPool && last.length && last.length <= info.uniformSize) [[likely]] {
+    const auto& gx = g_gxState;
+    const u64 layoutBits = (u64(info.uniformSize) << 32) | info.loadsTevReg.to_ulong() |
+                           (info.sampledColorChannels.to_ulong() << 4) | (info.sampledKColors.to_ulong() << 8) |
+                           (info.sampledTextures.to_ulong() << 12) | (u64(info.lightingEnabled) << 20) |
+                           (u64(info.usesFog) << 21) | (u64(info.mtxPool) << 22) |
+                           (u64(info.usesPTTexMtx.any()) << 23); // RL-NX (Stage156b)
+    const u64 fogGen = info.usesFog ? gx.fogGen : 0u;
+    const u64 lightsGen = info.lightingEnabled ? gx.lightsGen : 0u;
+    const u64 ptTexMtxGen = info.usesPTTexMtx.any() ? gx.ptTexMtxGen : 0u;
+    if (last.key.layoutBits == layoutBits && gx.projGen == last.key.projGen &&
+        gx.texScaleGen == last.key.texScaleGen && fogGen == last.key.fogGen &&
+        lightsGen == last.key.lightsGen && ptTexMtxGen == last.key.ptTexMtxGen) [[likely]] {
+      constexpr size_t header = 16 + sizeof(Mat4x4<float>) + sizeof(Vec4<f32>);
+      constexpr size_t dynamicFull = header + sizeof(UnifiedMtxBlock);
+      const bool pool = info.mtxPool;
+      u8* const base = pool ? reinterpret_cast<u8*>(&poolBlock) : reinterpret_cast<u8*>(&ownerBlock);
+      const size_t dynamic = pool ? header + kPoolIndexBytes : dynamicFull;
+      s136::add(s136::SplitCalls);
+      s136::add(s136::TailHits);
+      const auto& matrices = owner_matrices(gx, true);
+      if (pool) pool_index(poolBlock.index, curFrame, true);
+      last.key.posMtxGen = gx.posMtxGen;
+      last.key.texMtxGen = gx.texMtxGen;
+      last.key.nrmMtxGen = gx.nrmMtxGen;
+      if (s_uCacheMaxGenFrame != curFrame) {
+        s_uCacheMaxGenFrame = curFrame;
+        s_uCacheMaxPosMtxGen = gx.posMtxGen;
+      } else if (gx.posMtxGen > s_uCacheMaxPosMtxGen) {
+        s_uCacheMaxPosMtxGen = gx.posMtxGen;
+      }
+      if (last.revision == matrixRevision && last.range.size >= dynamic) {
+        materialOffset = last.donor;
+        gfx::Range r = last.range;
+        r.size = dynamic;
+        s136::add(s136::RangeHits);
+        s136::add(s136::Avoided, last.length);
+        return r;
+      }
+      if (prefix.frame == curFrame && prefix.pool == pool && prefix.range.size >= dynamic &&
+          prefix.revision == matrixRevision && !std::memcmp(prefix.header, base, header)) {
+        materialOffset = last.donor;
+        gfx::Range r = prefix.range;
+        r.size = dynamic;
+        last.revision = matrixRevision;
+        last.range = r;
+        s136::note138(s136::Prefix, dynamic);
+        s136::add(s136::Avoided, last.length);
+        return r;
+      }
+      const auto emit = [](gfx::UniformWriter& writer, const void* ctx) noexcept {
+        const auto& data = *static_cast<const SplitCache*>(ctx);
+        writer.append(data.base, data.writeLength);
+      };
+      last.base = base;
+      last.writeLength = dynamic;
+      if (gfx::try_fill_uniform(dynamic, emit, &last, last.range)) [[likely]] {
+        s136::add(s136::MatrixWritten, pool ? kPoolIndexBytes : sizeof(matrices));
+        s136::add(s136::Avoided, last.length - dynamic);
+        materialOffset = last.donor;
+        last.revision = matrixRevision;
+        prefix.frame = curFrame;
+        prefix.revision = matrixRevision;
+        prefix.pool = pool;
+        prefix.range = last.range;
+        std::memcpy(prefix.header, base, header);
+        return last.range;
+      }
+    }
+  }
+#endif
   bool useCache = cacheable;
   const bool canHit = useCache && (s_uCacheMaxGenFrame == curFrame && g_gxState.posMtxGen <= s_uCacheMaxPosMtxGen);
+  std::array<Vec4<f32>, MaxTextures> texVals; // RL-NX (Stage152): reuse texture_size_bias values in fill_material.
+  bool hasTexVals = false;
   if (useCache) {
     const auto& gx = g_gxState;
     const u64 lTev = info.loadsTevReg.to_ulong();
@@ -951,7 +1242,8 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
     const u64 sKCol = info.sampledKColors.to_ulong();
     const u64 sTex = info.sampledTextures.to_ulong();
     ukey.layoutBits = (u64(info.uniformSize) << 32) | (lTev) | (sChan << 4) | (sKCol << 8) | (sTex << 12) |
-                      (u64(info.lightingEnabled) << 20) | (u64(info.usesFog) << 21);
+                      (u64(info.lightingEnabled) << 20) | (u64(info.usesFog) << 21) |
+                      (u64(info.mtxPool) << 22) | (u64(info.usesPTTexMtx.any()) << 23); // RL-NX (Stage148/156b)
     ukey.projGen = gx.projGen;
     ukey.posMtxGen = gx.posMtxGen;
     ukey.texMtxGen = gx.texMtxGen;
@@ -959,6 +1251,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
     ukey.texScaleGen = gx.texScaleGen;
     ukey.fogGen = info.usesFog ? gx.fogGen : 0u;
     ukey.lightsGen = info.lightingEnabled ? gx.lightsGen : 0u;
+    ukey.ptTexMtxGen = info.usesPTTexMtx.any() ? gx.ptTexMtxGen : 0u; // RL-NX (Stage156b)
     const float vpF[8] = {gx.renderViewport.left, gx.renderViewport.width, gx.renderViewport.height,
                           gx.logicalViewport.left, gx.logicalViewport.width, gx.logicalViewport.height,
                           gx.logicalViewport.znear, gx.logicalViewport.zfar};
@@ -999,12 +1292,16 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       pushVec4(gx.kcolors[__builtin_ctz(m)]);
     }
     for (unsigned m = static_cast<unsigned>(sTex); m != 0; m &= m - 1u) {
-      pushVec4(texture_size_bias(gx.textures[__builtin_ctz(m)], gx));
+      const u32 idx = static_cast<u32>(__builtin_ctz(m));
+      const Vec4<f32> tv = texture_size_bias(gx.textures[idx], gx);
+      texVals[idx] = tv; // RL-NX (Stage152): save to avoid recomputing in fill_material.
+      pushVec4(tv);
     }
+    hasTexVals = true;
     if (useCache) {
       u64 sh = ukey.layoutBits ^ (ukey.posMtxGen * 0x9E3779B97F4A7C15ull) ^ (ukey.texMtxGen * 0xBF58476D1CE4E5B9ull) ^
                (ukey.nrmMtxGen * 0x94D049BB133111EBull) ^ (ukey.projGen << 7) ^ (ukey.lightsGen << 13) ^
-               (ukey.fogGen << 19) ^ (ukey.texScaleGen << 23);
+               (ukey.fogGen << 19) ^ (ukey.texScaleGen << 23) ^ (ukey.ptTexMtxGen * 0x517CC1B727220A95ull); // RL-NX (Stage156b)
       for (u32 k = 0; k < ukey.scalarLen; k += 2) {
         u64 w = u64(ukey.scalarWords[k]) | (u64(ukey.scalarWords[k + 1]) << 32);
         sh ^= w;
@@ -1034,6 +1331,9 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       if (canHit) {
         const auto& slot = s_uCache[uSlotIdx];
         if (slot.frame == curFrame && slot.key == ukey) [[likely]] {
+#ifdef __SWITCH__
+          last.mtxOnlyValid = false; // RL-NX (Stage154): s_uCache hit may have a different material than last.
+#endif
           materialOffset = slot.material;
           return slot.range;
         }
@@ -1053,39 +1353,19 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
   // Stage137: two GPU views. Keep the full material donor alive for this
   // recording frame only. Never chain donors through truncated allocations.
   if (useCache && s136::on(s136::Split) && s_uniformDirect.load(std::memory_order_relaxed)) {
-    struct SplitCache {
-      u32 donor = UINT32_MAX;
-      size_t writeLength = 0;
-      UniformKey key{};
-      u32 frame = UINT32_MAX;
-      gfx::Range range{};
-      u64 revision = 0;
-      size_t length = 0;
-    };
-    static SplitCache last;
-    // One FIFO owner. Keep the dynamic binding independent of material changes.
-    // Only complete allocations may donate a material tail.
-    struct Prefix138 {
-      u32 frame=UINT32_MAX;
-      u64 revision=0;
-      uint8_t header[96]{};
-      gfx::Range range{};
-    };
-    static Prefix138 prefix;
-    struct Tail138 {
-      u32 frame=UINT32_MAX, donor=UINT32_MAX;
-      size_t length=0;
-      uint8_t bytes[MaxUniformSize];
-    };
-    static Tail138 tails[16];
-    static bool rejected = false;
     if (!rejected) {
       const auto& gx = g_gxState;
       // The cacheable path excludes line/point, Z freeze, NBT and post/indirect
       // matrices. Its dynamic prefix is viewport + projection + depth + matrices.
       constexpr size_t header = 16 + sizeof(Mat4x4<float>) + sizeof(Vec4<f32>);
-      constexpr size_t dynamic = header + sizeof(UnifiedMtxBlock);
-      static_assert(header == 96 && dynamic < MaxUniformSize);
+      constexpr size_t dynamicFull = header + sizeof(UnifiedMtxBlock);
+      static_assert(header == 96 && dynamicFull < MaxUniformSize);
+      // RL-NX (Stage148): a pool shader's dynamic prefix is the header plus the 128-byte offset
+      // table, held in poolBlock. Everything below addresses the block through base.
+      const bool pool = info.mtxPool;
+      u8* const base = pool ? reinterpret_cast<u8*>(&poolBlock) : reinterpret_cast<u8*>(&ownerBlock);
+      const size_t dynamic = pool ? header + kPoolIndexBytes : dynamicFull;
+      u8* const materialDst = base + dynamic;
       const bool same = last.frame == curFrame && last.length && last.key.sameMaterial(ukey);
       s136::add(s136::SplitCalls);
       if (!same) {
@@ -1093,8 +1373,8 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
         last.key.assignActive(ukey);
         last.frame = curFrame;
         last.range = {};
-        gfx::UniformWriter material(ownerBlock.material, MaxUniformSize - dynamic);
-        fill_material<true>(material, info, gx, nullptr);
+        gfx::UniformWriter material(materialDst, MaxUniformSize - dynamic);
+        fill_material<true>(material, info, gx, hasTexVals ? &texVals : nullptr); // RL-NX (Stage152)
         last.length = dynamic + material.size();
       } else {
         s136::add(s136::TailHits);
@@ -1102,19 +1382,21 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
       // RL-NX: Stage 146. Only a possible full hit needs the old header for comparison.
       const bool fast138=s136::on(s136::Stage138) && s136::on(s136::Pack);
       const auto& matrices = owner_matrices(gx,same || fast138);
+      // RL-NX (Stage148/152): the offset table follows the revision just settled. Unchanged rows append nothing.
+      if (pool) pool_index(poolBlock.index, curFrame, true);
       const bool compareHeader = same && last.range.size == last.length && last.revision == matrixRevision;
       alignas(16) uint8_t scratchHeader[header];
-      auto* head = compareHeader ? scratchHeader : ownerBlock.header;
+      auto* head = compareHeader ? scratchHeader : base;
       gfx::UniformWriter hw(head, header);
       const float vp[4] = {gx.renderViewport.width, gx.renderViewport.height,
                            gx.logicalViewport.width, gx.logicalViewport.height};
       hw.append(vp,sizeof(vp));
-      hw.append(draw_projection(gx));
+      hw.append(draw_projection_owner(gx)); // RL-NX (Stage152): cached projection on projGen.
       hw.append(draw_depth_range(gx));
-      const bool hit = compareHeader && std::memcmp(ownerBlock.header,head,header)==0;
+      const bool hit = compareHeader && std::memcmp(base,head,header)==0;
       if (!hit) {
         last.range = {};
-        if (compareHeader) std::memcpy(ownerBlock.header,head,header);
+        if (compareHeader) std::memcpy(base,head,header);
         last.revision = matrixRevision;
       }
 
@@ -1125,7 +1407,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
         gfx::UniformWriter writer(reference,sizeof(reference));
         fill_uniform(writer,info);
         s136::add(s136::Checked);
-        if (writer.size()!=last.length || std::memcmp(reference,&ownerBlock,last.length)!=0) {
+        if (writer.size()!=last.length || std::memcmp(reference,base,last.length)!=0) {
           s136::add(s136::Mismatches);
           rejected = true;
           last.range = {};
@@ -1136,32 +1418,37 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
           s136::add(s136::RangeHits);
           s136::add(s136::Avoided,last.length);
           range = last.range;
+          last.pool = pool;         // RL-NX (Stage154)
+          last.mtxOnlyValid = true; // RL-NX (Stage154)
           filled = true;
         }
         const auto emit = [](gfx::UniformWriter& writer, const void* ctx) noexcept {
           const auto& data = *static_cast<const SplitCache*>(ctx);
-          writer.append(&ownerBlock,data.writeLength);
+          writer.append(data.base,data.writeLength);
         };
+        last.base = base;
         const size_t tailBytes=last.length-dynamic;
         // Indexing only selects a candidate. Exact byte equality is mandatory.
         auto& tail=tails[(ukey.layoutBits ^ (ukey.layoutBits>>32) ^ ukey.lightsGen ^
                         (ukey.scalarLen ? ukey.scalarWords[0]>>16 : 0)) & 15];
-        if (fast138 && !filled && last.donor==UINT32_MAX && tail.frame==curFrame &&
-            tail.length==last.length && !std::memcmp(tail.bytes,ownerBlock.material,tailBytes))
+        if (fast138 && !filled && last.donor==UINT32_MAX && tail.frame==curFrame && tail.pool==pool &&
+            tail.length==last.length && !std::memcmp(tail.bytes,materialDst,tailBytes))
           last.donor=tail.donor;
         const bool reuse = s136::on(s136::Pack) && last.donor != UINT32_MAX && (same || fast138);
-        if (fast138 && reuse && !filled && prefix.frame==curFrame && prefix.range.size>=dynamic &&
+        if (fast138 && reuse && !filled && prefix.frame==curFrame && prefix.pool==pool && prefix.range.size>=dynamic &&
             prefix.revision==matrixRevision && !std::memcmp(prefix.header,head,header)) {
           range=prefix.range;
           range.size=dynamic;
           materialOffset=last.donor;
+          last.pool = pool;         // RL-NX (Stage154)
+          last.mtxOnlyValid = true; // RL-NX (Stage154)
           filled=true;
           s136::note138(s136::Prefix,dynamic);
           s136::add(s136::Avoided,last.length);
         }
         last.writeLength = reuse ? dynamic : last.length;
         if (!filled && gfx::try_fill_uniform(last.writeLength,emit,&last,last.range)) {
-          s136::add(s136::MatrixWritten,sizeof(matrices));
+          s136::add(s136::MatrixWritten,pool ? kPoolIndexBytes : sizeof(matrices));
           if (reuse) {
             materialOffset = last.donor;
             s136::add(s136::Avoided,last.length-dynamic);
@@ -1171,22 +1458,27 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset) noexcept {
               tail.frame=curFrame;
               tail.donor=last.donor;
               tail.length=last.length;
-              std::memcpy(tail.bytes,ownerBlock.material,tailBytes);
+              tail.pool=pool;
+              std::memcpy(tail.bytes,materialDst,tailBytes);
             }
             s136::add(s136::MaterialWritten,last.length-dynamic);
           }
           if(fast138) {
             prefix.frame=curFrame;
             prefix.revision=matrixRevision;
+            prefix.pool=pool;
             prefix.range=last.range;
             std::memcpy(prefix.header,head,header);
           }
           range = last.range;
+          last.pool = pool;         // RL-NX (Stage154)
+          last.mtxOnlyValid = true; // RL-NX (Stage154)
           filled = true;
         }
       }
     }
   }
+  if (!filled) last.mtxOnlyValid = false; // RL-NX (Stage154): fallback path may diverge from SplitCache.
 #endif
 
   // RL-NX: Fill the existing byte serializer directly into its final frame allocation.
@@ -1601,3 +1893,5 @@ scene::ComponentCapture scene::capture_scene_components(const GXState& gx,const 
 }
 
 } // namespace aurora::gx
+// RL-NX (Stage148): perfmon_switch.cpp reads the matrix pool totals.
+extern "C" void rlnxMatrixPoolTotals(uint64_t* out) { aurora::gx::matrix_pool_totals(out); }

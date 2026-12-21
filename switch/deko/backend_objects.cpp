@@ -69,7 +69,8 @@ struct Layout {
   std::vector<uint32_t> dynamic;
   int refs = 1;
 };
-std::unordered_map<WGPUBindGroupLayout, Layout> layouts;
+// RL-NX (Stage152): flat_hash_map replaces std::unordered_map for bind-group layouts.
+absl::flat_hash_map<WGPUBindGroupLayout, Layout> layouts;
 absl::flat_hash_map<WGPUBindGroup, std::shared_ptr<Group>> groups;
 } // namespace kd
 
@@ -96,17 +97,26 @@ WGPUBuffer __wrap_wgpuDeviceCreateBuffer(WGPUDevice d, const WGPUBufferDescripto
   kd::buffers[h] = std::move(b);
   return h;
 }
+// RL-NX (Stage152): Single find(h) + __real_wgpuBufferAddRef/Release & dropped shared_ptr outside kd::mutex.
 void __wrap_wgpuBufferAddRef(WGPUBuffer h) {
-  kd::Lock l(kd::mutex);
-  if (kd::buffers.count(h))
-    ++kd::buffers[h]->refs;
+  {
+    kd::Lock l(kd::mutex);
+    if (auto it = kd::buffers.find(h); it != kd::buffers.end())
+      ++it->second->refs;
+  }
   __real_wgpuBufferAddRef(h);
 }
 void __wrap_wgpuBufferRelease(WGPUBuffer h) {
-  kd::Lock l(kd::mutex);
-  auto it = kd::buffers.find(h);
-  if (it != kd::buffers.end() && !--it->second->refs)
-    kd::buffers.erase(it);
+  std::shared_ptr<kd::Buffer> dropped;
+  {
+    kd::Lock l(kd::mutex);
+    auto it = kd::buffers.find(h);
+    if (it != kd::buffers.end() && !--it->second->refs) {
+      dropped = std::move(it->second);
+      kd::buffers.erase(it);
+    }
+  }
+  dropped.reset();
   __real_wgpuBufferRelease(h);
 }
 // Mapped ranges point straight into the buffer's current generation.
@@ -194,18 +204,27 @@ __wrap_wgpuDeviceCreateBindGroupLayout(WGPUDevice d, const WGPUBindGroupLayoutDe
   std::sort(out.begin(), out.end());
   return h;
 }
+// RL-NX (Stage152): Move __real_wgpuBindGroupLayoutAddRef & dropped Layout teardown outside kd::mutex
+// (keep __real_wgpuBindGroupLayoutRelease inside kd::mutex for Dawn interning safety).
 void __wrap_wgpuBindGroupLayoutAddRef(WGPUBindGroupLayout h) {
-  kd::Lock l(kd::mutex);
-  if (auto it = kd::layouts.find(h); it != kd::layouts.end())
-    ++it->second.refs;
+  {
+    kd::Lock l(kd::mutex);
+    if (auto it = kd::layouts.find(h); it != kd::layouts.end())
+      ++it->second.refs;
+  }
   __real_wgpuBindGroupLayoutAddRef(h);
 }
 void __wrap_wgpuBindGroupLayoutRelease(WGPUBindGroupLayout h) {
-  kd::Lock l(kd::mutex);
-  auto it = kd::layouts.find(h);
-  if (it != kd::layouts.end() && !--it->second.refs)
-    kd::layouts.erase(it);
-  __real_wgpuBindGroupLayoutRelease(h);
+  kd::Layout dropped;
+  {
+    kd::Lock l(kd::mutex);
+    auto it = kd::layouts.find(h);
+    if (it != kd::layouts.end() && !--it->second.refs) {
+      dropped = std::move(it->second);
+      kd::layouts.erase(it);
+    }
+    __real_wgpuBindGroupLayoutRelease(h);
+  }
 }
 
 // Called by dk_objects.cpp's bind-group lifetime wrappers.
@@ -247,9 +266,15 @@ void kartpad_deko_group_ref(WGPUBindGroup h, int n) {
   if (it != kd::groups.end() && (it->second->refs += n) == 0)
     kd::groups.erase(it);
 }
-// RL-NX (Stage101): Unconditional teardown called only on the last dk::BindGroup release.
+// RL-NX (Stage101/152): Unconditional teardown called only on the last dk::BindGroup release; drop shared_ptr outside kd::mutex.
 void kartpad_deko_group_destroy(WGPUBindGroup h) {
-  kd::Lock l(kd::mutex);
-  kd::groups.erase(h);
+  std::shared_ptr<kd::Group> dropped;
+  {
+    kd::Lock l(kd::mutex);
+    if (auto it = kd::groups.find(h); it != kd::groups.end()) {
+      dropped = std::move(it->second);
+      kd::groups.erase(it);
+    }
+  }
 }
 }

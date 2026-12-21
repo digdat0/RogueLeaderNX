@@ -18,6 +18,9 @@ void gxNativeFifoAppend(const u8* bytes,u32 length);
 // Stage137: same-thread leaf only. No FIFO operations between reserve and commit.
 u8* gxPacketSpace(u8* scratch, u32 bytes);
 void gxPacketFinish(u8* packet, u8* scratch, u32 bytes);
+// RL-NX (Stage154): Direct-to-MEM1 halted-GP reservation for guaranteed-commit packets (no fallback after call).
+u8* gxCommitSpace(u8* scratch, u32 bytes, bool& haltedDirect);
+void gxCommitFinish(u8* packet, u8* scratch, u32 bytes, bool haltedDirect);
 void gxFifoWrite(u32 v, int size);
 struct GxStats {
     u64 bytes = 0, draws = 0, vertices = 0, bp = 0, xf = 0, cp = 0, dl = 0, unknown = 0;

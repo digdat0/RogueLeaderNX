@@ -100,7 +100,8 @@ def main():
     ap.add_argument("--extra-dksh", nargs="*", type=Path, default=[])
     ap.add_argument("--seed-dir", type=Path, required=True)
     ap.add_argument("--cache-out", type=Path, required=True)
-    ap.add_argument("--timeout", type=int, default=600, help="Phase 1 Ryujinx export timeout in seconds")
+    ap.add_argument("--timeout", type=int, default=1200, help="Phase 1 Ryujinx export timeout in seconds") # RL-NX (Stage157)
+    ap.add_argument("--require-complete", action="store_true", help="Fail if Phase 1 ends with queued pipelines > 0") # RL-NX (Stage157)
     args = ap.parse_args()
 
     exe = args.ryujinx / "Ryujinx.exe"
@@ -148,6 +149,9 @@ def main():
         )
         end = time.monotonic() + args.timeout
         settled = 0
+        last_report = 0.0
+        phase1_complete = False
+        last_gx = ""
         while time.monotonic() < end:
             time.sleep(3)
             if proc.poll() is not None:
@@ -157,11 +161,32 @@ def main():
             if lf.exists() and lf.stat().st_mtime >= began:
                 txt = lf.read_text(errors="replace")
                 # Wait until boot preload reaches gameplay ("jumping to 80003100") AND pipelines queued == 0 & shaders_waiting == 0
-                if "jumping to" in txt and "shaders_waiting=0" in txt and "queued=0 " in txt:
+                # RL-NX (Stage148): judge only the newest [pm-gx] / [pm-dk] lines. A bare "queued=0 " also
+                # matches [pm-139], which stopped the 4868 export after 10 s with 4478 pipelines still queued.
+                gx = [l for l in txt.splitlines() if l.startswith("[pm-gx]")]
+                dk = [l for l in txt.splitlines() if l.startswith("[pm-dk]")]
+                if gx:
+                    last_gx = gx[-1]
+                now_m = time.monotonic()
+                if now_m - last_report >= 15.0 and gx:
+                    last_report = now_m
+                    exp_n = len(list(export_dir.glob("*.glsl"))) if export_dir.exists() else 0
+                    m_q = re.search(r"queued=(\d+)\s+created=(\d+)", gx[-1])
+                    q_s = f"queued={m_q.group(1)} created={m_q.group(2)}" if m_q else gx[-1][-60:]
+                    print(f"  [prebake +{int(time.time() - began)}s] {q_s} exported_glsl={exp_n}", flush=True)
+                quiet = bool(gx) and bool(dk) and " queued=0 " in gx[-1] and dk[-1].rstrip().endswith("shaders_waiting=0")
+                if "jumping to" in txt and quiet:
                     settled += 1
                     if settled >= 3:  # >6s quiet so save_usage (5s) + flush_writes flush all stage records!
                         print("All pipelines translated and stage records flushed!", flush=True)
+                        phase1_complete = True
                         break
+                else:
+                    settled = 0  # RL-NX (Stage148): three quiet polls in a row, not three in total
+        if not phase1_complete:
+            print(f"WARNING: Phase 1 did NOT finish draining all pipelines! Last [pm-gx]: {last_gx}", flush=True)
+            if args.require_complete:
+                raise SystemExit("Phase 1 incomplete (--require-complete)")
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()

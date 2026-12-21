@@ -30,6 +30,9 @@ struct Mesh {
  std::atomic<uint32_t> refs{1}; // RL-NX: cache owns one reference; ring and preparation acquire independent leases.
  const Key key;const uint32_t stride,format,vertexCount,indexCount,charge;
  const uint64_t probe; // RL-NX (Stage124)
+ // RL-NX (Stage148): unique per Mesh object, so a frame-local reuse key survives address reuse.
+ inline static std::atomic<uint64_t> nextSerial{1};
+ const uint64_t serial=nextSerial.fetch_add(1,std::memory_order_relaxed);
  const std::vector<uint8_t> original;const std::vector<Draw> draws;
  std::vector<uint8_t> vertices;std::vector<uint16_t> indices;
  gxprep::InputPlan input;std::array<uint32_t,12> maxIndex{};

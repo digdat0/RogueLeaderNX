@@ -554,6 +554,13 @@ static bool diag_on() {
     static const bool on = getenv("R2_DEKO_FRAME_LOG") != nullptr;
     return on;
 }
+// RL-NX (Stage152): Cached once-initialized check covering every consumer of g_diag.draws/skipped.
+bool diag_draw_active() {
+    static const bool on = (getenv("R2_DEKO_FRAME_LOG") != nullptr) ||
+                           (getenv("R2_CAPTURE_ON_BREAK") != nullptr) ||
+                           (getenv("R2_CAPTURE_FLICKER") != nullptr);
+    return on;
+}
 void diag_frame_begin() { g_diag = FrameDiag{}; }
 void diag_pass_begin() {
     ++g_diag.passes;
@@ -733,6 +740,7 @@ void gpfifo_entries_recorded(uint32_t entries) {
     if (waitEvery && g_burst.batches % waitEvery == 0) {
         const uint64_t t0 = now_ns();
         dkQueueWaitIdle(R.queue);
+        bump_idle_epoch(); // RL-NX (Stage152): retire Allocations after full GPU idle wait.
         const uint64_t ns = now_ns() - t0;
         ++g_burst.waits;
         g_burst.waitNs += ns;
@@ -1761,6 +1769,7 @@ extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
 
     memory_init();
     load_builtin_shaders();
+    present_shaders_preload(); // RL-NX (Stage157): Preload presentation DKSH before shader caches.
     window_wanted(R.width, R.height);  // the first swapchain at the current mode's size
     init_swapchain();
     g_testPattern = pattern_enabled();

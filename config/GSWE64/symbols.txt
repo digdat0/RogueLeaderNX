@@ -181,3 +181,7 @@
 
 # RL-NX Stage139 guarded tile submission
 7FCC068C TerrainTile139
+7FC8E070 SinCos3Hot
+7FD249C4 EulerToQuatHot
+7FD24B74 TrsToMtx1Hot
+7FD24D1C TrsToMtx2Hot
