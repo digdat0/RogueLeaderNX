@@ -19,10 +19,12 @@ struct Batch {
     nr::Channel channels[3]{};
     Span spans[32]{};unsigned used=0; // RL-NX: include three predelay rings.
     u8* state=nullptr;
+    bool allMem1=true; // RL-NX (Stage162): async Core 2 reverb requires MEM1-only spans (immune to VM eviction)
     bool add(u32 a,u32 n,u8*& p) {
         // RL-NX: A resident contiguous VM lease is as safe as cached MEM1 while the caller joins.
         if((a&3)||used==32)return false;
         p=nativeSpan(a,n,true);if(!p)return false;
+        if(!inArenaN(a,n))allMem1=false;
         const uintptr_t begin=reinterpret_cast<uintptr_t>(p);
         for(unsigned i=0;i<used;++i)if(begin<spans[i].end&&spans[i].begin<begin+n)return false;
         spans[used++]={begin,begin+n};return true;
@@ -90,6 +92,9 @@ void hle_ReverbHIChannel(Ctx& c) {
 #if defined(RL_NX_ORACLE)
     oracleProbe(0x8002759cu,c); // RL-NX: the HLE wrapper bypasses the generated entry probe.
 #endif
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): ensure any prior async reverb batch completed
+#endif
     if(nativeReverbOn()) {
         Batch b;
         if(b.init(c.r[4]) && b.channel(c.r[5],c.r[3],0)) {
@@ -102,6 +107,9 @@ void hle_ReverbHIChannel(Ctx& c) {
 void hle_ReverbHIBatch(Ctx& c) {
 #if defined(RL_NX_ORACLE)
     oracleProbe(0x80027aa8u,c); // RL-NX: validate the entire array replacement.
+#endif
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): join any prior async reverb batch before reading state
 #endif
     if(nativeReverbOn()) {
         Batch b;const u32 state=c.r[6],samples[3]={c.r[3],c.r[4],c.r[5]};
@@ -119,9 +127,37 @@ void hle_ReverbHIBatch(Ctx& c) {
                 c.f[1]=s2d(d2s(c.f[1]));c.ps1[1]=s2d(d2s(c.ps1[1]));
             }
             wr32(c.r[1]+4,c.lr); // RL-NX: Parent saves LR above its entry stack pointer.
-            // RL-NX (Stage113/124/158b): Keep all 3 reverb channels inline on Core 1; Stage 158 Core 2 offload
-            // stalled Core 1 for 3.8-10+ ms/f in caller_wait when worker (prio 0x2D) queued behind gx_bridge/render.
-#if defined(__aarch64__)
+            // RL-NX (Stage160): 3-channel 4-lane NEON processTriple on non-oracle console builds (single-pass L/R/S
+            // with low-GPR comb/allpass bank sub-passes). Keep bit-exact f64 processPair+process under RL_NX_ORACLE.
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
+            // RL-NX (Stage162): Fire-and-forget async Core 2 reverb when all spans are in MEM1.
+            // Sole caller f_80026EA4 returns immediately; DSP reads aux buffers on next 5ms list (joined in musyxDspMail).
+            bool asyncLaunched = false;
+            if (b.allMem1 && !g_oracleIo && !g_trace && !RT_WATCHING()) {
+                static nr::Channel s_asyncCh[3]; // plain static (zero .tbss growth)
+                s_asyncCh[0] = b.channels[0];
+                s_asyncCh[1] = b.channels[1];
+                s_asyncCh[2] = b.channels[2];
+                b.channels[2].initialComb = b.channels[2].comb[0].last;
+                b.channels[2].initialLowpass = nr::readFloat(b.channels[2].lowpass);
+                asyncLaunched = rlnxNativeCore2Async([](void*) {
+                    nr::processTriple(s_asyncCh[0], s_asyncCh[1], s_asyncCh[2]);
+                }, nullptr);
+            }
+            if (!asyncLaunched) {
+                // RL-NX (Stage166): When VM spans preclude fire-and-forget async, split channels synchronously across
+                // Core 2 (L+R pair) and Core 1 (S) while Core 1 joins (resident VM spans are safe through the join).
+                struct RevSplit166 { nr::Channel* ch; };
+                RevSplit166 sp{b.channels};
+                if (!rlnxNativeCore2(
+                        [](void* p) { auto* s = static_cast<RevSplit166*>(p); nr::processPair(s->ch[0], s->ch[1]); }, &sp,
+                        [](void* p) { auto* s = static_cast<RevSplit166*>(p); nr::process(s->ch[2]); }, &sp)) {
+                    nr::processTriple(b.channels[0], b.channels[1], b.channels[2]);
+                }
+            }
+#elif defined(__aarch64__) && !defined(RL_NX_ORACLE)
+            nr::processTriple(b.channels[0], b.channels[1], b.channels[2]);
+#elif defined(__aarch64__)
             nr::processPair(b.channels[0], b.channels[1]);
             nr::process(b.channels[2]);
 #else

@@ -101,10 +101,10 @@ void hle_SegmentBoundsHot(Ctx& c) {
 #endif
     if(enabled() && segmentBoundsQuick(c)) {
         if(g_oracleIo)logf("hot-oracle","7FC09B68 ran native");
-        else if(calls.fetch_add(1)==0)hotCollisionTotals("first native");
+        else { const u64 n = calls.load(std::memory_order_relaxed); calls.store(n + 1u, std::memory_order_relaxed); if (n == 0) hotCollisionTotals("first native"); } // RL-NX (Stage162)
         return;
     }
-    if(!g_oracleIo)fallbacks.fetch_add(1);
+    if(!g_oracleIo) fallbacks.store(fallbacks.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed); // RL-NX (Stage162)
     f_7FC09B68_orig(c);
 }
 #if defined(RL_NX_ORACLE)

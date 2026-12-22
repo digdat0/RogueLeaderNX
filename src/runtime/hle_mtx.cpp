@@ -28,9 +28,9 @@ namespace {
 std::atomic<bool> s_nativeMtx{true};
 
 #if defined(__SWITCH__)
-// Host pointer for n bytes at guest address a, or null when they are not one mapped host block.
-inline u8* rangePtr(u32 a, u32 n, bool write) {
-    if (inArena(a)) return arenaPtr(a);  // the arena's slack covers any n here
+// RL-NX (Stage164): Hoisted memBase() variant avoids repeated memBase() reloads across 3 operands.
+inline u8* rangePtrM(u8* M, u32 a, u32 n, bool write) {
+    if (inArena(a)) [[likely]] return arenaPtrM(M, a);  // the arena's slack covers any n here
     if (isVm(a)) {
         if (crossesPage(a, n)) return nullptr;
         u8* p = (write ? g_vmWrite : g_vmRead)[(a - kVmStart) >> 12];
@@ -39,6 +39,7 @@ inline u8* rangePtr(u32 a, u32 n, bool write) {
     if (a - kLockedCacheBase <= kLockedCacheLen - n) return lockedCachePtr() + (a - kLockedCacheBase);
     return nullptr;
 }
+inline u8* rangePtr(u32 a, u32 n, bool write) { return rangePtrM(memBase(), a, n, write); }
 inline float ldf(const u8* p, u32 i) { return bflt(ld32be(p + 4 * i)); }
 inline void stf(u8* p, u32 i, float v) { st32be(p + 4 * i, fbits(v)); }
 #endif
@@ -52,9 +53,10 @@ bool nativeMtxOn() { return s_nativeMtx.load(std::memory_order_relaxed); }
 void hle_PSMTXConcat(Ctx& c) {
 #if defined(__SWITCH__)
     if (s_nativeMtx.load(std::memory_order_relaxed)) {
-        const u8* pa = rangePtr(c.r[4], 48, false);
-        const u8* pb = rangePtr(c.r[5], 48, false);
-        u8* pab = rangePtr(c.r[3], 48, true);
+        u8* const M = memBase();
+        const u8* pa = rangePtrM(M, c.r[4], 48, false);
+        const u8* pb = rangePtrM(M, c.r[5], 48, false);
+        u8* pab = rangePtrM(M, c.r[3], 48, true);
         if (pa && pb && pab) [[likely]] {
 #if defined(__aarch64__)
             // RL-NX (Stage102): ARM64 NEON 3x4 matrix concat (~4x faster than scalar loop).
@@ -110,23 +112,21 @@ void hle_PSMTXConcat(Ctx& c) {
 void hle_PSMTXMultVec(Ctx& c) {
 #if defined(__SWITCH__)
     if (s_nativeMtx.load(std::memory_order_relaxed)) {
-        const u8* pm = rangePtr(c.r[4], 48, false);
-        const u8* pv = rangePtr(c.r[5], 12, false);
-        u8* pd = rangePtr(c.r[3], 12, true);
+        u8* const M = memBase();
+        const u8* pm = rangePtrM(M, c.r[4], 48, false);
+        const u8* pv = rangePtrM(M, c.r[5], 12, false);
+        u8* pd = rangePtrM(M, c.r[3], 12, true);
         if (pm && pv && pd) [[likely]] {
             const float v0 = ldf(pv, 0), v1 = ldf(pv, 1), v2 = ldf(pv, 2);
 #if defined(__aarch64__)
-            // RL-NX (Stage112): NEON 3x4 row loads + byte-swap replace 12 scalar ld32be calls.
+            // RL-NX (Stage112/160): Full NEON 3x4 row loads + vaddvq_f32 horizontal sum (eliminates 12 vgetq_lane_f32).
             const float32x4_t r0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 0)));
             const float32x4_t r1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 16)));
             const float32x4_t r2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 32)));
             const float32x4_t v = {v0, v1, v2, 1.0f};
-            const float32x4_t p0 = vmulq_f32(r0, v);
-            const float32x4_t p1 = vmulq_f32(r1, v);
-            const float32x4_t p2 = vmulq_f32(r2, v);
-            const float o0 = (vgetq_lane_f32(p0, 0) + vgetq_lane_f32(p0, 2)) + (vgetq_lane_f32(p0, 1) + vgetq_lane_f32(p0, 3));
-            const float o1 = (vgetq_lane_f32(p1, 0) + vgetq_lane_f32(p1, 2)) + (vgetq_lane_f32(p1, 1) + vgetq_lane_f32(p1, 3));
-            const float o2 = (vgetq_lane_f32(p2, 0) + vgetq_lane_f32(p2, 2)) + (vgetq_lane_f32(p2, 1) + vgetq_lane_f32(p2, 3));
+            const float o0 = vaddvq_f32(vmulq_f32(r0, v));
+            const float o1 = vaddvq_f32(vmulq_f32(r1, v));
+            const float o2 = vaddvq_f32(vmulq_f32(r2, v));
             stf(pd, 0, o0);
             stf(pd, 1, o1);
             stf(pd, 2, o2);
@@ -155,6 +155,27 @@ void hle_PSMTXInvRigid(Ctx& c) {
         u8* pd = rangePtr(dst, 48, true);
         const u8* ps = src == dst ? pd : rangePtr(src, 48, false);
         if (pd && ps) [[likely]] {
+#if defined(__aarch64__) && !defined(RL_NX_ORACLE)
+            // RL-NX (Stage160): Full NEON 3x4 rigid inverse (vrev32q_u8 + transpose + vaddvq_f32).
+            const float32x4_t r0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ps + 0)));
+            const float32x4_t r1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ps + 16)));
+            const float32x4_t r2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ps + 32)));
+            const float32x4_t r3 = vdupq_n_f32(0.0f);
+            const float32x4_t t0 = vtrn1q_f32(r0, r1);
+            const float32x4_t t1 = vtrn2q_f32(r0, r1);
+            const float32x4_t t2 = vtrn1q_f32(r2, r3);
+            const float32x4_t t3 = vtrn2q_f32(r2, r3);
+            float32x4_t c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+            float32x4_t c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+            float32x4_t c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+            const float32x4_t tv = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+            c0 = vsetq_lane_f32(-vaddvq_f32(vmulq_f32(c0, tv)), c0, 3);
+            c1 = vsetq_lane_f32(-vaddvq_f32(vmulq_f32(c1, tv)), c1, 3);
+            c2 = vsetq_lane_f32(-vaddvq_f32(vmulq_f32(c2, tv)), c2, 3);
+            vst1q_u8(pd + 0,  vrev32q_u8(vreinterpretq_u8_f32(c0)));
+            vst1q_u8(pd + 16, vrev32q_u8(vreinterpretq_u8_f32(c1)));
+            vst1q_u8(pd + 32, vrev32q_u8(vreinterpretq_u8_f32(c2)));
+#else
             u32 m[12];
             for (u32 i = 0; i < 12; i++) m[i] = ld32be(ps + 4 * i);
             std::swap(m[1], m[4]);
@@ -169,6 +190,7 @@ void hle_PSMTXInvRigid(Ctx& c) {
                 m[4 * i + 3] = fbits(-r);                 // fneg, stfs
             }
             for (u32 i = 0; i < 12; i++) st32be(pd + 4 * i, m[i]);
+#endif
             return;
         }
     }

@@ -389,5 +389,199 @@ inline void processPair(Channel& a, Channel& b) {
     for(auto& d:a.comb)finish(d); for(auto& d:a.allpass)finish(d);
     for(auto& d:b.comb)finish(d); for(auto& d:b.allpass)finish(d);
 }
+
+// RL-NX (Stage160): 3-channel 4-lane NEON float32x4_t reverb (lanes {L, R, S, 0}).
+// Processes each comb/allpass bank in its own 160-sample sub-pass over L1-resident arrays (only 3 delay
+// rings = 12 GPRs live per sub-pass, zero stack spills) and naturally supports per-channel coefficients.
+inline void processTriple(Channel& a, Channel& b, Channel& c) {
+    if ((a.preCursor != nullptr) != (b.preCursor != nullptr) ||
+        (a.preCursor != nullptr) != (c.preCursor != nullptr)) {
+        processPair(a, b);
+        process(c);
+        return;
+    }
+    // RL-NX (Stage161c): Populate initialComb/initialLowpass to match process() for finishContext().
+    a.initialComb = a.comb[0].last;
+    a.initialLowpass = readFloat(a.lowpass);
+    b.initialComb = b.comb[0].last;
+    b.initialLowpass = readFloat(b.lowpass);
+    c.initialComb = c.comb[0].last;
+    c.initialLowpass = readFloat(c.lowpass);
+    const bool hasPre = a.preCursor != nullptr;
+    uint32_t* __restrict sA = reinterpret_cast<uint32_t*>(a.samples);
+    uint32_t* __restrict sB = reinterpret_cast<uint32_t*>(b.samples);
+    uint32_t* __restrict sC = reinterpret_cast<uint32_t*>(c.samples);
+
+    float32x4_t drySamp[160];
+    float32x4_t srcSamp[160];
+    float32x4_t combSum[160];
+
+    // Step 1: Load + byte-swap + int32->float all 3 channels (4 samples/iter), apply optional predelay.
+    if (hasPre) {
+        uint8_t* const preA = a.preCursor;
+        uint8_t* const preB = b.preCursor;
+        uint8_t* const preC = c.preCursor;
+        for (unsigned i = 0; i < 160; i += 4) {
+            const float32x4_t fA = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sA + i)))));
+            const float32x4_t fB = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sB + i)))));
+            const float32x4_t fC = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sC + i)))));
+            float inA[4], inB[4], inC[4];
+            vst1q_f32(inA, fA); vst1q_f32(inB, fB); vst1q_f32(inC, fC);
+            for (unsigned k = 0; k < 4; ++k) {
+                drySamp[i + k] = float32x4_t{inA[k], inB[k], inC[k], 0.0f};
+                srcSamp[i + k] = float32x4_t{readFloat(preA), readFloat(preB), readFloat(preC), 0.0f};
+                writeFloat(preA, inA[k]);
+                writeFloat(preB, inB[k]);
+                writeFloat(preC, inC[k]);
+            }
+        }
+        store(a.preStore, a.preNext);
+        store(b.preStore, b.preNext);
+        store(c.preStore, c.preNext);
+    } else {
+        for (unsigned i = 0; i < 160; i += 4) {
+            const float32x4_t fA = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sA + i)))));
+            const float32x4_t fB = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sB + i)))));
+            const float32x4_t fC = vcvtq_f32_s32(vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(sC + i)))));
+            const float32x4_t fZ = vdupq_n_f32(0.0f);
+            // 4x4 transpose: {fA[k], fB[k], fC[k], 0} for k=0..3
+            const float32x4_t t0 = vtrn1q_f32(fA, fB);
+            const float32x4_t t1 = vtrn2q_f32(fA, fB);
+            const float32x4_t t2 = vtrn1q_f32(fC, fZ);
+            const float32x4_t t3 = vtrn2q_f32(fC, fZ);
+            const float32x4_t s0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+            const float32x4_t s1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+            const float32x4_t s2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+            const float32x4_t s3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+            drySamp[i + 0] = srcSamp[i + 0] = s0;
+            drySamp[i + 1] = srcSamp[i + 1] = s1;
+            drySamp[i + 2] = srcSamp[i + 2] = s2;
+            drySamp[i + 3] = srcSamp[i + 3] = s3;
+        }
+    }
+
+    auto stepD3 = [](uint32_t* __restrict rA, Word& iA, Word& oA, Word lA,
+                     uint32_t* __restrict rB, Word& iB, Word& oB, Word lB,
+                     uint32_t* __restrict rC, Word& iC, Word& oC, Word lC,
+                     float32x4_t& last, float32x4_t inp) __attribute__((always_inline)) -> float32x4_t {
+        rA[iA] = __builtin_bswap32(bits(vgetq_lane_f32(inp, 0)));
+        rB[iB] = __builtin_bswap32(bits(vgetq_lane_f32(inp, 1)));
+        rC[iC] = __builtin_bswap32(bits(vgetq_lane_f32(inp, 2)));
+        const float nA = fromBits(__builtin_bswap32(rA[oA]));
+        const float nB = fromBits(__builtin_bswap32(rB[oB]));
+        const float nC = fromBits(__builtin_bswap32(rC[oC]));
+        Word niA = iA + 1u, noA = oA + 1u; iA = (niA == lA) ? 0u : niA; oA = (noA == lA) ? 0u : noA;
+        Word niB = iB + 1u, noB = oB + 1u; iB = (niB == lB) ? 0u : niB; oB = (noB == lB) ? 0u : noB;
+        Word niC = iC + 1u, noC = oC + 1u; iC = (niC == lC) ? 0u : niC; oC = (noC == lC) ? 0u : noC;
+        last = float32x4_t{nA, nB, nC, 0.0f};
+        return last;
+    };
+
+    // Step 2: 3 comb banks, each in its own low-GPR-pressure sub-pass over L1 combSum[160].
+    for (unsigned bank = 0; bank < 3; ++bank) {
+        uint32_t* __restrict rA = reinterpret_cast<uint32_t*>(a.comb[bank].ring);
+        uint32_t* __restrict rB = reinterpret_cast<uint32_t*>(b.comb[bank].ring);
+        uint32_t* __restrict rC = reinterpret_cast<uint32_t*>(c.comb[bank].ring);
+        Word iA = a.comb[bank].in >> 2, oA = a.comb[bank].out >> 2; const Word lA = a.comb[bank].length >> 2;
+        Word iB = b.comb[bank].in >> 2, oB = b.comb[bank].out >> 2; const Word lB = b.comb[bank].length >> 2;
+        Word iC = c.comb[bank].in >> 2, oC = c.comb[bank].out >> 2; const Word lC = c.comb[bank].length >> 2;
+        float32x4_t last = {a.comb[bank].last, b.comb[bank].last, c.comb[bank].last, 0.0f};
+        const float32x4_t coeff = {a.coefficients[bank], b.coefficients[bank], c.coefficients[bank], 0.0f};
+        if (bank == 0) {
+            for (unsigned i = 0; i < 160; ++i) {
+                const float32x4_t inp = vfmaq_f32(srcSamp[i], coeff, last);
+                combSum[i] = stepD3(rA, iA, oA, lA, rB, iB, oB, lB, rC, iC, oC, lC, last, inp);
+            }
+        } else {
+            for (unsigned i = 0; i < 160; ++i) {
+                const float32x4_t inp = vfmaq_f32(srcSamp[i], coeff, last);
+                combSum[i] = vaddq_f32(combSum[i], stepD3(rA, iA, oA, lA, rB, iB, oB, lB, rC, iC, oC, lC, last, inp));
+            }
+        }
+        a.comb[bank].in = iA << 2; a.comb[bank].out = oA << 2; a.comb[bank].last = vgetq_lane_f32(last, 0);
+        b.comb[bank].in = iB << 2; b.comb[bank].out = oB << 2; b.comb[bank].last = vgetq_lane_f32(last, 1);
+        c.comb[bank].in = iC << 2; c.comb[bank].out = oC << 2; c.comb[bank].last = vgetq_lane_f32(last, 2);
+    }
+
+    // Step 3: Allpass banks 0 & 1 in-place on combSum[160], then lowpass, then allpass bank 2 + wet/dry mix + store.
+    const float32x4_t vColor = {a.color, b.color, c.color, 0.0f};
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        uint32_t* __restrict rA = reinterpret_cast<uint32_t*>(a.allpass[bank].ring);
+        uint32_t* __restrict rB = reinterpret_cast<uint32_t*>(b.allpass[bank].ring);
+        uint32_t* __restrict rC = reinterpret_cast<uint32_t*>(c.allpass[bank].ring);
+        Word iA = a.allpass[bank].in >> 2, oA = a.allpass[bank].out >> 2; const Word lA = a.allpass[bank].length >> 2;
+        Word iB = b.allpass[bank].in >> 2, oB = b.allpass[bank].out >> 2; const Word lB = b.allpass[bank].length >> 2;
+        Word iC = c.allpass[bank].in >> 2, oC = c.allpass[bank].out >> 2; const Word lC = c.allpass[bank].length >> 2;
+        float32x4_t last = {a.allpass[bank].last, b.allpass[bank].last, c.allpass[bank].last, 0.0f};
+        for (unsigned i = 0; i < 160; ++i) {
+            const float32x4_t old = last;
+            const float32x4_t inp = vfmaq_f32(combSum[i], vColor, old);
+            const float32x4_t res = vnegq_f32(vfmaq_f32(vnegq_f32(old), vColor, inp));
+            stepD3(rA, iA, oA, lA, rB, iB, oB, lB, rC, iC, oC, lC, last, inp);
+            combSum[i] = res;
+        }
+        a.allpass[bank].in = iA << 2; a.allpass[bank].out = oA << 2; a.allpass[bank].last = vgetq_lane_f32(last, 0);
+        b.allpass[bank].in = iB << 2; b.allpass[bank].out = oB << 2; b.allpass[bank].last = vgetq_lane_f32(last, 1);
+        c.allpass[bank].in = iC << 2; c.allpass[bank].out = oC << 2; c.allpass[bank].last = vgetq_lane_f32(last, 2);
+    }
+
+    // Bank 2 + lowpass + final wet/dry mix + 4-sample NEON transpose & BE int32 store.
+    {
+        uint32_t* __restrict rA = reinterpret_cast<uint32_t*>(a.allpass[2].ring);
+        uint32_t* __restrict rB = reinterpret_cast<uint32_t*>(b.allpass[2].ring);
+        uint32_t* __restrict rC = reinterpret_cast<uint32_t*>(c.allpass[2].ring);
+        Word iA = a.allpass[2].in >> 2, oA = a.allpass[2].out >> 2; const Word lA = a.allpass[2].length >> 2;
+        Word iB = b.allpass[2].in >> 2, oB = b.allpass[2].out >> 2; const Word lB = b.allpass[2].length >> 2;
+        Word iC = c.allpass[2].in >> 2, oC = c.allpass[2].out >> 2; const Word lC = c.allpass[2].length >> 2;
+        float32x4_t last = {a.allpass[2].last, b.allpass[2].last, c.allpass[2].last, 0.0f};
+        float32x4_t low = {readFloat(a.lowpass), readFloat(b.lowpass), readFloat(c.lowpass), 0.0f};
+        float32x4_t fin = {a.finalMix, b.finalMix, c.finalMix, 0.0f};
+        const float32x4_t vDamp  = {a.damping, b.damping, c.damping, 0.0f};
+        const float32x4_t vWet   = {a.wet, b.wet, c.wet, 0.0f};
+        const float32x4_t vDry   = {a.dry, b.dry, c.dry, 0.0f};
+        const float32x4_t vScale = {a.scale, b.scale, c.scale, 0.0f};
+        const uint32x4_t vNanVal = vdupq_n_u32(0x80000000u);
+
+        auto runFinal = [&](unsigned idx) __attribute__((always_inline)) -> float32x4_t {
+            low = vfmaq_f32(vmulq_f32(combSum[idx], vScale), vDamp, low);
+            const float32x4_t old = last;
+            const float32x4_t inp = vfmaq_f32(low, vColor, old);
+            const float32x4_t res = vnegq_f32(vfmaq_f32(vnegq_f32(old), vColor, inp));
+            stepD3(rA, iA, oA, lA, rB, iB, oB, lB, rC, iC, oC, lC, last, inp);
+            fin = vfmaq_f32(vmulq_f32(vDry, drySamp[idx]), vWet, res);
+            return fin;
+        };
+        for (unsigned i = 0; i < 160; i += 4) {
+            const float32x4_t o0 = runFinal(i + 0);
+            const float32x4_t o1 = runFinal(i + 1);
+            const float32x4_t o2 = runFinal(i + 2);
+            const float32x4_t o3 = runFinal(i + 3);
+            // 4x4 transpose back to {o0..o3} per channel A, B, C
+            const float32x4_t t0 = vtrn1q_f32(o0, o1);
+            const float32x4_t t1 = vtrn2q_f32(o0, o1);
+            const float32x4_t t2 = vtrn1q_f32(o2, o3);
+            const float32x4_t t3 = vtrn2q_f32(o2, o3);
+            const float32x4_t vOA = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+            const float32x4_t vOB = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+            const float32x4_t vOC = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+            const uint32x4_t uOA = vbslq_u32(vceqq_f32(vOA, vOA), vreinterpretq_u32_s32(vcvtq_s32_f32(vOA)), vNanVal);
+            const uint32x4_t uOB = vbslq_u32(vceqq_f32(vOB, vOB), vreinterpretq_u32_s32(vcvtq_s32_f32(vOB)), vNanVal);
+            const uint32x4_t uOC = vbslq_u32(vceqq_f32(vOC, vOC), vreinterpretq_u32_s32(vcvtq_s32_f32(vOC)), vNanVal);
+            vst1q_u8(reinterpret_cast<uint8_t*>(sA + i), vrev32q_u8(vreinterpretq_u8_u32(uOA)));
+            vst1q_u8(reinterpret_cast<uint8_t*>(sB + i), vrev32q_u8(vreinterpretq_u8_u32(uOB)));
+            vst1q_u8(reinterpret_cast<uint8_t*>(sC + i), vrev32q_u8(vreinterpretq_u8_u32(uOC)));
+        }
+        a.finalMix = vgetq_lane_f32(fin, 0); b.finalMix = vgetq_lane_f32(fin, 1); c.finalMix = vgetq_lane_f32(fin, 2);
+        a.allpass[2].in = iA << 2; a.allpass[2].out = oA << 2; a.allpass[2].last = vgetq_lane_f32(last, 0);
+        b.allpass[2].in = iB << 2; b.allpass[2].out = oB << 2; b.allpass[2].last = vgetq_lane_f32(last, 1);
+        c.allpass[2].in = iC << 2; c.allpass[2].out = oC << 2; c.allpass[2].last = vgetq_lane_f32(last, 2);
+        writeFloat(a.lowpass, vgetq_lane_f32(low, 0));
+        writeFloat(b.lowpass, vgetq_lane_f32(low, 1));
+        writeFloat(c.lowpass, vgetq_lane_f32(low, 2));
+    }
+    for (auto& d : a.comb) finish(d); for (auto& d : a.allpass) finish(d);
+    for (auto& d : b.comb) finish(d); for (auto& d : b.allpass) finish(d);
+    for (auto& d : c.comb) finish(d); for (auto& d : c.allpass) finish(d);
+}
 #endif
 } // namespace rt::native_reverb

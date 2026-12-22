@@ -507,6 +507,12 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   if (info.uniformSize > MaxUniformSize) {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
   }
+  // RL-NX (Stage164): Precompute uniformLayoutBits once per ShaderInfo (avoids 7 bitset conversions per draw).
+  info.uniformLayoutBits = (u64(info.uniformSize) << 32) | info.loadsTevReg.to_ulong() |
+                           (info.sampledColorChannels.to_ulong() << 4) | (info.sampledKColors.to_ulong() << 8) |
+                           (info.sampledTextures.to_ulong() << 12) | (u64(info.lightingEnabled) << 20) |
+                           (u64(info.usesFog) << 21) | (u64(info.mtxPool) << 22) |
+                           (u64(info.usesPTTexMtx.any()) << 23);
   return info;
 }
 
@@ -738,16 +744,20 @@ static void pool_index(u32* out, u32 frame, bool isPoolBlock = false) noexcept {
         ++s_poolAppendsLocal;
         s_poolAppendBytesLocal += bytes;
       }
-      s_poolAppends.store(s_poolAppendsLocal, std::memory_order_relaxed);
-      s_poolAppendBytes.store(s_poolAppendBytesLocal, std::memory_order_relaxed);
+      if ((s_poolAppendsLocal & 255u) == 0u) { // RL-NX (Stage162): batch counter atomics every 256 appends
+        s_poolAppends.store(s_poolAppendsLocal, std::memory_order_relaxed);
+        s_poolAppendBytes.store(s_poolAppendBytesLocal, std::memory_order_relaxed);
+      }
       s_poolStale = 0;
       s_poolBlockSynced = false;
     }
-    if (!isPoolBlock || !s_poolBlockSynced) {
+    if (out != nullptr && (!isPoolBlock || !s_poolBlockSynced)) {
       std::memcpy(out, s_poolWord.data(), kPoolIndexBytes);
       if (isPoolBlock) s_poolBlockSynced = true;
     }
-    s_poolTables.store(++s_poolTablesLocal, std::memory_order_relaxed);
+    if ((++s_poolTablesLocal & 255u) == 0u) { // RL-NX (Stage162): batch table counter atomic every 256 calls
+      s_poolTables.store(s_poolTablesLocal, std::memory_order_relaxed);
+    }
 }
 // RL-NX (Stage148): pool shaders keep the header, then the offset table, then the material, at the
 // same field offsets as the shader's Uniform struct.
@@ -1146,13 +1156,14 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
     uint8_t header[96]{};
     gfx::Range range{};
     bool pool=false; // RL-NX (Stage148): a prefix serves only its own layout.
+    bool headerSyncedToLast=false; // RL-NX (Stage164): skip 96B memcpy in mtxOnly when already synced.
   };
   static Prefix138 prefix;
   struct Tail138 {
     u32 frame=UINT32_MAX, donor=UINT32_MAX;
     size_t length=0;
     bool pool=false; // RL-NX (Stage148): a donor serves only its own layout.
-    uint8_t bytes[MaxUniformSize];
+    uint8_t bytes[1024]; // RL-NX (Stage164/166): keep tails[16] at 16 KB (L1D-resident); reverted 392B UniformKey bloat.
   };
   static Tail138 tails[16];
   static bool rejected = false;
@@ -1162,11 +1173,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
       last.mtxOnlyValid && last.frame == curFrame && last.donor != UINT32_MAX &&
       last.pool == info.mtxPool && last.length && last.length <= info.uniformSize) [[likely]] {
     const auto& gx = g_gxState;
-    const u64 layoutBits = (u64(info.uniformSize) << 32) | info.loadsTevReg.to_ulong() |
-                           (info.sampledColorChannels.to_ulong() << 4) | (info.sampledKColors.to_ulong() << 8) |
-                           (info.sampledTextures.to_ulong() << 12) | (u64(info.lightingEnabled) << 20) |
-                           (u64(info.usesFog) << 21) | (u64(info.mtxPool) << 22) |
-                           (u64(info.usesPTTexMtx.any()) << 23); // RL-NX (Stage156b)
+    const u64 layoutBits = info.uniformLayoutBits; // RL-NX (Stage164): precomputed
     const u64 fogGen = info.usesFog ? gx.fogGen : 0u;
     const u64 lightsGen = info.lightingEnabled ? gx.lightsGen : 0u;
     const u64 ptTexMtxGen = info.usesPTTexMtx.any() ? gx.ptTexMtxGen : 0u;
@@ -1181,7 +1188,9 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
       s136::add(s136::SplitCalls);
       s136::add(s136::TailHits);
       const auto& matrices = owner_matrices(gx, true);
-      if (pool) pool_index(poolBlock.index, curFrame, true);
+      // RL-NX (Stage162): Write directly into mapped GPU uniform memory via reserve_uniform(),
+      // eliminating indirect UniformFill callback + 128B poolBlock.index double-copy.
+      if (pool) pool_index(nullptr, curFrame, true);
       last.key.posMtxGen = gx.posMtxGen;
       last.key.texMtxGen = gx.texMtxGen;
       last.key.nrmMtxGen = gx.nrmMtxGen;
@@ -1210,22 +1219,25 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
         s136::add(s136::Avoided, last.length);
         return r;
       }
-      const auto emit = [](gfx::UniformWriter& writer, const void* ctx) noexcept {
-        const auto& data = *static_cast<const SplitCache*>(ctx);
-        writer.append(data.base, data.writeLength);
-      };
-      last.base = base;
-      last.writeLength = dynamic;
-      if (gfx::try_fill_uniform(dynamic, emit, &last, last.range)) [[likely]] {
+      if (uint8_t* dst = gfx::reserve_uniform(dynamic, last.range)) [[likely]] {
+        if (pool) {
+          std::memcpy(dst, poolBlock.header, header);
+          std::memcpy(dst + header, s_poolWord.data(), kPoolIndexBytes);
+        } else {
+          std::memcpy(dst, base, dynamic);
+        }
         s136::add(s136::MatrixWritten, pool ? kPoolIndexBytes : sizeof(matrices));
         s136::add(s136::Avoided, last.length - dynamic);
         materialOffset = last.donor;
         last.revision = matrixRevision;
+        if (prefix.frame != curFrame || prefix.pool != pool || !prefix.headerSyncedToLast) {
+          std::memcpy(prefix.header, base, header);
+          prefix.headerSyncedToLast = true;
+        }
         prefix.frame = curFrame;
         prefix.revision = matrixRevision;
         prefix.pool = pool;
         prefix.range = last.range;
-        std::memcpy(prefix.header, base, header);
         return last.range;
       }
     }
@@ -1237,13 +1249,12 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
   bool hasTexVals = false;
   if (useCache) {
     const auto& gx = g_gxState;
-    const u64 lTev = info.loadsTevReg.to_ulong();
-    const u64 sChan = info.sampledColorChannels.to_ulong();
-    const u64 sKCol = info.sampledKColors.to_ulong();
-    const u64 sTex = info.sampledTextures.to_ulong();
-    ukey.layoutBits = (u64(info.uniformSize) << 32) | (lTev) | (sChan << 4) | (sKCol << 8) | (sTex << 12) |
-                      (u64(info.lightingEnabled) << 20) | (u64(info.usesFog) << 21) |
-                      (u64(info.mtxPool) << 22) | (u64(info.usesPTTexMtx.any()) << 23); // RL-NX (Stage148/156b)
+    const u64 layoutBits = info.uniformLayoutBits; // RL-NX (Stage164): precomputed
+    ukey.layoutBits = layoutBits;
+    const u64 lTev = layoutBits & 0xFu;
+    const u64 sChan = (layoutBits >> 4) & 0xFu;
+    const u64 sKCol = (layoutBits >> 8) & 0xFu;
+    const u64 sTex = (layoutBits >> 12) & 0xFFu;
     ukey.projGen = gx.projGen;
     ukey.posMtxGen = gx.posMtxGen;
     ukey.texMtxGen = gx.texMtxGen;
@@ -1366,6 +1377,10 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
       u8* const base = pool ? reinterpret_cast<u8*>(&poolBlock) : reinterpret_cast<u8*>(&ownerBlock);
       const size_t dynamic = pool ? header + kPoolIndexBytes : dynamicFull;
       u8* const materialDst = base + dynamic;
+      const bool fast138 = s136::on(s136::Stage138) && s136::on(s136::Pack);
+      const bool detailOn = s136::on(s136::Detail);
+      auto& tail = tails[(ukey.layoutBits ^ (ukey.layoutBits >> 32) ^ ukey.lightsGen ^
+                          (ukey.scalarLen ? ukey.scalarWords[0] >> 16 : 0)) & 15];
       const bool same = last.frame == curFrame && last.length && last.key.sameMaterial(ukey);
       s136::add(s136::SplitCalls);
       if (!same) {
@@ -1380,10 +1395,10 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
         s136::add(s136::TailHits);
       }
       // RL-NX: Stage 146. Only a possible full hit needs the old header for comparison.
-      const bool fast138=s136::on(s136::Stage138) && s136::on(s136::Pack);
       const auto& matrices = owner_matrices(gx,same || fast138);
-      // RL-NX (Stage148/152): the offset table follows the revision just settled. Unchanged rows append nothing.
-      if (pool) pool_index(poolBlock.index, curFrame, true);
+      // RL-NX (Stage148/152/164): Only copy s_poolWord into poolBlock.index in Detail validation mode;
+      // normal path writes s_poolWord directly into mapped GPU uniform memory via reserve_uniform().
+      if (pool) pool_index(detailOn ? poolBlock.index : nullptr, curFrame, true);
       const bool compareHeader = same && last.range.size == last.length && last.revision == matrixRevision;
       alignas(16) uint8_t scratchHeader[header];
       auto* head = compareHeader ? scratchHeader : base;
@@ -1398,11 +1413,12 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
         last.range = {};
         if (compareHeader) std::memcpy(base,head,header);
         last.revision = matrixRevision;
+        prefix.headerSyncedToLast = false;
       }
 
       // Validate against the unchanged serializer in detail mode. Any difference
       // permanently returns this process to the original path before submission.
-      if (s136::on(s136::Detail)) {
+      if (detailOn) {
         alignas(16) static uint8_t reference[MaxUniformSize];
         gfx::UniformWriter writer(reference,sizeof(reference));
         fill_uniform(writer,info);
@@ -1422,17 +1438,12 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
           last.mtxOnlyValid = true; // RL-NX (Stage154)
           filled = true;
         }
-        const auto emit = [](gfx::UniformWriter& writer, const void* ctx) noexcept {
-          const auto& data = *static_cast<const SplitCache*>(ctx);
-          writer.append(data.base,data.writeLength);
-        };
         last.base = base;
         const size_t tailBytes=last.length-dynamic;
         // Indexing only selects a candidate. Exact byte equality is mandatory.
-        auto& tail=tails[(ukey.layoutBits ^ (ukey.layoutBits>>32) ^ ukey.lightsGen ^
-                        (ukey.scalarLen ? ukey.scalarWords[0]>>16 : 0)) & 15];
         if (fast138 && !filled && last.donor==UINT32_MAX && tail.frame==curFrame && tail.pool==pool &&
-            tail.length==last.length && !std::memcmp(tail.bytes,materialDst,tailBytes))
+            tail.length==last.length && tailBytes <= sizeof(tail.bytes) &&
+            !std::memcmp(tail.bytes,materialDst,tailBytes))
           last.donor=tail.donor;
         const bool reuse = s136::on(s136::Pack) && last.donor != UINT32_MAX && (same || fast138);
         if (fast138 && reuse && !filled && prefix.frame==curFrame && prefix.pool==pool && prefix.range.size>=dynamic &&
@@ -1442,38 +1453,52 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
           materialOffset=last.donor;
           last.pool = pool;         // RL-NX (Stage154)
           last.mtxOnlyValid = true; // RL-NX (Stage154)
+          prefix.headerSyncedToLast = true;
           filled=true;
           s136::note138(s136::Prefix,dynamic);
           s136::add(s136::Avoided,last.length);
         }
         last.writeLength = reuse ? dynamic : last.length;
-        if (!filled && gfx::try_fill_uniform(last.writeLength,emit,&last,last.range)) {
-          s136::add(s136::MatrixWritten,pool ? kPoolIndexBytes : sizeof(matrices));
-          if (reuse) {
-            materialOffset = last.donor;
-            s136::add(s136::Avoided,last.length-dynamic);
-          } else {
-            last.donor = last.range.offset;
-            if(fast138) {
-              tail.frame=curFrame;
-              tail.donor=last.donor;
-              tail.length=last.length;
-              tail.pool=pool;
-              std::memcpy(tail.bytes,materialDst,tailBytes);
+        // RL-NX (Stage164): Direct gfx::reserve_uniform() replaces indirect try_fill_uniform() + 128B double-copy.
+        if (!filled) {
+          if (uint8_t* dst = gfx::reserve_uniform(last.writeLength, last.range)) [[likely]] {
+            if (pool) {
+              std::memcpy(dst, poolBlock.header, header);
+              std::memcpy(dst + header, s_poolWord.data(), kPoolIndexBytes);
+              if (!reuse && tailBytes > 0) {
+                std::memcpy(dst + dynamic, materialDst, tailBytes);
+              }
+            } else {
+              std::memcpy(dst, base, last.writeLength);
             }
-            s136::add(s136::MaterialWritten,last.length-dynamic);
+            s136::add(s136::MatrixWritten,pool ? kPoolIndexBytes : sizeof(matrices));
+            if (reuse) {
+              materialOffset = last.donor;
+              s136::add(s136::Avoided,last.length-dynamic);
+            } else {
+              last.donor = last.range.offset;
+              if(fast138 && tailBytes <= sizeof(tail.bytes)) {
+                tail.frame=curFrame;
+                tail.donor=last.donor;
+                tail.length=last.length;
+                tail.pool=pool;
+                std::memcpy(tail.bytes,materialDst,tailBytes);
+              }
+              s136::add(s136::MaterialWritten,last.length-dynamic);
+            }
+            if(fast138) {
+              prefix.frame=curFrame;
+              prefix.revision=matrixRevision;
+              prefix.pool=pool;
+              prefix.range=last.range;
+              std::memcpy(prefix.header,head,header);
+              prefix.headerSyncedToLast = true;
+            }
+            range = last.range;
+            last.pool = pool;         // RL-NX (Stage154)
+            last.mtxOnlyValid = true; // RL-NX (Stage154)
+            filled = true;
           }
-          if(fast138) {
-            prefix.frame=curFrame;
-            prefix.revision=matrixRevision;
-            prefix.pool=pool;
-            prefix.range=last.range;
-            std::memcpy(prefix.header,head,header);
-          }
-          range = last.range;
-          last.pool = pool;         // RL-NX (Stage154)
-          last.mtxOnlyValid = true; // RL-NX (Stage154)
-          filled = true;
         }
       }
     }

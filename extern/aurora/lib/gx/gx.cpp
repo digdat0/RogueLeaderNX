@@ -1,4 +1,5 @@
 #include "gx.hpp"
+#include "command_processor.hpp" // RL-NX (Stage161c): fifo::flush_mtx_batch
 #include "prepared_state.hpp" // RL-NX: Stage69 exact FIFO-owned resource reuse.
 
 #include "pipeline.hpp"
@@ -311,6 +312,9 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
 }
 
 void set_render_viewport(const gfx::Viewport& viewport) noexcept {
+#ifdef __SWITCH__
+  fifo::flush_mtx_batch(); // RL-NX (Stage161c): flush open matrix batch before pushing SetViewport.
+#endif
   if (viewport.left != g_gxState.renderViewport.left || viewport.width != g_gxState.renderViewport.width ||
       viewport.height != g_gxState.renderViewport.height) {
     g_gxState.dirty |= DirtyUniform;
@@ -325,6 +329,9 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
 }
 
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
+#ifdef __SWITCH__
+  fifo::flush_mtx_batch(); // RL-NX (Stage161c): flush open matrix batch before pushing SetScissor.
+#endif
   g_gxState.renderScissor = scissor;
   gfx::set_scissor(scissor);
 }
@@ -574,7 +581,9 @@ WGPUSampler prepared_sampler(u32 slot, const gfx::TextureBind& tex) {
     const auto& sc = ways[w];
     if (sc.sampler != nullptr && sc.mode0 == tex.texObj.mode0 && sc.mode1 == tex.texObj.mode1 &&
         sc.flags == flags && sc.forced == forced && sc.configured == configured) [[likely]] {
-      return sc.sampler;
+      WGPUSampler res = sc.sampler;
+      if (w > 0) std::swap(ways[0], ways[w]); // RL-NX (Stage162): move-to-front so way 0 hits >95%.
+      return res;
     }
   }
   const PreparedSamplerKey key{tex.texObj.mode0, tex.texObj.mode1, flags, forced, configured};
@@ -599,6 +608,14 @@ struct FastBindMruEntry {
   GXBindGroups groups{};
 };
 constexpr size_t kFastBindSlots = 1024;
+// RL-NX (Stage166): Compact 16 B hot tag array (16 KB total, 4 tags/cache line) paired with cold sBindMru[1024].
+// Removes Stage 164/165 sSingleTexMru/sMultiTexMru/backfillL1 double-loop thrash while keeping probe footprint L1D-friendly.
+struct FastBindTag {
+  uint64_t keyHash = 0;
+  uint32_t touchedFrame = UINT32_MAX;
+  uint32_t directTexSetId = 0;
+};
+FastBindTag sBindTag[kFastBindSlots]{};
 FastBindMruEntry sBindMru[kFastBindSlots]{};
 void clear_prepared_resources() noexcept {
   // RL-NX: Frame-local keys cannot survive device/layout/texture teardown or retain old resources.
@@ -606,9 +623,10 @@ void clear_prepared_resources() noexcept {
   for (auto& ways : sLastSlotSampler) for (auto& sc : ways) sc = {};
   for (auto& n : sLastSlotSamplerNext) n = 0;
   sLastBind = {};
+  for (auto& t : sBindTag) { t.keyHash = 0; t.touchedFrame = UINT32_MAX; t.directTexSetId = 0; }
   for (auto& e : sBindMru) { e.touchedFrame = UINT32_MAX; e.cacheEpoch = 0; e.groups = {}; }
 }
-GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { // RL-NX (Stage155): dirtyMask fast path
+GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { // RL-NX (Stage155/166): single-pass hot-tag MRU
   ZoneScoped;
 
   const unsigned usedMask = static_cast<unsigned>((info.sampledTextures | info.sampledIndTextures).to_ulong());
@@ -617,16 +635,8 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
     return {};
   }
 
-  // RL-NX (Stage106/117/121/155): Collect active texture slots (reusing unchanged sLastBind slots when dirtyMask
-  // is a proper subset of usedMask), compute keyHash in the same pass, and probe sBindMru.
-  const bool prepared = true;
-  const bool recordStats = rlnxGxPreparedOn() != 0;
-  const uintptr_t emptyView = reinterpret_cast<uintptr_t>(sEmptyTextureView.Get());
-  const uintptr_t emptySampler = reinterpret_cast<uintptr_t>(sEmptySampler.Get());
   const uint32_t curFrame = gfx::current_frame();
-  const uint32_t curEpoch = gfx::bind_group_cache_epoch();
   const uint64_t curGen = texture::current_bind_generation();
-  const uintptr_t curLayout = reinterpret_cast<uintptr_t>(sTextureBindGroupLayout.Get());
 #ifdef AURORA_GFX_DEKO3D
   // RL-NX (Stage133): Direct Deko3D GxDraw bypasses wgpu::BindGroup creation, XXH3 hashing,
   // g_bindGroupCacheMutex, find_bind_group_raw, and RetainedPool<Group> completely.
@@ -634,10 +644,25 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
 #else
   const bool directTex = false;
 #endif
+  const bool recordStats = rlnxGxPreparedOn() != 0;
+#ifdef AURORA_GFX_DEKO3D
+  // RL-NX (Stage166): Instant sLastBind fast-return before loading emptyView/curEpoch/curLayout.
+  if (directTex && (dirtyMask & usedMask) == 0u &&
+      sLastBind.groups.directTexSetId != 0 && sLastBind.touchedFrame == curFrame &&
+      sLastBind.usedMask == usedMask && sLastBind.generation == curGen) [[likely]] {
+    if (recordStats) rlnx::gxprep::note(2);
+    return sLastBind.groups;
+  }
+#endif
+  const bool prepared = true;
+  const uintptr_t emptyView = reinterpret_cast<uintptr_t>(sEmptyTextureView.Get());
+  const uintptr_t emptySampler = reinterpret_cast<uintptr_t>(sEmptySampler.Get());
+  const uint32_t curEpoch = directTex ? 0u : gfx::bind_group_cache_epoch();
+  const uintptr_t curLayout = directTex ? 0u : reinterpret_cast<uintptr_t>(sTextureBindGroupLayout.Get());
   std::array<uintptr_t, MaxTextures> activeViews;
   std::array<uintptr_t, MaxTextures> activeSamplers;
-  // RL-NX (Stage125/131/133/155): Fast-path compare & partial slot reuse against sLastBind.
-  const bool lastHeaderValid =
+  // RL-NX (Stage125/131/133/155/166): Single-pass active-slot collection, sLastBind partial reuse, and keyHash.
+  const bool lastHeaderValid = (
 #ifdef AURORA_GFX_DEKO3D
       directTex
           ? (sLastBind.groups.directTexSetId != 0 && sLastBind.touchedFrame == curFrame &&
@@ -646,7 +671,7 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
 #endif
           (sLastBind.groups.textureBindGroup != 0 && sLastBind.usedMask == usedMask &&
            sLastBind.generation == curGen && sLastBind.layout == curLayout &&
-           (curFrame - sLastBind.touchedFrame) < 60u && sLastBind.cacheEpoch == curEpoch);
+           (curFrame - sLastBind.touchedFrame) < 60u && sLastBind.cacheEpoch == curEpoch));
   bool sameLast = lastHeaderValid;
   const unsigned refreshMask = lastHeaderValid ? (usedMask & static_cast<unsigned>(dirtyMask)) : usedMask;
   uint64_t keyHash = rlnx::gxprep::mix(curGen ^ (uint64_t(usedMask) << 48), curLayout);
@@ -690,14 +715,17 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
     }
     sLastBind.groups = groups;
   };
-  // RL-NX (Stage122/129/132/133): O(1) 2-probe direct-mapped cache of 1024 active-slot entries.
+  // RL-NX (Stage122/129/132/133/166): O(1) 2-probe hot-tag lookup (only touches cold sBindMru on tag match).
   const size_t baseSlot = (keyHash ^ (keyHash >> 10)) & (kFastBindSlots - 1);
   for (size_t probe = 0; probe < 2; ++probe) {
-    auto& fast = sBindMru[(baseSlot + probe) & (kFastBindSlots - 1)];
-    if (fast.keyHash == keyHash && fast.usedMask == usedMask && fast.generation == curGen && fast.layout == curLayout) {
+    const size_t idx = (baseSlot + probe) & (kFastBindSlots - 1);
+    const auto& tag = sBindTag[idx];
+    if (tag.keyHash != keyHash) continue;
 #ifdef AURORA_GFX_DEKO3D
-      if (directTex) {
-        if (fast.groups.directTexSetId != 0 && fast.touchedFrame == curFrame) {
+    if (directTex) {
+      if (tag.directTexSetId != 0 && tag.touchedFrame == curFrame) [[likely]] {
+        const auto& fast = sBindMru[idx];
+        if (fast.usedMask == usedMask && fast.generation == curGen) [[likely]] {
           bool match = true;
           for (unsigned cm = usedMask; cm != 0; cm &= cm - 1u) {
             const u32 i = static_cast<u32>(__builtin_ctz(cm));
@@ -705,40 +733,45 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
           }
           if (match) [[likely]] {
             if (recordStats) rlnx::gxprep::note(2);
-            updateLast(fast.groups);
-            return fast.groups;
+            const GXBindGroups g{.textureBindGroup = 0, .directTexSetId = tag.directTexSetId};
+            updateLast(g);
+            return g;
           }
         }
-        continue;
       }
+      continue;
+    }
 #endif
-      if (fast.groups.textureBindGroup != 0) {
-        bool match = true;
-        for (unsigned cm = usedMask; cm != 0; cm &= cm - 1u) {
-          const u32 i = static_cast<u32>(__builtin_ctz(cm));
-          if (fast.views[i] != activeViews[i] || fast.samplers[i] != activeSamplers[i]) { match = false; break; }
+    auto& fast = sBindMru[idx];
+    if (fast.usedMask == usedMask && fast.generation == curGen && fast.layout == curLayout && fast.groups.textureBindGroup != 0) {
+      bool match = true;
+      for (unsigned cm = usedMask; cm != 0; cm &= cm - 1u) {
+        const u32 i = static_cast<u32>(__builtin_ctz(cm));
+        if (fast.views[i] != activeViews[i] || fast.samplers[i] != activeSamplers[i]) { match = false; break; }
+      }
+      if (match) [[likely]] {
+        if ((curFrame - fast.touchedFrame) < 60u && fast.cacheEpoch == curEpoch) [[likely]] {
+          if (recordStats) rlnx::gxprep::note(2);
+          updateLast(fast.groups);
+          return fast.groups;
         }
-        if (match) [[likely]] {
-          if ((curFrame - fast.touchedFrame) < 60u && fast.cacheEpoch == curEpoch) [[likely]] {
-            if (recordStats) rlnx::gxprep::note(2);
-            updateLast(fast.groups);
-            return fast.groups;
-          }
-          if (gfx::touch_bind_group(fast.groups.textureBindGroup)) {
-            fast.touchedFrame = curFrame;
-            fast.cacheEpoch = curEpoch;
-            if (recordStats) rlnx::gxprep::note(2);
-            updateLast(fast.groups);
-            return fast.groups;
-          }
+        if (gfx::touch_bind_group(fast.groups.textureBindGroup)) {
+          fast.touchedFrame = curFrame;
+          fast.cacheEpoch = curEpoch;
+          sBindTag[idx].touchedFrame = curFrame;
+          if (recordStats) rlnx::gxprep::note(2);
+          updateLast(fast.groups);
+          return fast.groups;
         }
       }
     }
   }
   static u32 sBindEvictFlip = 0;
-  auto& fast = sBindMru[(baseSlot + ((sBindMru[baseSlot].touchedFrame != curFrame && directTex) ? 0u : ((sBindMru[baseSlot].groups.textureBindGroup == 0 && !directTex) ? 0u : (sBindEvictFlip++ & 1u)))) & (kFastBindSlots - 1)];
+  const size_t evictIdx = (baseSlot + ((sBindTag[baseSlot].touchedFrame != curFrame && directTex) ? 0u : ((sBindMru[baseSlot].groups.textureBindGroup == 0 && !directTex) ? 0u : (sBindEvictFlip++ & 1u)))) & (kFastBindSlots - 1);
+  auto& fast = sBindMru[evictIdx];
   auto storeMru = [&](const GXBindGroups& groups) {
     updateLast(groups);
+    sBindTag[evictIdx] = {keyHash, curFrame, groups.directTexSetId};
     fast.keyHash = keyHash;
     fast.generation = curGen;
     fast.layout = curLayout;

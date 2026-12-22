@@ -9,5 +9,8 @@ void rlnxNativeJobsSet(bool on);
 extern "C" bool rlnxNativeArray(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain);
 // RL-NX (Stage158): Run workerRun(workerCtx) on Core 2 while caller runs callerRun(callerCtx) on Core 1, then join.
 extern "C" bool rlnxNativeCore2(void(*workerRun)(void*),void* workerCtx,void(*callerRun)(void*),void* callerCtx);
+// RL-NX (Stage162): Fire-and-forget async Core 2 job (e.g. 37us reverb) with explicit join barrier.
+extern "C" bool rlnxNativeCore2Async(void(*workerRun)(void*),void* workerCtx);
+extern "C" void rlnxNativeCore2WaitAsync();
 RlNativeJobTotals rlnxNativeJobTotals();
 void rlnxNativeJobsShutdown();

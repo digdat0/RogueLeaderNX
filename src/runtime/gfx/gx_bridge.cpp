@@ -497,10 +497,11 @@ bool s_peLazy = false;  // a token without an interrupt was queued: drain before
 // in bigger pieces; it is at ~34 % busy, so that costs nothing.
 u64 s_wrLocal = 0;                       // game thread: bytes written, published or not
 u64 s_rdCached = 0;                      // RL-NX (Stage105): game-thread cached s_ringRd (avoids ldar per 32B burst)
-constexpr u64 kPublishBytes = 32u << 10;  // RL-NX (Stage105/113): 32 KiB fits Cortex-A57 L1D while batching fences
+constexpr u64 kPublishBytes = 64u << 10;  // RL-NX (Stage166): 64 KiB coalesces ringPublish wakeups (sync points still publish immediately)
 // RL-NX (9.57): GP thread records. A record's 4-byte header is the command length, or one of these: raw CP bytes
 // for gx_fifo.cpp's splitter (gxGpParse) with the length in the low bits, or "drop the partial command".
 constexpr u32 kRawBit = 0x40000000u;
+constexpr u32 kMem1SpanBit = 0x04000000u; // RL-NX (Stage160): Zero-copy MEM1 FIFO span record {offset, len}.
 constexpr u32 kMeshBit = 0x08000000u; // RL-NX: Stage75 opaque leased mesh pointer, never source bytes.
 constexpr u32 kDecodedBit = 0x10000000u; // RL-NX: Stage 67 sized snapshots.
 constexpr u32 kDlBit = 0x20000000u;  // a copied display list (gxGpParseDl)
@@ -746,6 +747,12 @@ extern "C" u64 rlnxBridgeAppendRaw(const u8* p, u32 n) {
     gpChunkSink(p, n);
     return s_wrLocal;
 }
+// RL-NX (Stage160): Zero-copy MEM1 FIFO span push — avoids copying large halted chunks from MEM1 to s_ring.
+extern "C" u64 rlnxBridgeAppendMem1Span(u32 offset, u32 len) {
+    const u32 meta[2] = {offset, len};
+    ringPush(reinterpret_cast<const u8*>(meta), 8u, kMem1SpanBit);
+    return s_wrLocal;
+}
 // RL-NX (9.57/Stage125): a display list the walker copied, prefixed with its 4-byte guest MEM1 offset for s_dlMaxCache.
 void gpDlSink(const u8* p, u32 n) {
     const u32 dlOff = (p >= g_ram && p < g_ram + kGuestRamSize) ? u32(p - g_ram) : ~0u;
@@ -770,8 +777,8 @@ void* workerMain(void*) {
         s_workerStage.store(r == w ? 1 : 3, std::memory_order_relaxed);
         if (r == w) {
 #ifdef __SWITCH__
-            // RL-NX (Stage134): Bounded ~40 us spin (19.2 MHz) then lock-free UEvent sleep (zero s_ringMx contention).
-            const u64 spinDeadline = armGetSystemTick() + 768ull;
+            // RL-NX (Stage166): Bounded ~100 us spin (1920 ticks @ 19.2 MHz) reduces signalWorkUEvent traps on Core 1.
+            const u64 spinDeadline = armGetSystemTick() + 1920ull;
             while (r == w && armGetSystemTick() < spinDeadline) {
                 for (int i = 0; i < 32; ++i) cpuRelax();
                 w = s_ringWr.load(std::memory_order_acquire);
@@ -826,6 +833,11 @@ void* workerMain(void*) {
             } else if(len&kMeshBit){ // RL-NX: Stage75 whole mesh boundary.
                 len&=~kMeshBit;rlnx::gxmesh::Mesh* mesh;memcpy(&mesh,s_ring+pos+4,sizeof(mesh));
                 gxGpMesh(mesh);mesh->release();
+            } else if (len & kMem1SpanBit) { // RL-NX (Stage160): Zero-copy MEM1 FIFO span.
+                len &= ~kMem1SpanBit;
+                u32 meta[2];
+                memcpy(meta, s_ring + pos + 4, 8);
+                gxGpParse(g_ram + meta[0], meta[1]);
             } else if (len & kDecodedBit) { // RL-NX: Stage 67 no second command sizing.
                 len &= ~kDecodedBit;
                 gxGpDecoded(s_ring+pos+4,len);

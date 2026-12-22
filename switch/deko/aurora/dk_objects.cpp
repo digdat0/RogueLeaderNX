@@ -80,33 +80,48 @@ template <class T> T* find(ShadowMap<T>& map, const void* h) {
     auto it = map.find(h);
     return it == map.end() ? nullptr : it->second;
 }
-// RL-NX (Stage101/Stage117/Stage118/Stage127/128): Lock-free 4096-entry TLS direct-mapped lookup for live refs.
-// Positive hits check ep.erase only (never invalidated by concurrent inserts); negative hits check ep.insert.
+// RL-NX (Stage101/127/166): 512x2-way (1024-entry) heap-allocated TLS lookup for live refs eliminates the
+// 27.7k-sample g_mutex contention storm with zero .tbss array growth (nextWay lives in the heap Cache struct).
 template <class T> T* find_live(ShadowMap<T>& map, const EpochPair& ep, const void* h) {
     if (!h) return nullptr;
-    struct Slot { const void* h = nullptr; T* ptr = nullptr; uint64_t epoch = 0; };
-    thread_local std::unique_ptr<Slot[]> cache;
-    if (!cache) [[unlikely]] cache = std::make_unique<Slot[]>(4096);
+    struct Slot { const void* h = nullptr; T* ptr = nullptr; };
+    struct Set { Slot way[2]; };
+    constexpr size_t kSets = 512u;
+    struct Cache { Set sets[kSets]{}; uint8_t nextWay[kSets]{}; };
+    thread_local std::unique_ptr<Cache> cache;
+    thread_local uint64_t cachedEraseEp = 0;
     const uint64_t eraseEp = ep.erase.load(std::memory_order_acquire);
+    if (!cache) [[unlikely]] {
+        cache = std::make_unique<Cache>();
+        cachedEraseEp = eraseEp;
+    } else if (cachedEraseEp != eraseEp) [[unlikely]] {
+        std::memset(cache->sets, 0, sizeof(cache->sets));
+        cachedEraseEp = eraseEp;
+    }
     const uintptr_t bits = reinterpret_cast<uintptr_t>(h);
-    const size_t idx = ((bits >> 5) ^ (bits >> 15)) & 4095u;
-    Slot& s = cache[idx];
-    if (s.h == h) [[likely]] {
-        if (s.ptr != nullptr) {
-            if (s.epoch == eraseEp) [[likely]] return s.ptr;
-        } else {
-            if (s.epoch == ep.insert.load(std::memory_order_acquire)) [[likely]] return nullptr;
-        }
+    const size_t idx = ((bits >> 5) ^ (bits >> 14)) & (kSets - 1u);
+    Set& set = cache->sets[idx];
+    if (set.way[0].h == h) [[likely]] {
+        cache->nextWay[idx] = 1u;
+        return set.way[0].ptr;
+    }
+    if (set.way[1].h == h) [[likely]] {
+        cache->nextWay[idx] = 0u;
+        return set.way[1].ptr;
     }
     T* ptr = nullptr;
-    uint64_t epNow = 0;
+    uint64_t epAfter = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = map.find(h);
         if (it != map.end()) ptr = it->second;
-        epNow = (ptr != nullptr) ? ep.erase.load(std::memory_order_relaxed) : ep.insert.load(std::memory_order_relaxed);
+        epAfter = ep.erase.load(std::memory_order_relaxed);
     }
-    s.h = h; s.ptr = ptr; s.epoch = epNow;
+    if (ptr != nullptr && epAfter == cachedEraseEp) {
+        const uint8_t victim = (set.way[0].h == nullptr) ? 0u : ((set.way[1].h == nullptr) ? 1u : cache->nextWay[idx]);
+        set.way[victim] = {h, ptr};
+        cache->nextWay[idx] = static_cast<uint8_t>(victim ^ 1u);
+    }
     return ptr;
 }
 
@@ -415,7 +430,7 @@ View* find_view(WGPUTextureView v) { return find_live(g_views, g_viewEpoch, v); 
 Samp* find_sampler(WGPUSampler s) { return find_live(g_samplers, g_sampEpoch, s); } // RL-NX (Stage101)
 
 // The view's image descriptor slot, written on first use; the empty texture's slot if it has none.
-uint32_t view_slot(View* v) {
+uint32_t view_slot_slow(View* v) {
     if (!v || !v->tex || !v->tex->valid) return swdk::kEmptyImage;
     if (v->slot == 0) {
         const uint32_t slot = swdk::image_slot_alloc();
@@ -443,6 +458,81 @@ DkResHandle texture_handle(View* v, Samp* s) {
         }
     }
     return dkMakeTextureHandle(image, sampler);
+}
+
+// RL-NX (Stage164): Render-worker-only 5 KB L1D-resident cross-frame handle cache (4 KB view + 1 KB sampler).
+// Bypasses find_live<View>, View* deref, Tex* deref, find_live<Samp>, and g_mutex on Core 2 DirectTexSet draws.
+// Zero-UAF invariant: a View's slot is immutable while alive and drop() bumps g_viewEpoch.erase before destroy().
+DkResHandle fast_texture_handle(WGPUTextureView v, WGPUSampler s) {
+    uint32_t imgSlot = swdk::kEmptyImage;
+    if (v != nullptr) [[likely]] {
+        struct ImgEntry { WGPUTextureView h; uint32_t slot; uint32_t pad; };
+        // RL-NX (Stage166): 256x2-way (512 entries, 8 KB) avoids capacity misses on >256-view Hoth frames.
+        static ImgEntry s_imgCache[256][2]{};
+        static uint8_t s_imgNext[256]{};
+        static uint64_t s_imgEraseEp = 0;
+        const uint64_t ep = g_viewEpoch.erase.load(std::memory_order_acquire);
+        if (ep != s_imgEraseEp) [[unlikely]] {
+            std::memset(s_imgCache, 0, sizeof(s_imgCache));
+            s_imgEraseEp = ep;
+        }
+        const uintptr_t bits = reinterpret_cast<uintptr_t>(v);
+        const size_t setIdx = ((bits >> 5) ^ (bits >> 14)) & 255u;
+        auto& set = s_imgCache[setIdx];
+        if (set[0].h == v) [[likely]] {
+            imgSlot = set[0].slot;
+            s_imgNext[setIdx] = 1u;
+        } else if (set[1].h == v) [[likely]] {
+            imgSlot = set[1].slot;
+            s_imgNext[setIdx] = 0u;
+        } else {
+            imgSlot = view_slot(find_view(v));
+            if (imgSlot != swdk::kEmptyImage) [[likely]] {
+                const uint8_t victim = (set[0].h == nullptr) ? 0u : ((set[1].h == nullptr) ? 1u : s_imgNext[setIdx]);
+                set[victim].h = v;
+                set[victim].slot = imgSlot;
+                s_imgNext[setIdx] = static_cast<uint8_t>(victim ^ 1u);
+            }
+        }
+    }
+    uint32_t smpSlot = uint32_t(swdk::kSamplerNearestClamp);
+    if (s != nullptr) [[likely]] {
+        struct SmpEntry { WGPUSampler h; uint32_t slot; uint32_t pad; };
+        static SmpEntry s_smpCache[64]{};
+        static uint64_t s_smpEraseEp = 0;
+        static uint64_t s_smpEvictEp = UINT64_MAX;
+        const uint64_t eraseEp = g_sampEpoch.erase.load(std::memory_order_acquire);
+        const uint64_t evictEp = swdk::sampler_eviction_epoch();
+        if (eraseEp != s_smpEraseEp || evictEp != s_smpEvictEp) [[unlikely]] {
+            std::memset(s_smpCache, 0, sizeof(s_smpCache));
+            s_smpEraseEp = eraseEp;
+            s_smpEvictEp = evictEp;
+        }
+        const uintptr_t bits = reinterpret_cast<uintptr_t>(s);
+        const size_t idx = ((bits >> 5) ^ (bits >> 11)) & 63u;
+        auto& e = s_smpCache[idx];
+        if (e.h == s) [[likely]] {
+            smpSlot = e.slot;
+        } else {
+            if (Samp* sp = find_sampler(s)) {
+                if (sp->cachedSlot != UINT32_MAX && sp->cachedEpoch == evictEp) [[likely]] {
+                    smpSlot = sp->cachedSlot;
+                } else {
+                    smpSlot = swdk::sampler_slot(sp->sampler, sp->key);
+                    const uint64_t newEvictEp = swdk::sampler_eviction_epoch();
+                    sp->cachedSlot = smpSlot;
+                    sp->cachedEpoch = newEvictEp;
+                    if (newEvictEp != evictEp) {
+                        std::memset(s_smpCache, 0, sizeof(s_smpCache));
+                        s_smpEvictEp = newEvictEp;
+                    }
+                }
+                e.h = s;
+                e.slot = smpSlot;
+            }
+        }
+    }
+    return dkMakeTextureHandle(imgSlot, smpSlot);
 }
 
 // Render worker, each frame: returns the descriptor slots of views released on other threads.

@@ -253,10 +253,17 @@ constexpr u32 kLagCap = 512;
 LagEntry s_lag[kLagCap];
 u32 s_lagHead = 0, s_lagCount = 0;  // a ring of pending chunks, oldest at s_lagHead
 u32 s_cpRpVis = 0;                  // the read pointer the game sees while chunks are pending
+// RL-NX (Stage160/161): Exact 16-entry ring of in-flight zero-copy MEM1 spans [start, end).
+// Eliminates Stage 160 false-positive dr_cpread drains (0.317-0.701 ms/f on Hoth) when rpVis == s_cpRp.
+struct Mem1Span161 { u64 pos; u32 start; u32 end; };
+constexpr u32 kMem1SpanCap = 32;
+Mem1Span161 s_mem1Spans[kMem1SpanCap];
+u32 s_mem1SpanHead = 0, s_mem1SpanCount = 0;
 bool cpLagActive() { return s_cpLag && s_gpAsync && s_gpRaw && s_gpWritePos && s_gpReadPos; }
 void cpLagClear() {
     s_lagHead = s_lagCount = 0;
     s_cpRpVis = s_cpRp;
+    s_mem1SpanHead = s_mem1SpanCount = 0; // RL-NX (Stage161)
 }
 // the chunk just handed over ends at the current write position, with the read pointer at rp
 inline void cpLagPushPos(u32 rp, u64 pos) {
@@ -274,6 +281,12 @@ inline void cpLagPushPos(u32 rp, u64 pos) {
 }
 void cpLagPush(u32 rp) { cpLagPushPos(rp, s_gpWritePos()); }
 // the read pointer the game may see now
+inline void mem1SpanPrune(u64 done) noexcept {
+    while (s_mem1SpanCount && s_mem1Spans[s_mem1SpanHead].pos <= done) {
+        s_mem1SpanHead = (s_mem1SpanHead + 1u) & (kMem1SpanCap - 1u);
+        s_mem1SpanCount--;
+    }
+}
 u32 cpLagRp() {
     const u64 done = s_gpReadPos();
     while (s_lagCount && s_lag[s_lagHead].pos <= done) {
@@ -282,7 +295,42 @@ u32 cpLagRp() {
         s_lagCount--;
     }
     if (!s_lagCount) s_cpRpVis = s_cpRp;
+    if (s_mem1SpanCount) mem1SpanPrune(done); // RL-NX (Stage161)
     return s_cpRpVis;
+}
+// RL-NX (Stage160/161): Zero-copy MEM1 span push + exact interval overlap guard before writing [wp, wp+len) in MEM1.
+extern "C" u64 rlnxBridgeAppendMem1Span(u32 offset, u32 len);
+inline void mem1SpanPush(u64 pos, u32 start, u32 end) noexcept {
+    if (s_mem1SpanCount == kMem1SpanCap) {
+        if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+        if (s_mem1SpanCount == kMem1SpanCap) {
+            if (s_gpDrainBridge) s_gpDrainBridge();
+            s_mem1SpanHead = s_mem1SpanCount = 0;
+        }
+    }
+    s_mem1Spans[(s_mem1SpanHead + s_mem1SpanCount) & (kMem1SpanCap - 1u)] = {pos, start, end};
+    s_mem1SpanCount++;
+}
+inline void mem1SpanDrain() noexcept { // RL-NX (Stage161b): drain in-flight MEM1 spans before FIFO teardown/reset.
+    if (!s_mem1SpanCount) [[likely]] return;
+    if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+    if (!s_mem1SpanCount) [[likely]] return;
+    if (s_gpDrainBridge) s_gpDrainBridge();
+    s_mem1SpanHead = s_mem1SpanCount = 0;
+}
+inline void mem1SpanGuard(u32 wp, u32 len) noexcept {
+    if (!s_mem1SpanCount) [[likely]] return;
+    if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+    if (!s_mem1SpanCount) [[likely]] return;
+    const u32 wEnd = wp + len;
+    for (u32 i = 0; i < s_mem1SpanCount; ++i) {
+        const auto& sp = s_mem1Spans[(s_mem1SpanHead + i) & (kMem1SpanCap - 1u)];
+        if (wp < sp.end && wEnd > sp.start) [[unlikely]] {
+            if (s_gpDrainBridge) s_gpDrainBridge();
+            s_mem1SpanHead = s_mem1SpanCount = 0;
+            return;
+        }
+    }
 }
 GxChunkSink s_chunkSink = nullptr;
 GxDecodedSink s_decodedSink = nullptr; // RL-NX: Stage 67 producer-sized snapshots.
@@ -1020,13 +1068,27 @@ struct GpFastWin {
 GpFastWin s_gpFast{};
 __attribute__((always_inline)) inline void gpFastInvalidate() noexcept { s_gpFast.remain = 0; }
 inline void gpFastTryArm(u32 wp) noexcept {
-    // RL-NX (Stage159): Arm GpFastWin even when CR_OVFINT/CR_UNFINT are enabled by clamping `remain`
-    // so cpDistance() cannot cross s_cpHi, s_cpLo, or wrap past s_cpRp inside the linear window.
+    // RL-NX (Stage159/160): Arm GpFastWin even when CR_OVFINT/CR_UNFINT are enabled or a zero-copy MEM1 span
+    // is in flight by clamping `remain` so we cannot cross s_cpHi, s_cpLo, s_cpRp, or in-flight s_cpRpVis.
     if ((s_cpCr & CR_LINK) &&
         s_piEnd > s_piBase && s_cpEnd == s_piEnd && s_cpBase == s_piBase &&
         s_cpWp == wp && wp >= s_piBase && wp < s_piEnd && s_piEnd <= kGuestRamSize &&
         (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp))) {
         u32 maxRem = s_piEnd - wp; // stops strictly before wrap (s_piEnd + 32)
+        if (s_mem1SpanCount) {
+            if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+            for (u32 i = 0; i < s_mem1SpanCount; ++i) {
+                const auto& sp = s_mem1Spans[(s_mem1SpanHead + i) & (kMem1SpanCap - 1u)];
+                if (wp >= sp.start && wp < sp.end) {
+                    s_gpFast.remain = 0;
+                    return;
+                }
+                if (sp.start > wp) {
+                    const u32 toSp = (sp.start - wp) & ~31u;
+                    if (toSp < maxRem) maxRem = toSp;
+                }
+            }
+        }
         if (s_cpCr & (CR_OVFINT | CR_UNFINT)) {
             if (s_cpRp > wp) {
                 const u32 toRp = (s_cpRp - wp) & ~31u;
@@ -1084,12 +1146,19 @@ void cpRun() {
             s_cpRp = s_cpWp;
             break;
         }
+        const u32 oldRp = s_cpRp; // RL-NX (Stage160)
         s_cpRp += n;
         if (s_cpRp >= s_cpEnd + 32) s_cpRp = s_cpBase;
-        // RL-NX (9.57): with the GP thread on, the walker hands the worker the commands (gxGpParse runs them); the
-        // read pointer has moved already, as it has for parseChunk.
+        // RL-NX (9.57/Stage160): with the GP thread on, hand large MEM1 chunks zero-copy via kMem1SpanBit.
         if (s_gpAsync) {
             if (s_gpRaw) {
+#if defined(__SWITCH__)
+                if (src == g_ram + oldRp && n >= 256u && cpLagActive()) {
+                    const u64 pos = rlnxBridgeAppendMem1Span(oldRp, n);
+                    cpLagPushPos(s_cpRp, pos);
+                    mem1SpanPush(pos, oldRp, oldRp + n); // RL-NX (Stage161)
+                } else
+#endif
                 pushRawLocal(src, n, s_cpRp);  // RL-NX (Stage102/109): direct raw FIFO push
             } else gpWalk(src, n);
             continue;
@@ -1314,6 +1383,7 @@ inline void b149(B149 k) { s_b149[k].store(s_b149[k].load(std::memory_order_rela
 void burst32(const u8* src32) {
     gpFastInvalidate(); // RL-NX (Stage152)
     const u32 wp = s_piWp & 0x03FFFFE0;
+    mem1SpanGuard(wp, 32u); // RL-NX (Stage160)
 #if defined(__SWITCH__)
     u8* dst = (wp + 32u <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, 32);
 #else
@@ -1388,6 +1458,7 @@ void burst() { burst32(s_gp); }
 inline bool haltedBurst(u32 wp) {
     if ((s_cpCr & CR_LINK) && s_piEnd && wp + 32u <= kGuestRamSize &&
         (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp))) [[likely]] {
+        mem1SpanGuard(wp, 32u); // RL-NX (Stage160)
         u32 nwp = wp + 32u;
         u32 wrap = s_piWp & 0x20000000u;
         if (nwp >= s_piEnd + 32u) {
@@ -1423,15 +1494,18 @@ u8* gxPacketSpace(u8* scratch, u32 bytes) {
         s_gpAsync && s_gpRaw && s_chunkSink && s_piEnd && s_cpEnd==s_piEnd &&
         s_cpBase==s_piBase && s_cpEnd>s_cpBase) {
         const u32 wp=s_piWp & 0x03FFFFE0u, prefix=gpLen();
-        auto* cur=g_rlnxRawFast.cur;
-        if (prefix<32 && cur && g_rlnxRawFast.limit>=cur && size_t(g_rlnxRawFast.limit-cur)>=bytes+prefix &&
-            s_cpRp==wp && s_cpWp==wp && wp>=s_piBase &&
+        if (prefix<32 && s_cpRp==wp && s_cpWp==wp && wp>=s_piBase &&
             wp+bytes+prefix<=s_piEnd && wp+bytes+prefix<=kGuestRamSize &&
             (!(s_cpCr & CR_BP) || (s136::on(s136::Stage138) && !s_bpHit &&
               (s_cpBp<wp || s_cpBp>=wp+bytes+prefix)))) {
-            if (s_cpCr & CR_BP) s136::note138(s136::BpSpace);
-            if (prefix) memcpy(cur,s_gp,prefix);
-            return cur+prefix;
+            // RL-NX (Stage161c): Guard MEM1 span BEFORE loading g_rlnxRawFast.cur (drain nulls cur).
+            mem1SpanGuard(wp, (prefix + bytes + 31u) & ~31u);
+            auto* cur=g_rlnxRawFast.cur;
+            if (cur && g_rlnxRawFast.limit>=cur && size_t(g_rlnxRawFast.limit-cur)>=bytes+prefix) {
+                if (s_cpCr & CR_BP) s136::note138(s136::BpSpace);
+                if (prefix) memcpy(cur,s_gp,prefix);
+                return cur+prefix;
+            }
         }
     }
 #endif
@@ -1451,9 +1525,9 @@ void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
         if (!g_oracleIo && bytes>=32 && bytes<=16384 && prefix<32 &&
             s_piEnd>s_piBase && wp>=s_piBase && wp+run<=s_piEnd && wp+run<=kGuestRamSize &&
             (!linked || (s_cpBase==s_piBase && s_cpEnd==s_piEnd && s_cpWp==wp &&
-             !(s_cpCr & (CR_OVFINT|CR_UNFINT)) &&
              (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp==s_cpBp)))) &&
             s136::on(s136::Stage138) && s136::on(s136::Pack)) {
+            mem1SpanGuard(wp, run); // RL-NX (Stage160)
             u8* dst = g_ram+wp;
             if (prefix) {
                 copySmall32(dst,s_gp,prefix);
@@ -1466,7 +1540,11 @@ void gxPacketFinish(u8* packet, u8* scratch, u32 bytes) {
             if (tail) copySmall32(s_gp,packet+run-prefix,tail);
             gpSetLen(tail);
             s_piWp = (s_piWp & 0x20000000u) | (wp+run);
-            if (linked) s_cpWp = wp+run;
+            if (linked) {
+                s_cpWp = wp+run;
+                if (s_cpCr & (CR_OVFINT|CR_UNFINT)) cpUpdateIrq(); // RL-NX (Stage160)
+                gpFastTryArm(wp+run); // RL-NX (Stage160): keep GpFastWin armed after packet commit
+            }
             s_stats.bytes += run;
             s136::add(s136::FifoBytes,bytes);
             s136::note138(linked ? s136::Halted : s136::Unlinked,run);
@@ -1500,13 +1578,14 @@ u8* gxCommitSpace(u8* scratch, u32 bytes, bool& haltedDirect) {
     const bool linked = (s_cpCr & CR_LINK) != 0;
     const u32 wp = s_piWp & 0x03FFFFE0u;
     const u32 prefix = gpLen();
-    if (!g_oracleIo && bytes >= 32u && bytes <= 16384u && prefix < 32u &&
+    // RL-NX (Stage166): Allow up to 128 KiB direct-to-MEM1 commits so continueTiles141 batches (up to ~78 KiB) skip double-copy.
+    if (!g_oracleIo && bytes >= 32u && bytes <= 131072u && prefix < 32u &&
         s_piEnd > s_piBase && wp >= s_piBase && wp + prefix + bytes <= s_piEnd &&
         wp + prefix + bytes <= kGuestRamSize &&
         (!linked || (s_cpBase == s_piBase && s_cpEnd == s_piEnd && s_cpWp == wp &&
-         !(s_cpCr & (CR_OVFINT | CR_UNFINT)) &&
          (!(s_cpCr & CR_READ) || (s_bpHit && (s_cpCr & CR_BP) && s_cpRp == s_cpBp)))) &&
         s136::on(s136::Stage138) && s136::on(s136::Pack)) {
+        mem1SpanGuard(wp, (prefix + bytes + 31u) & ~31u); // RL-NX (Stage160)
         if (prefix) copySmall32(g_ram + wp, s_gp, prefix);
         haltedDirect = true;
         return g_ram + wp + prefix;
@@ -1527,7 +1606,11 @@ void gxCommitFinish(u8* packet, u8* scratch, u32 bytes, bool haltedDirect) {
         if (tail) copySmall32(s_gp, g_ram + wp + run, tail);
         gpSetLen(tail);
         s_piWp = (s_piWp & 0x20000000u) | (wp + run);
-        if (linked) s_cpWp = wp + run;
+        if (linked) {
+            s_cpWp = wp + run;
+            if (s_cpCr & (CR_OVFINT | CR_UNFINT)) cpUpdateIrq(); // RL-NX (Stage160)
+            gpFastTryArm(wp + run); // RL-NX (Stage160): keep GpFastWin armed after direct commit
+        }
         s_stats.bytes += run;
         s136::add(s136::FifoBytes, bytes);
         s136::note138(linked ? s136::Halted : s136::Unlinked, run);
@@ -1570,33 +1653,39 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             s_cpWp = s_gpFast.wp;
             b149(BHalted);
         } else {
-            // RL-NX (Stage132): Inline linked active GP FIFO burst32 fast path to eliminate out-of-line burst() call.
+            // RL-NX (Stage132/161c): Inline linked active GP FIFO burst32 fast path.
+            // Guard MEM1 span BEFORE loading g_rlnxRawFast.cur or mutating wp/rp (drain nulls cur).
             const u32 wp = s_piWp & 0x03FFFFE0u;
-            u8* cur = g_rlnxRawFast.cur;
+            bool dualDone = false;
             if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
                 (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
-                s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
-                wp + 32u <= kGuestRamSize) {
-                u32 nwp = wp + 32u;
-                u32 wrap = s_piWp & 0x20000000u;
-                if (nwp >= s_piEnd + 32u) {
-                    nwp = s_piBase;
-                    wrap ^= 0x20000000u;
-                }
-                s_piWp = nwp | wrap;
-                u32 ncp = wp + 32u;
-                if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
-                s_cpWp = ncp;
-                s_cpRp = ncp;
+                s_gpAsync && s_gpRaw && s_chunkSink && wp + 32u <= kGuestRamSize) {
+                mem1SpanGuard(wp, 32u); // RL-NX (Stage161c)
+                u8* cur = g_rlnxRawFast.cur;
+                if (cur && cur + 32u <= g_rlnxRawFast.limit) {
+                    u32 nwp = wp + 32u;
+                    u32 wrap = s_piWp & 0x20000000u;
+                    if (nwp >= s_piEnd + 32u) {
+                        nwp = s_piBase;
+                        wrap ^= 0x20000000u;
+                    }
+                    s_piWp = nwp | wrap;
+                    u32 ncp = wp + 32u;
+                    if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
+                    s_cpWp = ncp;
+                    s_cpRp = ncp;
 #ifdef __SWITCH__
-                s136::add(s136::DualBytes,32);
+                    s136::add(s136::DualBytes,32);
 #endif
-                copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
-                g_rlnxRawFast.cur = cur + 32u;
-                g_rlnxRawFast.len += 32u;
-                g_rlnxRawFast.wrLocal += 32u;
-                // RL-NX (Stage134): headPtr store deferred to rawFastSync(); cpLagPushPos deferred to window-end / gxCpRead.
-            } else if (!haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
+                    copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
+                    g_rlnxRawFast.cur = cur + 32u;
+                    g_rlnxRawFast.len += 32u;
+                    g_rlnxRawFast.wrLocal += 32u;
+                    dualDone = true;
+                    // RL-NX (Stage134): headPtr store deferred to rawFastSync(); cpLagPushPos deferred to window-end / gxCpRead.
+                }
+            }
+            if (!dualDone && !haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
                 b149(BSmallMiss);  // RL-NX (Stage149)
                 burst();
             }
@@ -1637,6 +1726,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         const u32 avail = stop - wp;
         const u32 run = std::min(length & ~31u, avail);
         if (run < 32) break;
+        mem1SpanGuard(wp, run); // RL-NX (Stage161b)
 #if defined(__SWITCH__)
         u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
 #else
@@ -1682,6 +1772,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             const u32 avail = (s_piEnd + 32u) - wp;
             const u32 run = std::min(length & ~31u, avail);
             if (run < 32) break;
+            mem1SpanGuard(wp, run); // RL-NX (Stage160)
 #if defined(__SWITCH__)
             u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
 #else
@@ -1703,7 +1794,10 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             length -= run;
             wrote = true;
         }
-        if (wrote && (s_cpCr & (CR_OVFINT | CR_UNFINT))) cpUpdateIrq();
+        if (wrote) {
+            if (s_cpCr & (CR_OVFINT | CR_UNFINT)) cpUpdateIrq();
+            gpFastTryArm(s_piWp & 0x03FFFFE0u); // RL-NX (Stage160): re-arm GpFastWin after halted bulk copy
+        }
     }
     // RL-NX (Stage135): bulk MEM1 copy for unlinked Display List recording (!(s_cpCr & CR_LINK)).
     // Replaces 36-112 per-32B burst32() calls per terrain strip with one NEON copy32xN, preserving MEM1 copy.
@@ -1714,6 +1808,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
             const u32 avail = (s_piEnd + 32u) - wp;
             const u32 run = std::min(length & ~31u, avail);
             if (run < 32) break;
+            mem1SpanGuard(wp, run); // RL-NX (Stage161b)
 #if defined(__SWITCH__)
             u8* dst = (wp + run <= kGuestRamSize) ? (g_ram + wp) : physPtr(wp, run);
 #else
@@ -1792,29 +1887,35 @@ void gxGatherBurst() {
         s_cpWp = s_gpFast.wp;
         b149(BHalted);
     } else {
-        // RL-NX (Stage134): Inline linked+active raw fast path directly in gxGatherBurst() to eliminate burst32 call overhead.
+        // RL-NX (Stage134/161c): Inline linked+active raw fast path directly in gxGatherBurst().
+        // Guard MEM1 span BEFORE loading g_rlnxRawFast.cur or mutating wp/rp (drain nulls cur).
         const u32 wp = s_piWp & 0x03FFFFE0u;
-        u8* cur = g_rlnxRawFast.cur;
+        bool dualDone = false;
         if ((s_cpCr & (CR_LINK | CR_READ)) == (CR_LINK | CR_READ) && s_piEnd && s_cpEnd > s_cpBase &&
             (!(s_cpCr & CR_BP) || s_cpWp != s_cpBp) && s_cpRp == s_cpWp && s_cpWp == wp &&
-            s_gpAsync && s_gpRaw && s_chunkSink && cur && cur + 32u <= g_rlnxRawFast.limit &&
-            wp + 32u <= kGuestRamSize) {
-            u32 nwp = wp + 32u;
-            u32 wrap = s_piWp & 0x20000000u;
-            if (nwp >= s_piEnd + 32u) {
-                nwp = s_piBase;
-                wrap ^= 0x20000000u;
+            s_gpAsync && s_gpRaw && s_chunkSink && wp + 32u <= kGuestRamSize) {
+            mem1SpanGuard(wp, 32u); // RL-NX (Stage161c)
+            u8* cur = g_rlnxRawFast.cur;
+            if (cur && cur + 32u <= g_rlnxRawFast.limit) {
+                u32 nwp = wp + 32u;
+                u32 wrap = s_piWp & 0x20000000u;
+                if (nwp >= s_piEnd + 32u) {
+                    nwp = s_piBase;
+                    wrap ^= 0x20000000u;
+                }
+                s_piWp = nwp | wrap;
+                u32 ncp = wp + 32u;
+                if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
+                s_cpWp = ncp;
+                s_cpRp = ncp;
+                copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
+                g_rlnxRawFast.cur = cur + 32u;
+                g_rlnxRawFast.len += 32u;
+                g_rlnxRawFast.wrLocal += 32u;
+                dualDone = true;
             }
-            s_piWp = nwp | wrap;
-            u32 ncp = wp + 32u;
-            if (ncp >= s_cpEnd + 32u) ncp = s_cpBase;
-            s_cpWp = ncp;
-            s_cpRp = ncp;
-            copy32xN_dual(g_ram + wp, cur, s_gp, 32u);
-            g_rlnxRawFast.cur = cur + 32u;
-            g_rlnxRawFast.len += 32u;
-            g_rlnxRawFast.wrLocal += 32u;
-        } else if (!haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
+        }
+        if (!dualDone && !haltedBurst(wp)) {  // RL-NX (Stage150): halted at the breakpoint stays inline
             b149(BGatherMiss);  // RL-NX (Stage149)
             burst();
         }
@@ -1895,6 +1996,9 @@ bool fifoLog() {
 
 void gxPiWrite(u32 off, u32 v) {
     gpFastInvalidate(); // RL-NX (Stage152)
+    // RL-NX (Stage161c): Do NOT mem1SpanDrain() on PI FIFO writes — Hoth reprograms PI base/end/wp every
+    // frame for unlinked Display List recording (115 KB/f), which caused 2-4 ms/f cpread stalls in 4916.
+    // All MEM1 FIFO writes are individually guarded by mem1SpanGuard(), and CP teardown drains on CR_READ off / CP_BASE/END/RP.
     if (fifoLog()) logf("fifo", "PI %02X = %08X (gp pending %u)", off, v, gpLen());
     switch (off) {
     case 0x0C: s_piBase = v & 0x03FFFFE0; break;
@@ -1965,7 +2069,9 @@ void gxCpWrite(u32 off, u16 v) {
     switch (off) {
     case 0x02: {
         const u16 old = s_cpCr;
-        // RL-NX (Stage102B): do not drain on per-frame CR_READ toggle; GXSetGPFifo (0x20..0x26, 0x38..0x3A) drains on FIFO switch.
+        // RL-NX (Stage102B/161c): Drain in-flight zero-copy MEM1 spans ONLY when CR_READ turns off
+        // (level exit / GP stop), NOT when CR_LINK toggles for per-frame Display List recording.
+        if ((old & CR_READ) && !(v & CR_READ)) mem1SpanDrain();
         s_cpCr = v;
         if (s_log && (old ^ v)) logf("gx", "CP_CR %04X (read %d, link %d)", v, v & 1, (v >> 4) & 1);
         if (!(v & CR_BP)) s_bpHit = false;  // disabling the breakpoint releases the GP

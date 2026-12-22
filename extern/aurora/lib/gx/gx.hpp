@@ -366,6 +366,7 @@ struct GXState {
   std::array<Light, GX::MaxLights> lights;
   u64 lightsGen = 1; // RL-NX (Stage118): Monotonic light-mutation counter skips 640B memcmp per draw.
   u64 posMtxGen = 1; // RL-NX (Stage121): Monotonic posMtx mutation counter for cached contiguous pack.
+  std::array<u64, MaxPnMtx> posMtxSlotGen{}; // RL-NX (Stage162): Per-slot posMtx generation for note_zfreeze_reference.
   u64 nrmMtxGen = 1; // RL-NX (Stage121): Monotonic nrmMtx mutation counter for cached contiguous pack.
   u64 texMtxGen = 1; // RL-NX (Stage122): Monotonic texMtx mutation counter for unified matrix block.
   u64 ptTexMtxGen = 1; // RL-NX (Stage156b): Monotonic ptTexMtx mutation counter for split/cached uniforms.
@@ -626,6 +627,7 @@ struct ShaderInfo {
   std::bitset<MaxTextures> sampledIndTextures;
   std::bitset<MaxIndTexMtxs> usedIndTexMtxs;
   u32 uniformSize = 0;
+  u64 uniformLayoutBits = 0; // RL-NX (Stage164): Precomputed layout key for build_uniform() (avoids 7 bitset conversions/draw).
   bool usesFog : 1 = false;
   bool lightingEnabled : 1 = false;
   u8 lineMode : 2 = 0;

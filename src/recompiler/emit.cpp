@@ -580,7 +580,10 @@ void typeFprs(const Image& img, const Function& f) {
             switch (x5) {
             case 18: case 20: case 21: mark(D), mark(A), mark(B); continue;
             case 22: case 26: mark(D), mark(B); continue;
-            case 23: case 28: case 29: case 30: case 31: mark(D), mark(A), mark(B), mark(C); continue;
+            // RL-NX (Stage160): fsel (x5=23) selects between fC and fB without widening precision;
+            // link D with B/C instead of tainting all 4 FPRs as double.
+            case 23: link(D, B); link(D, C); continue;
+            case 28: case 29: case 30: case 31: mark(D), mark(A), mark(B), mark(C); continue;
             case 25: mark(D), mark(A), mark(C); continue;
             }
             switch (x10) {
@@ -1162,7 +1165,13 @@ bool Emitter::fp59(u32 w, std::string& o) const {
     case 20: e = fmt("%s - %s", F(A).c_str(), F(B).c_str()); break;
     case 21: e = fmt("%s + %s", F(A).c_str(), F(B).c_str()); break;
     case 22: e = fmt("__builtin_sqrt(%s)", F(B).c_str()); break;
-    case 24: line(fmt("%s = %s = fres(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); goto done;
+    case 24:
+        // RL-NX (Stage160): Emit float-typed fresF when both D and B are float-typed.
+        if (g_psFloat && isFloatFpr(D) && isFloatFpr(B))
+            line(fmt("%s = %s = fresF(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str()));
+        else
+            line(fmt("%s = %s = fres(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str()));
+        goto done;
     case 25: e = fmt("%s * %s", F(A).c_str(), F(C).c_str()); break;
     case 28: e = fmt("fma_(%s, %s, -%s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
     case 29: e = fmt("fma_(%s, %s, %s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
@@ -1197,7 +1206,13 @@ bool Emitter::fp63(u32 w, std::string& o) const {
     case 20: line(fmt("%s = %s - %s;", F(D).c_str(), F(A).c_str(), F(B).c_str())); return fin();
     case 21: line(fmt("%s = %s + %s;", F(D).c_str(), F(A).c_str(), F(B).c_str())); return fin();
     case 22: line(fmt("%s = __builtin_sqrt(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    case 23: line(fmt("%s = fsel(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
+    case 23:
+        // RL-NX (Stage160): Float-typed fsel avoids double promotion when D/B/C are float-typed.
+        if (g_psFloat && isFloatFpr(D) && isFloatFpr(B) && isFloatFpr(C))
+            line(fmt("%s = ((%s) >= 0.0 ? %s : %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str()));
+        else
+            line(fmt("%s = fsel(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str()));
+        return fin();
     case 25: line(fmt("%s = %s * %s;", F(D).c_str(), F(A).c_str(), F(C).c_str())); return fin();
     case 26: line(fmt("%s = frsqrte(%s);", F(D).c_str(), F(B).c_str())); return fin();
     case 28: line(fmt("%s = fma_(%s, %s, -%s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
@@ -1207,7 +1222,13 @@ bool Emitter::fp63(u32 w, std::string& o) const {
     }
     switch (xo10(w)) {
     case 0: case 32: line(fmt("%s = %s%s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2, 16)
-    case 12: line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); return fin();
+    case 12:
+        // RL-NX (Stage160): frsp on an already float-typed register is a direct copy (eliminates double->float->double fcvt).
+        if (g_psFloat && isFloatFpr(D) && isFloatFpr(B))
+            line(fmt("%s = %s = %s;", F(D).c_str(), P(D).c_str(), F(B).c_str()));
+        else
+            line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str()));
+        return fin();
     case 14: line(fmt("%s = ctiwBits(fctiw(c, %s, false));", F(D).c_str(), F(B).c_str())); return fin();
     case 15: line(fmt("%s = ctiwBits(fctiwz_(%s));", F(D).c_str(), F(B).c_str())); return fin();  // RL-NX (Stage 2): inline
     case 38: line(fmt("c.fpscr |= 0x%08Xu;", 0x80000000u >> D)); return fin();
@@ -2397,6 +2418,10 @@ bool Emitter::write(const std::string& outDir, int files) {
         0x8004F5DCu, 0x7FC8FBECu, 0x7FC8FC40u, 0x7FC8F94Cu, 0x800370F8u, 0x80036920u, 0x80036848u, 0x800322F4u,
         0x80036C8Cu, 0x80029C18u, 0x8003477Cu, 0x80037170u, 0x7FC08AF0u, 0x7FC1074Cu, 0x7FD2A940u,
     };
+    // RL-NX (Stage160): Tiny hot non-leaf non-recursive _reg functions (<= 35 insns) also header-inlined in funcs.h.
+    static const std::set<u32> kInlineHotNonLeafFns = {
+        0x800330A4u, 0x7FC0CC64u,
+    };
     std::set<u32> inlineLeafDone;
     std::string inlineHeaderDefs;
 
@@ -2663,8 +2688,9 @@ bool Emitter::write(const std::string& outDir, int files) {
                     body.replace(at, 7, retStmt);
                 body.insert(body.rfind("}\n"), "    " + retStmt + "\n");
             }
-            // RL-NX (Stage159): Header-inline tiny hot pure-leaf _reg functions in non-oracle builds.
-            if (spec.isLeaf && !l1iMinSize && !cfg_.hooks.count(f->entry) && kInlineHotLeafFns.count(f->entry)) {
+            // RL-NX (Stage159/160): Header-inline tiny hot leaf + approved non-leaf _reg functions in non-oracle builds.
+            if (!l1iMinSize && !cfg_.hooks.count(f->entry) &&
+                ((spec.isLeaf && kInlineHotLeafFns.count(f->entry)) || kInlineHotNonLeafFns.count(f->entry))) {
                 inlineLeafDone.insert(f->entry);
                 std::string hdrBody = body;
                 const size_t fnSigEnd = hdrBody.find("_reg(");

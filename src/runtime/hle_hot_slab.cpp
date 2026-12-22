@@ -17,14 +17,15 @@ bool movingBoxSlab(Ctx& c) {
     if(g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo))return false;
     const u32 sp=c.r[1];
     if(sp<0x800000f0u || sp>0x8ffffff8u)return false;
-    u8* stack=nativeSpan(sp-240,248,true);
+    // RL-NX (Stage162): Defer stack span resolution and 23 below-SP stack stores until intersects (or g_oracleIo).
+    u8* stack = g_oracleIo ? nativeSpan(sp-240,248,true) : nullptr;
     const u8* constants=arenaPtr(0x80098fe4u); // RL-NX (Stage110): static SDA constants in MEM1.
     const std::array<u32,4> addresses={c.r[3],c.r[4],c.r[5],c.r[6]};
     std::array<const u8*,4> operands{};
-    if(!stack || !constants || nativeOverlap(stack,248,constants,16))return false;
+    if((g_oracleIo && (!stack || nativeOverlap(stack,248,constants,16))) || !constants)return false;
     for(unsigned i=0;i<4;++i){
         operands[i]=nativeSpan(addresses[i],12,false);
-        if(!operands[i] || nativeOverlap(stack,248,operands[i],12))return false;
+        if(!operands[i] || (stack && nativeOverlap(stack,248,operands[i],12)))return false;
         for(unsigned j=0;j<3;++j)if(!std::isfinite(bflt(ld32be(operands[i]+4*j))))return false;
     }
     const float scale=bflt(d2s(c.f[1])),radius=bflt(d2s(c.f[2]));
@@ -73,8 +74,20 @@ bool movingBoxSlab(Ctx& c) {
         if(!intersects)break;
     }
     if(g_irqPending && !g_oracleIo)return false;
-    u8* frame=stack+112;
     const u32 frameAddress=sp-128;
+    // RL-NX (Stage162): On non-oracle !intersects reject, c.r[1] is unchanged so the 23 stores to [sp-128..sp+4]
+    // are dead below-SP red-zone. Skip stack resolution and all 23 stores!
+    if(!intersects && !g_oracleIo) [[likely]] {
+        c.f[1]=c.ps1[1]=s2d(fbits(difference[2]));c.f[2]=c.ps1[2]=s2d(fbits(center[2]));
+        c.r[3]=0;c.r[4]=frameAddress+68;
+        return true;
+    }
+    if (!stack) {
+        stack = nativeSpan(sp-240,248,true);
+        if (!stack || nativeOverlap(stack,248,constants,16)) return false;
+        for(unsigned i=0;i<4;++i) if(nativeOverlap(stack,248,operands[i],12)) return false;
+    }
+    u8* frame=stack+112;
     st32be(frame,sp);st32be(frame+132,c.lr);
     for(unsigned i=0;i<3;++i){
         st32be(frame+32+4*i,fbits(movement[i]));st32be(frame+44+4*i,fbits(difference[i]));
@@ -112,10 +125,15 @@ void hle_MovingBoxSlabHot(Ctx& c){
 #endif
     if(enabled() && movingBoxSlab(c)){
         if(g_oracleIo)logf("hot-oracle","7FCA8518 ran native");
-        else if(calls.fetch_add(1,std::memory_order_relaxed)==0)hotSlabTotals("first native");
+        else {
+            // RL-NX (Stage162): Plain relaxed load+store replaces LL/SC fetch_add on Cortex-A57.
+            const u64 n = calls.load(std::memory_order_relaxed);
+            calls.store(n + 1u, std::memory_order_relaxed);
+            if (n == 0) hotSlabTotals("first native");
+        }
         return;
     }
-    if(!g_oracleIo)fallbacks.fetch_add(1,std::memory_order_relaxed);
+    if(!g_oracleIo) fallbacks.store(fallbacks.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
     f_7FCA8518_orig(c);
 }
 

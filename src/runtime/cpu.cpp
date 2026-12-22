@@ -38,11 +38,11 @@ struct Region {
 };
 std::vector<Region> s_regions;
 std::vector<std::pair<u32, GuestFn>> s_orig;
-// RL-NX (Stage109): Flat 2-region fast lookup (0x7FC* VM text checked first, 0x800* DOL text second) eliminates vector loop in dispatch().
-u32 s_fastBase0 = 0, s_fastLen0 = 0, s_fastBase1 = 0, s_fastLen1 = 0;
-const GuestFn* s_fastFns0 = nullptr;
-const GuestFn* s_fastFns1 = nullptr;
 }  // namespace
+// RL-NX (Stage160): Export flat 2-region O(1) lookup tables so ctx.h inline dispatch() skips bl rt::dispatch.
+u32 g_fastBase0 = 0, g_fastLen0 = 0, g_fastBase1 = 0, g_fastLen1 = 0;
+const GuestFn* g_fastFns0 = nullptr;
+const GuestFn* g_fastFns1 = nullptr;
 
 void tableInit() {
     std::vector<FuncEntry> all(g_funcTable, g_funcTable + g_funcCount);
@@ -59,24 +59,24 @@ void tableInit() {
         i = j;
     }
     if (s_regions.size() >= 1) {
-        s_fastBase0 = s_regions[0].base;
-        s_fastLen0 = s_regions[0].end - s_regions[0].base;
-        s_fastFns0 = s_regions[0].fns.data();
+        g_fastBase0 = s_regions[0].base;
+        g_fastLen0 = s_regions[0].end - s_regions[0].base;
+        g_fastFns0 = s_regions[0].fns.data();
     }
     if (s_regions.size() >= 2) {
-        s_fastBase1 = s_regions[1].base;
-        s_fastLen1 = s_regions[1].end - s_regions[1].base;
-        s_fastFns1 = s_regions[1].fns.data();
+        g_fastBase1 = s_regions[1].base;
+        g_fastLen1 = s_regions[1].end - s_regions[1].base;
+        g_fastFns1 = s_regions[1].fns.data();
     }
     for (const FuncEntry* e = g_origTable; e->fn; e++) s_orig.push_back({e->addr, e->fn});
 }
 
 GuestFn lookupFn(u32 addr) {
     if (addr & 3) [[unlikely]] return nullptr;
-    const u32 o0 = addr - s_fastBase0;
-    if (o0 < s_fastLen0) [[likely]] return s_fastFns0[o0 >> 2];
-    const u32 o1 = addr - s_fastBase1;
-    if (o1 < s_fastLen1) [[likely]] return s_fastFns1[o1 >> 2];
+    const u32 o0 = addr - g_fastBase0;
+    if (o0 < g_fastLen0) [[likely]] return g_fastFns0[o0 >> 2];
+    const u32 o1 = addr - g_fastBase1;
+    if (o1 < g_fastLen1) [[likely]] return g_fastFns1[o1 >> 2];
     for (size_t i = 2; i < s_regions.size(); ++i)
         if (addr >= s_regions[i].base && addr < s_regions[i].end) return s_regions[i].fns[(addr - s_regions[i].base) >> 2];
     return nullptr;
@@ -111,7 +111,7 @@ void hle_GridStrip4x10Hot(Ctx&);
 void hle_GridStrip2x6Hot(Ctx&);
 void hle_GridStrip1x4Hot(Ctx&);
 #endif
-void dispatch(Ctx& c, u32 addr) {
+void dispatchSlow(Ctx& c, u32 addr) { // RL-NX (Stage160): out-of-line fallback for inline ctx.h dispatch()
 #if defined(__SWITCH__) && !defined(RL_NX_ORACLE)
     // Only the tile caller. Use the actual guest table target, never infer it from LOD.
     if (c.lr==0x7FCC09E4u && s136::on(s136::Stage138) && !g_trace && !RT_WATCHING()) {

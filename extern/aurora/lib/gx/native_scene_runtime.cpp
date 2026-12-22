@@ -399,9 +399,9 @@ bool NativeSceneRuntime::freeze_components_dedup(const GXState& state, const Sha
                                                  u32 targetWidth,
                                                  std::array<ComponentLease, 5>& outComponents) noexcept {
   const uint64_t curBindGen = texture::current_bind_generation();
-  // RL-NX (Stage91): 1-branch zero-memcmp fast path when no uniform/texture state changed.
+  // RL-NX (Stage91/161c): 1-branch zero-memcmp fast path when no uniform/matrix/texture state changed.
   if (m_lastView && m_lastMaterial && m_lastInstance && m_lastLight && m_lastDraw &&
-      (state.dirty & (DirtyUniform | DirtyTextures)) == 0 &&
+      (state.dirty & (DirtyUniform | DirtyUniformMtx | DirtyTextures)) == 0 &&
       m_lastViewTargetWidth == targetWidth && m_lastViewFogRange == bool(config.fogRangeEnabled) &&
       m_lastMatCompBindGen == curBindGen && m_lastDrawLineMode == config.lineMode && config.lineMode == 0) {
     outComponents = {m_lastView, m_lastMaterial, m_lastInstance, m_lastLight, m_lastDraw};

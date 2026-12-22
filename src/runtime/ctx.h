@@ -613,27 +613,27 @@ __attribute__((always_inline)) inline u64 rd64F(u8* M, u32 a) {
     memcpy(&v, fmPtr(M, a), 8);
     return __builtin_bswap64(v);
 }
+// RL-NX (Stage160): Zero-branch fastmem stores via the 8 GiB dual-window store arena (fmPtrW).
+// Eliminates the kVmStart compare/branch + cold bl wr*Vm on all 227k+ fastmem stores on hardware;
+// RO & clean-writable VM pages are unmapped in the store window and fault cleanly into wrSlow.
+// Probe builds (Ryujinx) check g_rlFmMap bit 1 via RT_FM_PROBE_W before touching fmPtrW.
 __attribute__((always_inline)) inline void wr8F(u8* M, u32 a, u32 v) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr8Vm(a, v); return; }
     RT_FM_PROBE_W(1, wr8(M, a, v));
-    *fmPtr(M, a) = u8(v);
+    *fmPtrW(M, a) = u8(v);
 }
 __attribute__((always_inline)) inline void wr16F(u8* M, u32 a, u32 v) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr16Vm(a, v); return; }
     RT_FM_PROBE_W(2, wr16(M, a, v));
     const u16 s = __builtin_bswap16(u16(v));
-    memcpy(fmPtr(M, a), &s, 2);
+    memcpy(fmPtrW(M, a), &s, 2);
 }
 __attribute__((always_inline)) inline void wr32F(u8* M, u32 a, u32 v) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr32Vm(a, v); return; }
     RT_FM_PROBE_W(4, wr32(M, a, v));
-    st32be(fmPtr(M, a), v);
+    st32be(fmPtrW(M, a), v);
 }
 __attribute__((always_inline)) inline void wr64F(u8* M, u32 a, u64 v) {
-    if (u32(a - kVmStart) < kVmLen) [[unlikely]] { wr64Vm(a, v); return; }
     RT_FM_PROBE_W(8, wr64(M, a, v));
     v = __builtin_bswap64(v);
-    memcpy(fmPtr(M, a), &v, 8);
+    memcpy(fmPtrW(M, a), &v, 8);
 }
 #else
 inline u32 rd8F(u8* M, u32 a) { return rd8(M, a); }
@@ -1228,7 +1228,27 @@ using GuestFn = void (*)(Ctx&);
 #define RT_HOT_TEXT_L1
 #define RT_HOT_TEXT
 #endif
-void dispatch(Ctx& c, u32 addr);  // indirect call through the function table
+// RL-NX (Stage160): Inline flat O(1) 2-region dispatch fast-path eliminates out-of-line bl rt::dispatch overhead.
+extern u32 g_fastBase0, g_fastLen0, g_fastBase1, g_fastLen1;
+extern const GuestFn* g_fastFns0;
+extern const GuestFn* g_fastFns1;
+[[gnu::cold]] void dispatchSlow(Ctx& c, u32 addr);
+inline void dispatch(Ctx& c, u32 addr) {
+#if defined(__SWITCH__) && !defined(RL_NX_ORACLE)
+    if (c.lr != 0x7FCC09E4u && !(addr & 3u)) [[likely]] {
+        const u32 o0 = addr - g_fastBase0;
+        if (o0 < g_fastLen0) [[likely]] {
+            if (GuestFn f = g_fastFns0[o0 >> 2]) [[likely]] { f(c); return; }
+        } else {
+            const u32 o1 = addr - g_fastBase1;
+            if (o1 < g_fastLen1) [[likely]] {
+                if (GuestFn f = g_fastFns1[o1 >> 2]) [[likely]] { f(c); return; }
+            }
+        }
+    }
+#endif
+    dispatchSlow(c, addr);
+}
 [[gnu::cold]] void safepoint(Ctx& c, u32 pc);   // deliver pending interrupts (loop back-edges, mtmsr)
 inline void poll(Ctx& c, u32 pc) {
     if (g_irqPending) [[unlikely]] safepoint(c, pc);

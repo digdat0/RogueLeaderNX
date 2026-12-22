@@ -2,6 +2,7 @@
 #ifdef __SWITCH__
 #include "../../switch/deko/stage136.h"
 #include "../../switch/deko/stage145.h"
+#include "../../switch/src/native_jobs.h"
 #endif
 #include "funcs.h"
 #include "runtime.h"
@@ -14,6 +15,7 @@
 #include <arm_neon.h>
 #endif
 namespace rt {
+extern std::atomic<bool> g_hotMaster;
 bool hotMasterOn();bool hotFunctionDisabled(u32);
 namespace {
 std::atomic<bool> groupOn{true};
@@ -263,6 +265,33 @@ bool objectCull(Ctx& c) {
             bool boxAccepted=!(bz<nearZ);
             unsigned planeIndex=0;
             if(boxAccepted) {
+#if defined(__SWITCH__) && defined(__aarch64__)
+                // RL-NX (Stage163): NEON 4-plane OBB test in parallel (preserves exact planeIndex/ps1 on reject).
+                const auto planes = vld4q_f32(&pl[0][0]);
+                const auto pa = planes.val[0], pb = planes.val[1], pc = planes.val[2], pd = planes.val[3];
+                const auto p0 = vabsq_f32(vaddq_f32(vaddq_f32(vmulq_n_f32(pa, vectors[2][0]), vmulq_n_f32(pb, vectors[2][1])), vmulq_n_f32(pc, vectors[2][2])));
+                const auto p1 = vabsq_f32(vaddq_f32(vaddq_f32(vmulq_n_f32(pa, vectors[3][0]), vmulq_n_f32(pb, vectors[3][1])), vmulq_n_f32(pc, vectors[3][2])));
+                const auto p2 = vabsq_f32(vaddq_f32(vaddq_f32(vmulq_n_f32(pa, vectors[4][0]), vmulq_n_f32(pb, vectors[4][1])), vmulq_n_f32(pc, vectors[4][2])));
+                const auto rad = vaddq_f32(vaddq_f32(p0, p1), p2);
+                const auto ctr = vaddq_f32(vaddq_f32(vmulq_n_f32(pa, bx), vmulq_n_f32(pb, by)), vmulq_n_f32(pc, bz));
+                const auto bound = vsubq_f32(pd, rad);
+                const auto fail = vcltq_f32(ctr, bound);
+                if (vmaxvq_u32(fail) == 0u) [[likely]] {
+                    planeIndex = 4u;
+                    ps1_14 = s2d(fbits(pl[3][3]));
+                    ps1_15 = s2d(fbits(vgetq_lane_f32(bound, 3)));
+                } else {
+                    alignas(16) u32 fArr[4];
+                    alignas(16) float bArr[4];
+                    vst1q_u32(fArr, fail);
+                    vst1q_f32(bArr, bound);
+                    for (; planeIndex < 4; ++planeIndex) {
+                        ps1_14 = s2d(fbits(pl[planeIndex][3]));
+                        ps1_15 = s2d(fbits(bArr[planeIndex]));
+                        if (fArr[planeIndex]) { boxAccepted = false; ++planeIndex; break; }
+                    }
+                }
+#else
                 for(;planeIndex<4;++planeIndex) {
                     const float a=pl[planeIndex][0], b=pl[planeIndex][1];
                     const float az=pl[planeIndex][2], d=pl[planeIndex][3];
@@ -274,6 +303,7 @@ bool objectCull(Ctx& c) {
                     ps1_14=s2d(fbits(d)); ps1_15=s2d(fbits(d-rad));
                     if(center<d-rad) { boxAccepted=false; ++planeIndex; break; }
                 }
+#endif
             }
             c.f[1]=s2d(fbits(bz)); c.ps1[1]=1.0;
             c.ps1[14]=ps1_14; c.ps1[15]=ps1_15;
@@ -316,17 +346,17 @@ bool objectCull(Ctx& c) {
 
 struct Entry {
     u32 address;bool (*native)(Ctx&);void (*translated)(Ctx&);
-    bool disabled=false;std::atomic<u64> calls{0},fallbacks{0};
+    bool disabled=false;u64 calls=0,fallbacks=0;
 };
 Entry entries[]={
 {0x7fd2900cu,sphereCull,f_7FD2900C_orig},
 {0x7fd29220u,boxCull,f_7FD29220_orig},
 {0x7fd2934cu,objectCull,f_7FD2934C_orig}
 };
-bool enabled(const Entry& entry){return hotMasterOn() && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
+inline bool enabled(const Entry& entry){return g_hotMaster.load(std::memory_order_relaxed) && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
 void note(const char* phase,const Entry& entry){
     logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
-         (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
+         (unsigned long long)entry.calls,(unsigned long long)entry.fallbacks);
 }
 template<bool (*Native)(Ctx&), void (*Orig)(Ctx&)>
 __attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c) {
@@ -334,11 +364,16 @@ __attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c) {
     oracleProbe(entry.address,c);
 #endif
     if(enabled(entry) && Native(c)) [[likely]] {
-        if(g_oracleIo) [[unlikely]] logf("hot-oracle","%08X ran native",entry.address);
-        else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
+#if defined(RL_NX_ORACLE)
+        if(g_oracleIo) [[unlikely]] { logf("hot-oracle","%08X ran native",entry.address); return; }
+#endif
+        if(++entry.calls == 1u) [[unlikely]] note("first native",entry);
         return;
     }
-    if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+#if defined(RL_NX_ORACLE)
+    if(!g_oracleIo)
+#endif
+        ++entry.fallbacks;
     Orig(c);
 }
 } // namespace
@@ -435,6 +470,21 @@ void hle_MemmoveHot(Ctx& c) {
 
 // 0x7FCC20A4: 8x18 triangle-strip grid index emitter (304 wrP -> single 1,176-byte gxNativeFifoAppend).
 #if defined(__SWITCH__) && defined(__aarch64__)
+extern "C" bool rlnxNativeCore2(void(*workerRun)(void*), void* workerCtx, void(*callerRun)(void*), void* callerCtx); // RL-NX (Stage160)
+template<unsigned Rows, unsigned Pairs, bool Advance=true>
+static inline void writeGrid140Raw(u8* out, u32 first, u32 step) noexcept { // RL-NX (Stage160)
+    u32 start=(first&65535u)*65537u, st=(step&65535u)*65537u;
+    const uint32x4_t inc=vdupq_n_u32(65537u);
+    for (unsigned y=0;y<Rows;++y) {
+        *out++=0x98; *out++=0; *out++=2*Pairs;
+        uint32x4_t pair=vcombine_u32(vdup_n_u32(start),vdup_n_u32(start+st));
+        for (unsigned i=0;i<Pairs;++i,out+=16) {
+            vst1q_u8(out,vrev32q_u8(vreinterpretq_u8_u32(pair)));
+            pair=vaddq_u32(pair,inc);
+        }
+        if constexpr(Advance) start+=st;
+    }
+}
 template<unsigned Rows, unsigned Pairs, bool Advance=true>
 static void writeGrid140(Ctx& c, u8* packet, u8* scratch, unsigned before, bool haltedDirect=false) { // RL-NX (Stage154)
     // Two identical BE words per vertex. Advance packed words as unsigned
@@ -660,7 +710,9 @@ void hle_MatrixCachePushHot(Ctx& c) {
             u8* const dst = lc + dstOff;
             st32be(lc + 0x2064u, r6 + c.r[3]);
             st32be(lc + 0x2068u, r12);
-            const u32 f7bits = ld32be(arenaPtr(0x8009AAC0u));
+            // RL-NX (Stage164): Load f7 in BE directly (eliminates double bswap) and use direct double cast.
+            u32 f7be;
+            std::memcpy(&f7be, arenaPtr(0x8009AAC0u), 4);
 #if defined(__aarch64__)
             const uint8x16_t raw0 = vld1q_u8(lc + 0);
             const uint8x16_t raw1 = vld1q_u8(lc + 16);
@@ -677,7 +729,6 @@ void hle_MatrixCachePushHot(Ctx& c) {
             const float sq = fmaF(f4, f4, fmaF(f2, f2, f0 * f0));
             const float inv = frsqrteF(sq);
             // Store +0x54, +0x64, +0x74: (col0, col1, col2, f7)
-            const u32 f7be = __builtin_bswap32(f7bits);
             vst1q_u8(dst + 0x54, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw0), 3)));
             vst1q_u8(dst + 0x64, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw1), 3)));
             vst1q_u8(dst + 0x74, vreinterpretq_u8_u32(vsetq_lane_u32(f7be, vreinterpretq_u32_u8(raw2), 3)));
@@ -694,11 +745,12 @@ void hle_MatrixCachePushHot(Ctx& c) {
             vst1q_lane_u32(reinterpret_cast<u32*>(dst + 0x44), vreinterpretq_u32_u8(b1), 2);
             vst1_u8(dst + 0x48, vget_low_u8(b2));
             vst1q_lane_u32(reinterpret_cast<u32*>(dst + 0x50), vreinterpretq_u32_u8(b2), 2);
-            c.f[1] = s2d(fbits(vgetq_lane_f32(s0, 2)));
-            c.ps1[1] = s2d(fbits(vgetq_lane_f32(s0, 3)));
-            c.f[2] = s2d(fbits(vgetq_lane_f32(s1, 0)));
-            c.ps1[2] = s2d(fbits(vgetq_lane_f32(s1, 1)));
+            c.f[1] = double(vgetq_lane_f32(s0, 2));
+            c.ps1[1] = double(vgetq_lane_f32(s0, 3));
+            c.f[2] = double(vgetq_lane_f32(s1, 0));
+            c.ps1[2] = double(vgetq_lane_f32(s1, 1));
 #else
+            const u32 f7bits = __builtin_bswap32(f7be);
             memcpy(dst, lc, 48);
             float m[12];
             for (int i = 0; i < 12; ++i) m[i] = bflt(ld32be(lc + 4 * i));
@@ -1160,6 +1212,120 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
                     }
                 }
             }
+            // RL-NX (Stage160/162): Terrain Strip Direct Offload (Core 1 -> Core 2 via 0x2A preemptive worker).
+            // Lower threshold to count >= 4 (byte-balanced split, direct gxCommitSpace zero-copy when halted).
+            if (count >= 4) {
+                struct TileJob160 {
+                    u32 offset, bp, target;
+                    u16 x, y, first, step;
+                    u8 flags; // bit0=changeRow, bit1=changeMaterial
+                };
+                TileJob160 jobs[64];
+                u32 totalBytes = 0;
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto& t = batch[i];
+                    const unsigned gridBytes = t.target==0x7FCC20A4 ? 8*(3+9*16) :
+                                               t.target==0x7FCC21B4 ? 4*(3+5*16) :
+                                               t.target==0x7FCC2264 ? 2*(3+3*16) : 3+2*16;
+                    const bool changeRow = cachedY != t.y;
+                    const bool changeMaterial = cachedMat != t.material;
+                    const unsigned header = (changeRow ? 37u : 21u) + (changeMaterial ? 5u : 0u);
+                    jobs[i] = {totalBytes, t.bp, t.target, t.x, t.y, t.first, t.step,
+                               u8((changeRow ? 1u : 0u) | (changeMaterial ? 2u : 0u))};
+                    totalBytes += header + gridBytes;
+                    if (changeRow) cachedY = t.y;
+                    if (changeMaterial) cachedMat = t.material;
+                }
+                // RL-NX (Stage161b): Plain static (not thread_local) — continueTiles141 only runs on the guest
+                // thread, and 78 KiB in .tbss exceeded prof_switch.cpp's 32 KiB sampler stack (rc 0x559).
+                static u8 s_tileBatchBuf[64 * (42 + 8 * (3 + 9 * 16))];
+                bool haltedDirect = false;
+                // RL-NX (Stage166): Raise direct-to-MEM1 cap to 128 KiB so all continueTiles141 batches (up to ~78 KiB)
+                // write directly into MEM1 zero-copy instead of double-copying via gxNativeFifoAppend.
+                u8* const outBuf = (totalBytes <= 131072u) ? gxCommitSpace(s_tileBatchBuf, totalBytes, haltedDirect) : s_tileBatchBuf;
+                struct TileRange160 {
+                    const TileJob160* jobs;
+                    u8* buf;
+                    const TileEnv154* env;
+                    unsigned begin, end;
+                };
+                auto runRange = [](void* p) {
+                    const auto& r = *static_cast<const TileRange160*>(p);
+                    const auto& env = *r.env;
+                    const u32 oneB = d2s(env.one), zeroB = d2s(env.zero);
+                    for (unsigned i = r.begin; i < r.end; ++i) {
+                        const auto& j = r.jobs[i];
+                        u8* dst = r.buf + j.offset;
+                        unsigned sz = 0;
+                        auto put = [&](u32 v) { st32be(dst + sz, v); sz += 4; };
+                        const bool changeRow = (j.flags & 1u) != 0;
+                        const bool changeMaterial = (j.flags & 2u) != 0;
+                        dst[sz++] = 0x10;
+                        put((changeRow ? 0x70000u : 0x30000u) | env.xfReg);
+                        const double tx = rsingle(env.add + rsingle(env.mul * double(u32(j.x) * 128u)));
+                        put(oneB); put(zeroB); put(zeroB); put(d2s(rsingle(tx * env.scale)));
+                        if (changeRow) {
+                            const double ty = rsingle(rsingle(env.add + rsingle(env.mul * double(u32(j.y) * 128u))) * env.scale);
+                            put(zeroB); put(zeroB); put(oneB); put(d2s(ty));
+                        }
+                        if (changeMaterial) {
+                            dst[sz++] = 0x61;
+                            put(j.bp);
+                        }
+                        switch (j.target) {
+                        case 0x7FCC20A4: writeGrid140Raw<8,9>(dst + sz, j.first, j.step); break;
+                        case 0x7FCC21B4: writeGrid140Raw<4,5>(dst + sz, j.first, j.step); break;
+                        case 0x7FCC2264: writeGrid140Raw<2,3>(dst + sz, j.first, j.step); break;
+                        default: writeGrid140Raw<1,2,false>(dst + sz, j.first, j.step); break;
+                        }
+                    }
+                };
+                // RL-NX (Stage162/166): Byte-balanced 40%/60% Core 1/Core 2 split (Core 2 is ~59% idle).
+                unsigned mid = count >> 1;
+                if (totalBytes >= 1536u) {
+                    const u32 splitBytes = (totalBytes * 2u) / 5u;
+                    mid = 1u;
+                    while (mid + 1u < count && jobs[mid].offset < splitBytes) ++mid;
+                    TileRange160 c1Range{jobs, outBuf, &e, 0, mid};
+                    TileRange160 c2Range{jobs, outBuf, &e, mid, count};
+                    if (!rlnxNativeCore2(runRange, &c2Range, runRange, &c1Range)) {
+                        TileRange160 allRange{jobs, outBuf, &e, 0, count};
+                        runRange(&allRange);
+                    }
+                } else {
+                    TileRange160 allRange{jobs, outBuf, &e, 0, count};
+                    runRange(&allRange);
+                }
+                if (totalBytes <= 131072u) {
+                    gxCommitFinish(outBuf, s_tileBatchBuf, totalBytes, haltedDirect);
+                } else {
+                    gxNativeFifoAppend(s_tileBatchBuf, totalBytes);
+                }
+                // Mirror final tile's guest stack / FP / GPR state identically to the scalar loop.
+                const auto& lastJ = jobs[count - 1];
+                const double tx = rsingle(e.add + rsingle(e.mul * double(u32(lastJ.x) * 128u)));
+                if (lastJ.flags & 1u) {
+                    const double ty = rsingle(rsingle(e.add + rsingle(e.mul * double(u32(lastJ.y) * 128u))) * e.scale);
+                    auto reg=[&](unsigned ri,double v){c.f[ri]=c.ps1[ri]=v;};
+                    st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(u32(lastJ.x)*128u)^0x80000000u);
+                    st32be(e.stack+0x50,0x43300000); st32be(e.stack+0x54,(u32(lastJ.y)*128u)^0x80000000u);
+                    reg(0,ty); reg(1,rsingle(tx*e.scale)); reg(2,e.scale);
+                    c.f[3]=bdbl(0x4330000080000000ull);
+                    reg(4,e.mul); reg(5,e.add); reg(6,e.zero); reg(7,e.one);
+                } else {
+                    auto reg=[&](unsigned ri,double v){c.f[ri]=c.ps1[ri]=v;};
+                    st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(u32(lastJ.x)*128u)^0x80000000u);
+                    reg(0,rsingle(tx*e.scale)); reg(1,tx); reg(2,e.mul); reg(3,e.add); reg(4,e.zero); reg(5,e.one);
+                }
+                u32 st3 = (lastJ.first & 65535u) * 65537u, st4 = (lastJ.step & 65535u) * 65537u;
+                if (lastJ.target == 0x7FCC20A4) st3 += 8u * st4;
+                else if (lastJ.target == 0x7FCC21B4) st3 += 4u * st4;
+                else if (lastJ.target == 0x7FCC2264) st3 += 2u * st4;
+                c.r[3] = st3; c.r[4] = st4;
+                s136::note138(s136::Tile, count);
+                s136::note138(s136::ChainTiles, count);
+                s136::note138(s136::Grid, count);
+            } else {
             u8 scratch[42+8*(3+9*16)];
             for (unsigned i = 0; i < count; ++i) {
                 const auto& t = batch[i];
@@ -1208,6 +1374,7 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
                 }
                 s136::note138(s136::Tile);
                 s136::note138(s136::ChainTiles);
+            }
             }
             st16beLeaf(e.cache, u16(cachedMat));
             st16beLeaf(e.cache + 2, u16(cachedY));
@@ -1380,8 +1547,9 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                 u8 scratch[257 * 11];
                 u8* buf=scratch;
 #ifdef __SWITCH__
-                // Reserve the worst case. Only commit bytes actually emitted.
-                if(s136::on(s136::Stage138)) buf=gxPacketSpace(scratch,sizeof(scratch));
+                // RL-NX (Stage163): Reserve exact strip byte count instead of full 2827B scratch so direct commit hits near ring wrap.
+                const u32 stripMaxBytes = (u32(ctr) * 2u + 1u) * 11u;
+                if(s136::on(s136::Stage138)) buf=gxPacketSpace(scratch, stripMaxBytes);
 #endif
                 u8* out = buf;
                 bool ok = true;
@@ -1455,6 +1623,61 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                     return true;
                 };
 
+                // RL-NX (Stage163): Pure unblended (r8 <= 0 everywhere) all-linear fast-path in 3494.
+                // Quadratic r8(k) = r8 + k*r9 + k*(k-1)/2*r10 for k in [0, 2*ctr]:
+                // If (r10 >= 0 && r8(0) <= 0 && r8(N) <= 0) or (r10 < 0 && r8(0) <= 0 && r9 <= 0),
+                // and no s32 underflow, every single vertex takes the raw v26/c23 path with zero per-vertex branches!
+                bool allRawLeZero = false;
+                if (v26Seg0 && !rew26 && c23Base) {
+                    const s64 N = s64(ctr) * 2;
+                    const s64 sR8 = s32(r8), sR9 = s32(r9), sR10 = s32(r10);
+                    const s64 endR8 = sR8 + N * sR9 + (N * (N - 1) / 2) * sR10;
+                    if (sR8 <= 0 && endR8 <= 0 && endR8 >= -2147483648LL) {
+                        if (sR10 >= 0) {
+                            // Convex: minimum could dip below INT32_MIN only if r9 < 0
+                            s64 minR8 = std::min(sR8, endR8);
+                            if (sR10 > 0 && sR9 < 0) {
+                                const s64 kMin = std::min(N, (-sR9 + sR10 - 1) / sR10); // RL-NX (Stage163): exact ceil div
+                                minR8 = std::min(minR8, sR8 + kMin * sR9 + (kMin * (kMin - 1) / 2) * sR10);
+                            }
+                            if (minR8 >= -2147483648LL) allRawLeZero = true;
+                        } else if (sR9 <= 0) {
+                            // Concave & monotonically decreasing
+                            allRawLeZero = true;
+                        }
+                    }
+                }
+                if (allRawLeZero) {
+                    const u8* p26 = v26Seg0;
+                    const u8* p23 = c23Base;
+                    const u32 totalV = u32(ctr) * 2u + 1u;
+                    for (u32 k = 0; k < totalV; ++k) {
+                        out = emitTerrainVertRaw(out, r3, r4, p26, p23, blendFull);
+                        p26 += 7u;
+                        p23 += 1u;
+                        if (k + 1u < totalV) {
+                            r3 += r6;
+                            r8 += r9;
+                            r9 += r10;
+                        }
+                    }
+                    // Advance state pointers identically to the general loop:
+                    r26 += u32(ctr) * 14u;
+                    r23 += u32(ctr) * 2u;
+                    r21 -= u32(ctr) * 2u;
+                    r24 += u32(ctr);
+                    r25 += u32(ctr);
+                    const u32 cU = u32(ctr);
+                    if (cU > 0u) {
+                        // Track r22/r27/r28 advances across ctr iterations (same as general loop)
+                        for (s32 iter = 0; iter < ctr; ++iter) {
+                            r28 = r27;
+                            r27 += 7u;
+                            r22 -= 1u;
+                            if (r22 == 0u) r27 -= r20;
+                        }
+                    }
+                } else {
                 for (s32 iter = 0; iter < ctr; ++iter) {
                     curIter = iter;
                     if (!emitEven()) { ok = false; break; }
@@ -1507,9 +1730,11 @@ void hle_TerrainStrip3494Hot(Ctx& c) {
                     if (--r22 == 0u) r27 -= r20;
                     if (--r21 == 0u) r26 -= r19;
                 }
-
                 curIter = ctr;
-                if (ok && emitEven()) [[likely]] {
+                if (ok) ok = emitEven();
+                }
+
+                if (ok) [[likely]] {
                     r26 += 7u; r23 += 1u; r21 -= 1u;
                     st32be(w11 + 0, r28);
                     st32be(w11 + 4, r27);
@@ -1578,8 +1803,9 @@ void hle_TerrainStrip37DCHot(Ctx& c) {
                 u8 scratch[257 * 11];
                 u8* buf=scratch;
 #ifdef __SWITCH__
-                // Reserve the worst case. Only commit bytes actually emitted.
-                if(s136::on(s136::Stage138)) buf=gxPacketSpace(scratch,sizeof(scratch));
+                // RL-NX (Stage163): Reserve exact strip byte count instead of full 2827B scratch so direct commit hits near ring wrap.
+                const u32 stripMaxBytes = (u32(ctr) * 2u + 1u) * 11u;
+                if(s136::on(s136::Stage138)) buf=gxPacketSpace(scratch, stripMaxBytes);
 #endif
                 u8* out = buf;
                 bool ok = true;
@@ -1670,6 +1896,51 @@ void hle_TerrainStrip37DCHot(Ctx& c) {
                     return true;
                 };
 
+                // RL-NX (Stage163): Pure unblended (r8 <= 0 everywhere) all-linear fast-path in 37DC.
+                bool allRawLeZero = false;
+                if (v26Seg0 && !rew26 && c23Base) {
+                    const s64 N = s64(ctr) * 2;
+                    const s64 sR8 = s32(r8), sR9 = s32(r9), sR10 = s32(r10);
+                    const s64 endR8 = sR8 + N * sR9 + (N * (N - 1) / 2) * sR10;
+                    if (sR8 <= 0 && endR8 <= 0 && endR8 >= -2147483648LL) {
+                        if (sR10 >= 0) {
+                            s64 minR8 = std::min(sR8, endR8);
+                            if (sR10 > 0 && sR9 < 0) {
+                                const s64 kMin = std::min(N, (-sR9 + sR10 - 1) / sR10); // RL-NX (Stage163): exact ceil div
+                                minR8 = std::min(minR8, sR8 + kMin * sR9 + (kMin * (kMin - 1) / 2) * sR10);
+                            }
+                            if (minR8 >= -2147483648LL) allRawLeZero = true;
+                        } else if (sR9 <= 0) {
+                            allRawLeZero = true;
+                        }
+                    }
+                }
+                if (allRawLeZero) {
+                    const u8* p26 = v26Seg0;
+                    const u8* p23 = c23Base;
+                    const u32 totalV = u32(ctr) * 2u + 1u;
+                    for (u32 k = 0; k < totalV; ++k) {
+                        out = emitTerrainVertRaw(out, r3, r4, p26, p23, blendFull);
+                        p26 += 7u;
+                        p23 += 1u;
+                        if (k + 1u < totalV) {
+                            r3 += r6;
+                            r8 += r9;
+                            r9 += r10;
+                        }
+                    }
+                    r26 += u32(ctr) * 14u;
+                    r23 += u32(ctr) * 2u;
+                    r20 -= u32(ctr) * 2u;
+                    r24 += u32(ctr);
+                    r25 += u32(ctr);
+                    for (s32 iter = 0; iter < ctr; ++iter) {
+                        r28 += 7u;
+                        if (--r22 == 0u) r28 -= r19;
+                        r27 += 7u;
+                        if (--r21 == 0u) r27 -= r19;
+                    }
+                } else {
                 for (s32 iter = 0; iter < ctr; ++iter) {
                     if (!emitVert(iter == 0 ? 0 : 1)) { ok = false; break; }
                     r3 += r6; r8 += r9; r9 += r10;
@@ -1683,8 +1954,10 @@ void hle_TerrainStrip37DCHot(Ctx& c) {
                     if (--r21 == 0u) r27 -= r19;
                     if (--r20 == 0u) r26 -= r18;
                 }
+                if (ok) ok = emitVert(2);
+                }
 
-                if (ok && emitVert(2)) [[likely]] {
+                if (ok) [[likely]] {
                     r26 += 7u; r23 += 1u; r20 -= 1u;
                     st32be(w11 + 0, r28);
                     st32be(w11 + 8, r27);
@@ -1892,6 +2165,439 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
             u32 s40 = sA4;
             u32 r16 = c.r[16], r20 = c.r[20];
 
+            // RL-NX (Stage164/166): Bit-exact Core 1 + Core 2 row-split (40%/60%) supporting BOTH MEM1 and resident VM
+            // spans via nativeSpan() pre-resolution on Core 1 (safe while Core 1 joins synchronously).
+            const u32 numRows = (s32(sA8) < s32(sA4) || s32(r8) <= 0)
+                                    ? 0u
+                                    : (u32(s32(sA8) - s32(sA4)) / r8 + 1u);
+            const u8* const spanMem = (numRows >= 8u && s32(r8) > 0 && s32(sA0) > 0 && (sA0 & 1u) == 0u && sA0 <= 64u &&
+                                       r6 > 0u && r6 <= 512u && r4 > 0u && r4 <= r6 && c.r[5] > 0u && c.r[5] <= r6)
+                                          ? nativeSpan(r10, sA0 * 4u, false)
+                                          : nullptr;
+            if (spanMem) [[likely]] {
+                const u32 numSpans = sA0 >> 1;
+                u32 rowOutBytes = 0u;
+                bool spanOk = true;
+                for (u32 j = 0u; j < numSpans; ++j) {
+                    const u32 spS = ld32be(spanMem + j * 8u);
+                    const u32 spE = ld32be(spanMem + j * 8u + 4u) + 1u;
+                    const u32 r26s = ((spS << 7) & 0xFFFFFF80u) - r8;
+                    const u32 r17s = ((spE << 7) & 0xFFFFFF80u) + r8;
+                    if (s32(r26s) <= s32(r17s)) {
+                        const u32 cnt = u32(s32(r17s) - s32(r26s)) / r8 + 1u;
+                        if (cnt > 0x100000u) { spanOk = false; break; }
+                        rowOutBytes += cnt;
+                    }
+                }
+                const s32 minTblIdx = s32(sA4 - r8) >> 7;
+                const s32 maxTblIdx = s32(sA8 + r8) >> 7;
+                const u32 tblCount = (minTblIdx <= maxTblIdx) ? u32(maxTblIdx - minTblIdx + 1) : 0u;
+                const u32 ringCells = r6 * r6;
+                const u32 ringBytes = 7u * ringCells;
+                const u32 ringBase = r3 - 7u * ((r6 - r4) + (r6 - c.r[5]) * r6);
+                const u64 totalOut64 = u64(numRows) * u64(rowOutBytes);
+                u8* const outMem = (spanOk && rowOutBytes >= 2u && totalOut64 <= 0x1800000u && tblCount > 0u && tblCount <= 256u)
+                                       ? nativeSpan(r7, u32(totalOut64), true)
+                                       : nullptr;
+                const u8* const tableMem = outMem ? nativeSpan(tableArr + u32(minTblIdx << 2), tblCount * 4u, false) : nullptr;
+                const u8* const ringMem = tableMem ? nativeSpan(ringBase, ringBytes, false) : nullptr;
+                if (ringMem) [[likely]] {
+                    const u32 totalOutBytes = u32(totalOut64);
+                    // Pre-resolve any non-MEM1 RLE table pointers referenced by tableMem (read-only, safe during join).
+                    struct TblSpan166 { u32 guest; const u8* host; u32 len; };
+                    TblSpan166 tblSpans[64];
+                    u32 numTblSpans = 0u;
+                    for (u32 ti = 0u; ti < tblCount; ++ti) {
+                        const u32 tg = ld32be(tableMem + ti * 4u);
+                        if (!tg || inArenaN(tg, 4u)) continue;
+                        bool seen = false;
+                        for (u32 k = 0u; k < numTblSpans; ++k) if (tblSpans[k].guest == tg) { seen = true; break; }
+                        if (seen || numTblSpans >= 64u) continue;
+                        const u8* th = nullptr;
+                        u32 tlen = 0u;
+                        for (u32 tryLen : { 0x10000u, 0x4000u, 0x1000u, 0x400u }) {
+                            th = nativeSpan(tg, tryLen, false);
+                            if (th) { tlen = tryLen; break; }
+                        }
+                        if (th) tblSpans[numTblSpans++] = {tg, th, tlen};
+                    }
+                    const u32 mid = std::max(1u, (numRows * 2u) / 5u);
+                    // Advance (s30, r3, s3C, s38) to row mid-1, mid, and numRows (for final c.r[3]).
+                    u32 curS30 = s30, curR3 = r3, curS3C = s3C, curS38 = s38;
+                    u32 prevS30 = 0, prevR3 = 0, prevS3C = 0, prevS38 = 0;
+                    u32 midS30 = 0, midR3 = 0, midS3C = 0, midS38 = 0;
+                    for (u32 k = 0u; k < numRows; ++k) {
+                        if (k == mid - 1u) { prevS30 = curS30; prevR3 = curR3; prevS3C = curS3C; prevS38 = curS38; }
+                        if (k == mid)      { midS30 = curS30;  midR3 = curR3;  midS3C = curS3C;  midS38 = curS38;  }
+                        curS30 -= 1u;
+                        curR3 = curS3C;
+                        curS3C = curS38;
+                        const u32 rStep = (curS30 == 0u) ? s48 : r6;
+                        curS38 += u32(s32(rStep) * 7);
+                    }
+                    const u32 finalR3 = curR3;
+
+                    auto resolveTbl = [M, &tblSpans, numTblSpans](u32 tbl, u32 off, u32 len) -> const u8* {
+                        const u32 addr = tbl + off;
+                        if (inArenaN(addr, len)) return arenaPtrM(M, addr);
+                        for (u32 k = 0u; k < numTblSpans; ++k) {
+                            if (tblSpans[k].guest == tbl && off <= tblSpans[k].len && tblSpans[k].len - off >= len)
+                                return tblSpans[k].host + off;
+                        }
+                        return nullptr;
+                    };
+                    auto decodeRowSpan = [ringMem, ringBase, ringBytes, &resolveTbl, r5, r22, r23, r24](u32 rowPtr, u32 tbl, u32 col, bool& ok) -> u32 {
+                        const u32 rOff = (rowPtr + 4u) - ringBase;
+                        if (rOff > ringBytes || ringBytes - rOff < 3u) { ok = false; return 0u; }
+                        const u8* rp = ringMem + rOff;
+                        u32 val = rp[0];
+                        const s32 cnt = s32(s8(rp[1]));
+                        if (cnt > 0) {
+                            const u32 extra = rp[2];
+                            const u32 offInTbl = (col << 1) & 0xFFFFFFFEu;
+                            const u8* offP = resolveTbl(tbl, offInTbl, 2u);
+                            if (!offP) { ok = false; return 0u; }
+                            u16 off16; std::memcpy(&off16, offP, 2);
+                            const u32 runOff = u32(__builtin_bswap16(off16)) + extra;
+                            const u8* runPtr = resolveTbl(tbl, runOff, u32(cnt));
+                            if (!runPtr) { ok = false; return 0u; }
+                            for (s32 k = 0; k < cnt; ++k) {
+                                const u32 b = runPtr[k];
+                                if (s32(b) > s32(r5)) {
+                                    if (r23 == b) val = (val == 0u) ? r22 : r24;
+                                    break;
+                                }
+                                val ^= 0xFFu;
+                            }
+                        }
+                        return val;
+                    };
+
+                    // Compute exact (r16_mid, r20_mid) from the last 2 pixels of row mid - 1 (~20-40 ns).
+                    bool seedOk = true;
+                    u32 seedR16 = 0u, seedR20 = 0u;
+                    {
+                        const u32 s40p = sA4 + (mid - 1u) * r8;
+                        const u32 pR21 = ld32be(tableMem + u32((s32(s40p - r8) >> 7) - minTblIdx) * 4u);
+                        const u32 pR18 = ld32be(tableMem + u32((s32(s40p) >> 7) - minTblIdx) * 4u);
+                        const u32 pR19 = ld32be(tableMem + u32((s32(s40p + r8) >> 7) - minTblIdx) * 4u);
+                        u32 pr3 = prevR3, pr28 = prevS3C, pr29 = prevS38;
+                        u32 ps44 = 0u, pr25 = r4, pixIdx = 0u;
+                        const u32 need0 = rowOutBytes - 2u, need1 = rowOutBytes - 1u;
+                        while (s32(ps44) < s32(sA0) && seedOk) {
+                            const u32 spOff = ps44 * 4u;
+                            const u32 spS = ld32be(spanMem + spOff);
+                            const u32 spE = ld32be(spanMem + spOff + 4u) + 1u;
+                            u32 pr26 = ((spS << 7) & 0xFFFFFF80u) - r8;
+                            const u32 pr17 = ((spE << 7) & 0xFFFFFF80u) + r8;
+                            while (s32(pr26) <= s32(pr17)) {
+                                if (pixIdx == need0 || pixIdx == need1) {
+                                    const u32 rOff5 = (pr3 + 5u) - ringBase;
+                                    if (rOff5 > ringBytes || ringBytes - rOff5 < 2u) { seedOk = false; break; }
+                                    u16 v5u; std::memcpy(&v5u, ringMem + rOff5, 2);
+                                    const s32 v5 = s32(s16(__builtin_bswap16(v5u)));
+                                    u32 r0;
+                                    if (v5 < 0) {
+                                        r0 = u32(-v5);
+                                    } else {
+                                        const u32 col = u32(s32(pr26) >> 7);
+                                        const u32 v0 = decodeRowSpan(pr3, pR21, col, seedOk);
+                                        const u32 v1 = decodeRowSpan(pr28, pR18, col, seedOk);
+                                        const u32 v2 = decodeRowSpan(pr29, pR19, col, seedOk);
+                                        if (!seedOk) break;
+                                        r0 = v0 + ((v1 << 1) & 0xFFFFFFFEu) + v2;
+                                    }
+                                    if (pixIdx == need0) seedR16 = r0;
+                                    else seedR20 = r0;
+                                }
+                                ++pixIdx;
+                                pr25 -= 1u;
+                                const u32 adv = (pr25 == 0u) ? r15 : 1u;
+                                const u32 adv7 = u32(s32(adv) * 7);
+                                pr3 += adv7; pr28 += adv7; pr29 += adv7;
+                                pr26 += r8;
+                            }
+                            if (s32(ps44) < s32(s4C)) {
+                                if (s32(pr25) <= 0) pr25 += r6;
+                                const u32 gap = ld32be(spanMem + spOff + 8u) - ld32be(spanMem + spOff + 4u) - 1u;
+                                const u32 gsh = (gap << 7) & 0xFFFFFF80u;
+                                const u32 sh = (r9 & 0x20u) ? ((s32(gsh) < 0) ? ~0u : 0u) : u32(s32(gsh) >> (r9 & 0x1Fu));
+                                u32 skip = sh - 3u;
+                                pr25 -= skip;
+                                if (s32(pr25) <= 0) skip -= r6;
+                                const u32 skip7 = u32(s32(skip) * 7);
+                                pr3 += skip7; pr28 += skip7; pr29 += skip7;
+                            }
+                            ps44 += 2u;
+                        }
+                    }
+
+                    if (seedOk) [[likely]] {
+                        struct ShadowSlice {
+                            u8* M;
+                            const u8* spanMem;
+                            u8* outMem;
+                            const u8* tableMem;
+                            const u8* ringMem;
+                            const TblSpan166* tblSpans;
+                            u32 numTblSpans, ringBase, ringBytes, outBase, outBytes;
+                            s32 minTblIdx;
+                            u32 r5, r22, r23, r24, r4, r6, r8, r9, r15, s48, s4C, sA0;
+                            bool fast142;
+                            unsigned shift142;
+                            u32 startRow, endRow;
+                            u32 s30, r3, s3C, s38, s40, r7, r16, r20;
+                            bool aborted;
+                        };
+                        auto runSlice = [](void* vp) {
+                            auto& s = *static_cast<ShadowSlice*>(vp);
+                            u8* const M = s.M;
+                            auto resTbl = [&](u32 tbl, u32 off, u32 len) __attribute__((always_inline)) -> const u8* {
+                                const u32 addr = tbl + off;
+                                if (inArenaN(addr, len)) return arenaPtrM(M, addr);
+                                for (u32 k = 0u; k < s.numTblSpans; ++k) {
+                                    if (s.tblSpans[k].guest == tbl && off <= s.tblSpans[k].len && s.tblSpans[k].len - off >= len)
+                                        return s.tblSpans[k].host + off;
+                                }
+                                return nullptr;
+                            };
+                            auto dec = [&](u32 rowPtr, u32 tbl, u32 col) __attribute__((always_inline)) -> u32 {
+                                const u32 rOff = (rowPtr + 4u) - s.ringBase;
+                                if (rOff > s.ringBytes || s.ringBytes - rOff < 3u) { s.aborted = true; return 0u; }
+                                const u8* rp = s.ringMem + rOff;
+                                u32 val = rp[0];
+                                const s32 cnt = s32(s8(rp[1]));
+                                if (cnt > 0) {
+                                    const u32 extra = rp[2];
+                                    const u8* offP = resTbl(tbl, (col << 1) & 0xFFFFFFFEu, 2u);
+                                    if (!offP) { s.aborted = true; return 0u; }
+                                    u16 off16; std::memcpy(&off16, offP, 2);
+                                    const u8* runPtr = resTbl(tbl, u32(__builtin_bswap16(off16)) + extra, u32(cnt));
+                                    if (!runPtr) { s.aborted = true; return 0u; }
+                                    for (s32 k = 0; k < cnt; ++k) {
+                                        const u32 b = runPtr[k];
+                                        if (s32(b) > s32(s.r5)) {
+                                            if (s.r23 == b) val = (val == 0u) ? s.r22 : s.r24;
+                                            break;
+                                        }
+                                        val ^= 0xFFu;
+                                    }
+                                }
+                                return val;
+                            };
+                            u32 sr3 = s.r3, ss3C = s.s3C, ss38 = s.s38, ss30 = s.s30, ss40 = s.s40;
+                            u32 sr7 = s.r7, sr16 = s.r16, sr20 = s.r20;
+                            u32 sr18 = ld32be(s.tableMem + u32((s32(ss40 - s.r8) >> 7) - s.minTblIdx) * 4u);
+                            u32 sr19 = ld32be(s.tableMem + u32((s32(ss40) >> 7) - s.minTblIdx) * 4u);
+                            for (u32 row = s.startRow; row < s.endRow; ++row) {
+                                const u32 sr21 = sr18;
+                                sr18 = sr19;
+                                sr19 = ld32be(s.tableMem + u32((s32(ss40 + s.r8) >> 7) - s.minTblIdx) * 4u);
+                                u32 sr28 = ss3C, sr29 = ss38;
+                                u32 ss44 = 0u, sr25 = s.r4;
+                                while (s32(ss44) < s32(s.sA0)) {
+                                    const u32 spOff = ss44 * 4u;
+                                    const u32 spS = ld32be(s.spanMem + spOff);
+                                    const u32 spE = ld32be(s.spanMem + spOff + 4u) + 1u;
+                                    u32 sr26 = ((spS << 7) & 0xFFFFFF80u) - s.r8;
+                                    const u32 sr17 = ((spE << 7) & 0xFFFFFF80u) + s.r8;
+                                    bool tryFlat = s.fast142;
+                                    u32 flatStreak = 0u;
+                                    while (s32(sr26) <= s32(sr17)) {
+                                        if (tryFlat) {
+                                            u32 n = ((sr17 - sr26) >> s.shift142);
+                                            if (n > 128u) n = 128u;
+                                            if (sr25 && n >= sr25) n = sr25 - 1u;
+                                            u32 done = 0u;
+                                            if (n >= 4u) {
+                                                const u32 bytes = 7u * n - 4u;
+                                                const u32 offA = (sr3 + 4u) - s.ringBase;
+                                                const u32 offB = (sr28 + 4u) - s.ringBase;
+                                                const u32 offD = (sr29 + 4u) - s.ringBase;
+                                                const u32 offO = sr7 - s.outBase;
+                                                if (offA <= s.ringBytes && s.ringBytes - offA >= bytes &&
+                                                    offB <= s.ringBytes && s.ringBytes - offB >= bytes &&
+                                                    offD <= s.ringBytes && s.ringBytes - offD >= bytes &&
+                                                    offO <= s.outBytes && s.outBytes - offO >= n) [[likely]] {
+                                                    const u8* a = s.ringMem + offA;
+                                                    const u8* b = s.ringMem + offB;
+                                                    const u8* d = s.ringMem + offD;
+                                                    u8* dst = s.outMem + offO;
+#if defined(__aarch64__)
+                                                    if (done + 8u <= n && 7u * done + 51u <= bytes) {
+                                                        static constexpr u8 kIdx7[16] = {
+                                                            0, 7, 14, 21, 28, 35, 42, 62,
+                                                            1, 8, 15, 22, 29, 36, 43, 63
+                                                        };
+                                                        const uint8x16_t idx7 = vld1q_u8(kIdx7);
+                                                        const int8x8_t zeroS8 = vdup_n_s8(0);
+                                                        uint16x8_t carry = vsetq_lane_u16(u16(sr20), vsetq_lane_u16(u16(sr16), vdupq_n_u16(0), 6), 7);
+                                                        while (done + 8u <= n && 7u * done + 51u <= bytes) {
+                                                            const u32 k = 7u * done;
+                                                            const uint8x16x4_t ta = {{ vld1q_u8(a + k), vld1q_u8(a + k + 16), vld1q_u8(a + k + 32), vld1q_u8(a + k + 35) }};
+                                                            const uint8x16x4_t tb = {{ vld1q_u8(b + k), vld1q_u8(b + k + 16), vld1q_u8(b + k + 32), vld1q_u8(b + k + 35) }};
+                                                            const uint8x16x4_t td = {{ vld1q_u8(d + k), vld1q_u8(d + k + 16), vld1q_u8(d + k + 32), vld1q_u8(d + k + 35) }};
+                                                            const uint8x16_t ga = vqtbl4q_u8(ta, idx7);
+                                                            const uint8x16_t gb = vqtbl4q_u8(tb, idx7);
+                                                            const uint8x16_t gd = vqtbl4q_u8(td, idx7);
+                                                            const uint8x8_t aCnt = vget_high_u8(ga);
+                                                            const int8x8_t bCnt = vreinterpret_s8_u8(vget_high_u8(gb));
+                                                            const int8x8_t dCnt = vreinterpret_s8_u8(vget_high_u8(gd));
+                                                            const uint8x8_t bad = vorr_u8(aCnt, vorr_u8(vcgt_s8(bCnt, zeroS8), vcgt_s8(dCnt, zeroS8)));
+                                                            if (vmaxv_u8(bad) != 0u) break;
+                                                            const uint8x8_t av = vget_low_u8(ga);
+                                                            const uint8x8_t bv = vget_low_u8(gb);
+                                                            const uint8x8_t dv = vget_low_u8(gd);
+                                                            const uint16x8_t v = vaddq_u16(vaddl_u8(av, dv), vshll_n_u8(bv, 1));
+                                                            const uint16x8_t v1 = vextq_u16(carry, v, 7);
+                                                            const uint16x8_t v2 = vextq_u16(carry, v, 6);
+                                                            const uint16x8_t h = vaddq_u16(vaddq_u16(v2, v), vshlq_n_u16(v1, 1));
+                                                            vst1_u8(dst + done, vshrn_n_u16(h, 4));
+                                                            carry = v;
+                                                            done += 8u;
+                                                        }
+                                                        sr16 = vgetq_lane_u16(carry, 6);
+                                                        sr20 = vgetq_lane_u16(carry, 7);
+                                                    }
+#endif
+                                                    while (done + 4u <= n) {
+                                                        const u32 k = 7u * done;
+                                                        if ((a[k+1] | a[k+8] | a[k+15] | a[k+22]) == 0u &&
+                                                            s8(b[k+1]) <= 0 && s8(b[k+8]) <= 0 && s8(b[k+15]) <= 0 && s8(b[k+22]) <= 0 &&
+                                                            s8(d[k+1]) <= 0 && s8(d[k+8]) <= 0 && s8(d[k+15]) <= 0 && s8(d[k+22]) <= 0) [[likely]] {
+                                                            const u32 v0 = u32(a[k])    + (u32(b[k])    << 1) + u32(d[k]);
+                                                            const u32 v1 = u32(a[k+7])  + (u32(b[k+7])  << 1) + u32(d[k+7]);
+                                                            const u32 v2 = u32(a[k+14]) + (u32(b[k+14]) << 1) + u32(d[k+14]);
+                                                            const u32 v3 = u32(a[k+21]) + (u32(b[k+21]) << 1) + u32(d[k+21]);
+                                                            const u32 o0 = (sr16 + (sr20 << 1) + v0) >> 4;
+                                                            const u32 o1 = (sr20 + (v0  << 1) + v1) >> 4;
+                                                            const u32 o2 = (v0  + (v1  << 1) + v2) >> 4;
+                                                            const u32 o3 = (v1  + (v2  << 1) + v3) >> 4;
+                                                            const u32 packed = (o0 & 0xFFu) | ((o1 & 0xFFu) << 8) |
+                                                                               ((o2 & 0xFFu) << 16) | ((o3 & 0xFFu) << 24);
+                                                            std::memcpy(dst + done, &packed, 4);
+                                                            sr16 = v2;
+                                                            sr20 = v3;
+                                                            done += 4u;
+                                                            continue;
+                                                        }
+                                                        break;
+                                                    }
+                                                    for (; done < n; ++done) {
+                                                        const u32 k = 7u * done;
+                                                        const s32 count = s8(a[k+1]);
+                                                        u32 value;
+                                                        if (count < 0) {
+                                                            value = u32(-(count * 256 + a[k+2]));
+                                                        } else {
+                                                            if (count || s8(b[k+1]) > 0 || s8(d[k+1]) > 0) break;
+                                                            value = a[k] + 2u * b[k] + d[k];
+                                                        }
+                                                        dst[done] = u8((sr16 + 2u * sr20 + value) >> 4);
+                                                        sr16 = sr20;
+                                                        sr20 = value;
+                                                    }
+                                                }
+                                            }
+                                            sr3 += 7u * done;
+                                            sr28 += 7u * done;
+                                            sr29 += 7u * done;
+                                            sr7 += done;
+                                            sr25 -= done;
+                                            sr26 += s.r8 * done;
+                                            tryFlat = done >= 4u || sr25 == 1u;
+                                            flatStreak = 0u;
+                                        }
+                                        const u32 off5 = (sr3 + 5u) - s.ringBase;
+                                        if (off5 > s.ringBytes || s.ringBytes - off5 < 2u) { s.aborted = true; return; }
+                                        u16 v5u; std::memcpy(&v5u, s.ringMem + off5, 2);
+                                        const s32 v5 = s32(s16(__builtin_bswap16(v5u)));
+                                        u32 r0;
+                                        if (v5 < 0) {
+                                            r0 = u32(-v5);
+                                            flatStreak = 0u;
+                                        } else {
+                                            const u32 col = u32(s32(sr26) >> 7);
+                                            const u32 v0 = dec(sr3, sr21, col);
+                                            const u32 v1 = dec(sr28, sr18, col);
+                                            const u32 v2 = dec(sr29, sr19, col);
+                                            if (s.aborted) return;
+                                            r0 = v0 + ((v1 << 1) & 0xFFFFFFFEu) + v2;
+                                            const u32 o28 = (sr28 + 5u) - s.ringBase;
+                                            const u32 o29 = (sr29 + 5u) - s.ringBase;
+                                            if (s.fast142 && !tryFlat && s.ringMem[off5] == 0u &&
+                                                o28 < s.ringBytes && s8(s.ringMem[o28]) <= 0 &&
+                                                o29 < s.ringBytes && s8(s.ringMem[o29]) <= 0) {
+                                                if (++flatStreak >= 2u) { tryFlat = true; flatStreak = 0u; }
+                                            } else {
+                                                flatStreak = 0u;
+                                            }
+                                        }
+                                        const u32 oOut = sr7 - s.outBase;
+                                        if (oOut >= s.outBytes) { s.aborted = true; return; }
+                                        s.outMem[oOut] = u8(s32(sr16 + ((sr20 << 1) & 0xFFFFFFFEu) + r0) >> 4);
+                                        ++sr7;
+                                        sr16 = sr20;
+                                        sr20 = r0;
+                                        sr25 -= 1u;
+                                        const u32 adv = (sr25 == 0u) ? s.r15 : 1u;
+                                        const u32 adv7 = u32(s32(adv) * 7);
+                                        sr3 += adv7; sr28 += adv7; sr29 += adv7;
+                                        sr26 += s.r8;
+                                    }
+                                    if (s32(ss44) < s32(s.s4C)) {
+                                        if (s32(sr25) <= 0) sr25 += s.r6;
+                                        const u32 gap = ld32be(s.spanMem + spOff + 8u) - ld32be(s.spanMem + spOff + 4u) - 1u;
+                                        const u32 gsh = (gap << 7) & 0xFFFFFF80u;
+                                        const u32 sh = (s.r9 & 0x20u) ? ((s32(gsh) < 0) ? ~0u : 0u) : u32(s32(gsh) >> (s.r9 & 0x1Fu));
+                                        u32 skip = sh - 3u;
+                                        sr25 -= skip;
+                                        if (s32(sr25) <= 0) skip -= s.r6;
+                                        const u32 skip7 = u32(s32(skip) * 7);
+                                        sr3 += skip7; sr28 += skip7; sr29 += skip7;
+                                    }
+                                    ss44 += 2u;
+                                }
+                                ss30 -= 1u;
+                                sr3 = ss3C;
+                                ss3C = ss38;
+                                const u32 rStep = (ss30 == 0u) ? s.s48 : s.r6;
+                                ss38 += u32(s32(rStep) * 7);
+                                ss40 += s.r8;
+                            }
+                            s.r16 = sr16; s.r20 = sr20;
+                        };
+                        ShadowSlice callerSlice{
+                            M, spanMem, outMem, tableMem, ringMem, tblSpans, numTblSpans,
+                            ringBase, ringBytes, r7, totalOutBytes, minTblIdx,
+                            r5, r22, r23, r24, r4, r6, r8, r9, r15, s48, s4C, sA0,
+                            fast142, shift142, 0u, mid, s30, r3, s3C, s38, sA4, r7, r16, r20, false
+                        };
+                        ShadowSlice workerSlice{
+                            M, spanMem, outMem, tableMem, ringMem, tblSpans, numTblSpans,
+                            ringBase, ringBytes, r7, totalOutBytes, minTblIdx,
+                            r5, r22, r23, r24, r4, r6, r8, r9, r15, s48, s4C, sA0,
+                            fast142, shift142, mid, numRows, midS30, midR3, midS3C, midS38,
+                            sA4 + mid * r8, r7 + mid * rowOutBytes, seedR16, seedR20, false
+                        };
+                        if (rlnxNativeCore2(runSlice, &workerSlice, runSlice, &callerSlice)) {
+                            if (!callerSlice.aborted && !workerSlice.aborted) [[likely]] {
+                                c.r[3] = finalR3;
+                                return;
+                            }
+                            // If only worker aborted, finish [mid, numRows) serially below.
+                            if (!callerSlice.aborted && workerSlice.aborted) {
+                                s30 = midS30; r3 = midR3; s3C = midS3C; s38 = midS38;
+                                s40 = sA4 + mid * r8; r7 = r7 + mid * rowOutBytes;
+                                r16 = callerSlice.r16; r20 = callerSlice.r20;
+                                r18 = rd32Fast(tableArr + u32((s32(s40 - r8) >> 7) << 2));
+                                r19 = rd32Fast(tableArr + u32((s32(s40) >> 7) << 2));
+                            }
+                        }
+                    }
+                }
+            }
+
             while (s32(s40) <= s32(sA8)) {
                 const u32 r21 = r18;
                 r18 = r19;
@@ -1904,6 +2610,7 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                     u32 r26 = ((spanStart << 7) & 0xFFFFFF80u) - r8;
                     const u32 r17 = ((spanEnd << 7) & 0xFFFFFF80u) + r8;
                     bool tryFlat = fast142;
+                    u32 flatStreak = 0; // RL-NX (Stage162): re-enable NEON flat-run after 2 flat scalar pixels
                     while (s32(r26) <= s32(r17)) {
                         if (tryFlat) {
                             // Leave the last pixel before a rewind to the scalar advance.
@@ -1935,6 +2642,46 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                                 const u8* d = fastReadSpanLeaf(r29+4,bytes);
                                 u8* dst = fastWriteSpanLeaf(r7,n);
                                 if (a && b && d && dst) {
+                                    // RL-NX (Stage160/162): 8-pixel AArch64 NEON vqtbl4q_u8 flat-run binomial filter.
+                                    // Load 4th vector at +35 (bytes 35..50 -> lanes 62,63) so bound is exact 51B (not 64B),
+                                    // and keep `carry` in a NEON register across iterations (zero stack store/reload).
+#if defined(__aarch64__)
+                                    if (done + 8u <= n && 7u * done + 51u <= bytes) {
+                                        static constexpr u8 kIdx7[16] = {
+                                            0, 7, 14, 21, 28, 35, 42, 62,
+                                            1, 8, 15, 22, 29, 36, 43, 63
+                                        };
+                                        const uint8x16_t idx7 = vld1q_u8(kIdx7);
+                                        const int8x8_t zeroS8 = vdup_n_s8(0);
+                                        uint16x8_t carry = vsetq_lane_u16(u16(r20), vsetq_lane_u16(u16(r16), vdupq_n_u16(0), 6), 7);
+                                        while (done + 8u <= n && 7u * done + 51u <= bytes) {
+                                            const u32 k = 7u * done;
+                                            const uint8x16x4_t ta = {{ vld1q_u8(a + k), vld1q_u8(a + k + 16), vld1q_u8(a + k + 32), vld1q_u8(a + k + 35) }};
+                                            const uint8x16x4_t tb = {{ vld1q_u8(b + k), vld1q_u8(b + k + 16), vld1q_u8(b + k + 32), vld1q_u8(b + k + 35) }};
+                                            const uint8x16x4_t td = {{ vld1q_u8(d + k), vld1q_u8(d + k + 16), vld1q_u8(d + k + 32), vld1q_u8(d + k + 35) }};
+                                            const uint8x16_t ga = vqtbl4q_u8(ta, idx7);
+                                            const uint8x16_t gb = vqtbl4q_u8(tb, idx7);
+                                            const uint8x16_t gd = vqtbl4q_u8(td, idx7);
+                                            const uint8x8_t aCnt = vget_high_u8(ga);
+                                            const int8x8_t bCnt = vreinterpret_s8_u8(vget_high_u8(gb));
+                                            const int8x8_t dCnt = vreinterpret_s8_u8(vget_high_u8(gd));
+                                            const uint8x8_t bad = vorr_u8(aCnt, vorr_u8(vcgt_s8(bCnt, zeroS8), vcgt_s8(dCnt, zeroS8)));
+                                            if (vmaxv_u8(bad) != 0u) break;
+                                            const uint8x8_t av = vget_low_u8(ga);
+                                            const uint8x8_t bv = vget_low_u8(gb);
+                                            const uint8x8_t dv = vget_low_u8(gd);
+                                            const uint16x8_t v = vaddq_u16(vaddl_u8(av, dv), vshll_n_u8(bv, 1));
+                                            const uint16x8_t v1 = vextq_u16(carry, v, 7);
+                                            const uint16x8_t v2 = vextq_u16(carry, v, 6);
+                                            const uint16x8_t h = vaddq_u16(vaddq_u16(v2, v), vshlq_n_u16(v1, 1));
+                                            vst1_u8(dst + done, vshrn_n_u16(h, 4));
+                                            carry = v;
+                                            done += 8u;
+                                        }
+                                        r16 = vgetq_lane_u16(carry, 6);
+                                        r20 = vgetq_lane_u16(carry, 7);
+                                    }
+#endif
                                     // RL-NX (Stage155): 4-pixel unrolled flat-run filter with branchless packed store.
                                     while (done + 4u <= n) {
                                         const u32 k = 7u * done;
@@ -1984,18 +2731,26 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                             flatPixels += done;
                             // Avoid probing every compressed pixel or failed VM span.
                             tryFlat = done >= 4 || r25 == 1;
+                            flatStreak = 0;
                         }
                         ++scalarPixels;
                         const s32 v5 = s32(s16(rd16Fast(r3 + 5u)));
                         u32 r0;
                         if (v5 < 0) {
                             r0 = u32(-v5);
+                            flatStreak = 0;
                         } else {
                             const u32 col = u32(s32(r26) >> 7);
                             const u32 v0 = decodeRow(r3, r21, col);
                             const u32 v1 = decodeRow(r28, r18, col);
                             const u32 v2 = decodeRow(r29, r19, col);
                             r0 = v0 + ((v1 << 1) & 0xFFFFFFFEu) + v2;
+                            // RL-NX (Stage162): Re-arm NEON flat-run after 2 consecutive uncompressed scalar pixels.
+                            if (fast142 && !tryFlat && rd8Fast(r3 + 5u) == 0u && s8(rd8Fast(r28 + 5u)) <= 0 && s8(rd8Fast(r29 + 5u)) <= 0) {
+                                if (++flatStreak >= 2u) { tryFlat = true; flatStreak = 0; }
+                            } else {
+                                flatStreak = 0;
+                            }
                         }
                         const u32 outByte = u32(s32(r16 + ((r20 << 1) & 0xFFFFFFFEu) + r0) >> 4) & 0xFFu;
                         wr8Fast(r7++, outByte);

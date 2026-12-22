@@ -888,27 +888,25 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
   // RL-NX (Stage131/132/134): 512-entry direct-mapped O(1) hash cache covering BOTH regular and palette textures
   // across all slots (replaces 8-entry linear scan that thrashed on Hoth's 50-150 textures/frame),
   // with per-entry lastTouchedFrame so touch_bound_texture() runs at most once per frame per unique texture.
+  // RL-NX (Stage164): Drop redundant u64 generation (s_slotMruGen != s_bindGeneration clears all texObjId=0).
+  // Shrinks TexMruEntry 24 B -> 16 B and s_texMruTags 12 KB -> 8 KB (exact 4 entries per 64 B cache line).
   struct TexMruEntry {
     u32 texObjId = 0;
     u32 texDataVersion = 0;
     u32 tlutObjId = 0;
     u32 tlutDataVersion = 0;
-    u64 generation = 0;
   };
   struct TexMruPayload {
     u64 lastTouchedFrame = UINT64_MAX;
     GXTexObj_ obj{};
     gfx::TextureHandle ref;
   };
-  // Stage 144. Probe both small keys without walking through the texture
-  // objects. The way opposite the next victim is the last successful hit.
-  struct TexMruSet {
-    TexMruEntry way[2]{};
-    u8 nextWay = 0;
-    TexMruPayload payload[2]{};
-  };
+  // RL-NX (Stage144/162): Split hot tags (12 KB, L1D-resident on Cortex-A57) from cold payloads (~42 KB)
+  // so 2-way MRU probes never pull cold GXTexObj_/TextureHandle lines into L1D on misses.
   static constexpr size_t kTexMruSets = 256;
-  static std::array<TexMruSet, kTexMruSets> s_texMru{};
+  static std::array<std::array<TexMruEntry, 2>, kTexMruSets> s_texMruTags{};
+  static std::array<u8, kTexMruSets> s_texMruNext{};
+  static std::array<std::array<TexMruPayload, 2>, kTexMruSets> s_texMruPayloads{};
   static std::vector<gfx::TextureHandle> s_genPinnedRefs; // RL-NX (Stage133): Pins MRU TextureRefs for s_bindGeneration.
   static u64 s_slotMruGen = 0;
   if (s_slotMruGen != s_bindGeneration) {
@@ -916,12 +914,12 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
     dirtyMask = 0xFFu; // RL-NX (Stage155): generation bump forces full refresh of sampled slots.
     s_genPinnedRefs.clear();
     if (s_genPinnedRefs.capacity() < 1024) s_genPinnedRefs.reserve(1024);
-    for (auto& set : s_texMru) {
+    for (size_t s = 0; s < kTexMruSets; ++s) {
       for (int w = 0; w < 2; ++w) {
-        set.way[w].texObjId = 0;
-        set.payload[w].ref.reset();
+        s_texMruTags[s][w].texObjId = 0;
+        s_texMruPayloads[s][w].ref.reset();
       }
-      set.nextWay = 0;
+      s_texMruNext[s] = 0;
     }
   }
 
@@ -961,14 +959,15 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
 
     const size_t setIdx = static_cast<size_t>(((loadedObj.texObjId * 2654435761u) ^ (palTlutId * 2246822519u)) & (kTexMruSets - 1));
     if (canMru) {
-      auto& set = s_texMru[setIdx];
+      auto& tags = s_texMruTags[setIdx];
+      const u8 nextW = s_texMruNext[setIdx];
       bool mruHit = false;
       for (unsigned probe = 0; probe < 2; ++probe) {
-        const unsigned w = set.nextWay ^ 1u ^ probe;
-        auto& e = set.way[w];
+        const unsigned w = nextW ^ 1u ^ probe;
+        const auto& e = tags[w];
         if (e.texObjId == loadedObj.texObjId && e.texDataVersion == loadedObj.texDataVersion &&
-            e.tlutObjId == palTlutId && e.tlutDataVersion == palTlutVer && e.generation == s_bindGeneration) [[likely]] {
-          auto& payload = set.payload[w];
+            e.tlutObjId == palTlutId && e.tlutDataVersion == palTlutVer) [[likely]] {
+          auto& payload = s_texMruPayloads[setIdx][w];
           textureBind.texObj = payload.obj;
           textureBind.rawRef = payload.ref.get();
           textureBind.tlutObjId = palTlutId;
@@ -978,7 +977,7 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
             payload.lastTouchedFrame = s_frameCount;
             touch_bound_texture(loadedObj);
           }
-          set.nextWay = static_cast<u8>(w ^ 1);
+          s_texMruNext[setIdx] = static_cast<u8>(w ^ 1);
           mruHit = true;
           break;
         }
@@ -1017,11 +1016,11 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
     obj.mFormat = resolved_format_for_handle(handle);
     if (canMru && handle) {
       s_genPinnedRefs.push_back(handle);
-      auto& set = s_texMru[setIdx];
-      const u8 victim = (set.way[0].texObjId == 0) ? 0u : ((set.way[1].texObjId == 0) ? 1u : set.nextWay);
-      set.way[victim] = TexMruEntry{obj.texObjId, obj.texDataVersion, palTlutId, palTlutVer, s_bindGeneration};
-      set.payload[victim] = TexMruPayload{s_frameCount, obj, handle};
-      set.nextWay = static_cast<u8>(victim ^ 1);
+      auto& tags = s_texMruTags[setIdx];
+      const u8 victim = (tags[0].texObjId == 0) ? 0u : ((tags[1].texObjId == 0) ? 1u : s_texMruNext[setIdx]);
+      tags[victim] = TexMruEntry{obj.texObjId, obj.texDataVersion, palTlutId, palTlutVer};
+      s_texMruPayloads[setIdx][victim] = TexMruPayload{s_frameCount, obj, handle};
+      s_texMruNext[setIdx] = static_cast<u8>(victim ^ 1);
     }
     textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration, palTlutId, palTlutVer};
   }

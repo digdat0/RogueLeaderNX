@@ -1,4 +1,5 @@
 #include "regs.hpp"
+#include "command_processor.hpp" // RL-NX (Stage161c): flush_mtx_batch
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -281,6 +282,9 @@ void bp_clear_depth(u8, u32 value) noexcept { g_gxState.clearDepth = reg_get(val
 
 // EFB copy trigger (0x52)
 void bp_efb_copy(u8, u32 value) noexcept {
+#ifdef __SWITCH__
+  flush_mtx_batch(); // RL-NX (Stage161c): flush open matrix batch before EFB copy (all paths).
+#endif
   const bool clear = reg_get(value, 1, 11) != 0;
   if (reg_get(value, 1, 14) != 0) {
     copy_disp(clear);
@@ -1066,6 +1070,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
       g_gxState.dirty |= DirtyUniformMtx; // RL-NX (Stage154): posMtx-only uniform delta
       g_gxState.posMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
       ++g_gxState.posMtxGen;
+      ++g_gxState.posMtxSlotGen[mtxIdx]; // RL-NX (Stage162): per-slot gen for note_zfreeze_reference
     }
     return true;
   }
@@ -1101,7 +1106,17 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[i] = w;
       }
     } else {
-      for (u32 i = 0; i < len; i++) {
+      // RL-NX (Stage162): NEON fast path for little-endian texMtx (8 or 12 words).
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      u32 i = 0;
+      for (; i + 4 <= len; i += 4) {
+        uint32x4_t w = vld1q_u32(reinterpret_cast<const u32*>(data + i * 4));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+      for (; i < len; i++) {
         u32 w;
         std::memcpy(&w, data + i * 4, 4);
         diff |= (flat[i] ^ w);
@@ -1150,9 +1165,40 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = nrmBase % 9;
     CHECK(mtxIdx < MaxPnMtx, "XF: NrmMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 9, "XF: NrmMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    // RL-NX (Stage103): unrolled 3x3 -> 3x4 bulk u32 copy + bitwise-OR change detect (no /3 or %3).
+    // RL-NX (Stage103/162): NEON 3x3 -> 3x4 bulk u32 copy + XOR-OR change detect on AArch64.
     u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].nrm);
     u32 diff = 0;
+#if defined(__aarch64__)
+    if (e == std::endian::big) [[likely]] {
+      const uint32x4_t r0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data)));
+      const uint32x4_t r1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 12)));
+      const uint32x2_t r2a = vreinterpret_u32_u8(vrev32_u8(vld1_u8(data + 24)));
+      u32 w8; std::memcpy(&w8, data + 32, 4); w8 = __builtin_bswap32(w8);
+      const uint32x4_t mask3 = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u};
+      const uint32x4_t cur0 = vld1q_u32(flat);
+      const uint32x4_t cur1 = vld1q_u32(flat + 4);
+      const uint32x4_t out0 = vbslq_u32(mask3, r0, cur0);
+      const uint32x4_t out1 = vbslq_u32(mask3, r1, cur1);
+      vst1q_u32(flat, out0);
+      vst1q_u32(flat + 4, out1);
+      uint32x4_t dAcc = vorrq_u32(veorq_u32(cur0, out0), veorq_u32(cur1, out1));
+      diff = vmaxvq_u32(dAcc);
+      const u32 w6 = vget_lane_u32(r2a, 0), w7 = vget_lane_u32(r2a, 1);
+      diff |= (flat[8] ^ w6) | (flat[9] ^ w7) | (flat[10] ^ w8);
+      flat[8] = w6; flat[9] = w7; flat[10] = w8;
+    } else {
+      const bool be = false;
+      for (u32 r = 0; r < 3; r++) {
+        for (u32 c = 0; c < 3; c++) {
+          u32 w;
+          std::memcpy(&w, data + (r * 3 + c) * 4, 4);
+          if (be) w = __builtin_bswap32(w);
+          diff |= (flat[r * 4 + c] ^ w);
+          flat[r * 4 + c] = w;
+        }
+      }
+    }
+#else
     const bool be = (e == std::endian::big);
     for (u32 r = 0; r < 3; r++) {
       for (u32 c = 0; c < 3; c++) {
@@ -1163,6 +1209,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[r * 4 + c] = w;
       }
     }
+#endif
     if (diff) {
       g_gxState.dirty |= DirtyUniformMtx; // RL-NX (Stage154): nrmMtx-only uniform delta
       g_gxState.nrmMtxDirtyMask |= static_cast<u16>(1u << mtxIdx); // RL-NX (Stage121)
@@ -1177,9 +1224,30 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     u32 startOffset = ptBase % 12;
     CHECK(mtxIdx < MaxPTTexMtx, "XF: PTTexMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
     CHECK(startOffset == 0 && len == 12, "XF: PTTexMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
-    // RL-NX (Stage103): branchless bulk u32 copy + bitwise-OR change detect.
+    // RL-NX (Stage103/162): NEON bswap + XOR-OR change detect on AArch64 for ptTexMtx (12 words).
     u32* flat = reinterpret_cast<u32*>(&g_gxState.ptTexMtxs[mtxIdx]);
     u32 diff = 0;
+#if defined(__aarch64__)
+    if (e == std::endian::big) [[likely]] {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      for (u32 i = 0; i < 12; i += 4) {
+        uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + i * 4)));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+    } else {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      for (u32 i = 0; i < 12; i += 4) {
+        uint32x4_t w = vld1q_u32(reinterpret_cast<const u32*>(data + i * 4));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+    }
+#else
     if (e == std::endian::big) [[likely]] {
       for (u32 i = 0; i < 12; i++) {
         u32 w;
@@ -1196,6 +1264,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[i] = w;
       }
     }
+#endif
     if (diff) {
       g_gxState.dirty |= DirtyUniform;
       ++g_gxState.ptTexMtxGen; // RL-NX (Stage156b): track ptTexMtx mutations separately from texMtxDirtyMask.
@@ -1221,16 +1290,46 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     CHECK(startOffset + len <= 0x10, "XF: Light copy that crosses across light boundaries unsupported: offs={}, len={}",
           startOffset, len);
     auto& light = g_gxState.lights[lightIdx];
+    // RL-NX (Stage164): Raw packed-word shadow per light (512 B total) enables O(1) unchanged-light early-out
+    // and avoids unpack_color() (4 float divisions) + memcmp when light color is unchanged.
+    static u32 s_lightRaw[8][16]{};
+    static u8 s_lightRawValid[8]{};
+    if (startOffset == 0 && len == 16 && e == std::endian::big && s_lightRawValid[lightIdx]) {
+#if defined(__aarch64__)
+      const uint32x4_t d0 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 0)), vld1q_u32(s_lightRaw[lightIdx] + 0));
+      const uint32x4_t d1 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 16)), vld1q_u32(s_lightRaw[lightIdx] + 4));
+      const uint32x4_t d2 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 32)), vld1q_u32(s_lightRaw[lightIdx] + 8));
+      const uint32x4_t d3 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 48)), vld1q_u32(s_lightRaw[lightIdx] + 12));
+      // Ignore padding words 0..2 by masking d0 lane 3 only (word 3 = color).
+      const uint32x4_t m0 = vandq_u32(d0, uint32x4_t{0u, 0u, 0u, ~0u});
+      if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, d1), vorrq_u32(d2, d3))) == 0u) [[likely]] {
+        return true;
+      }
+#else
+      if (std::memcmp(data + 12, s_lightRaw[lightIdx] + 3, 52) == 0) [[likely]] {
+        return true;
+      }
+#endif
+    }
     bool changed = false;
     for (u32 i = 0; i < len; i++) {
       u32 field = startOffset + i;
       u32 ival = read_bits<u32>(data + i * 4, e);
       switch (field) {
       case 3: { // Color (packed u32)
-        const Vec4<float> color = unpack_color(ival);
-        if (memcmp(&light.color, &color, sizeof(color)) != 0) {
-          light.color = color;
-          changed = true;
+        u32 beWord;
+        if (e == std::endian::big) {
+          std::memcpy(&beWord, data + i * 4, 4);
+        } else {
+          beWord = __builtin_bswap32(ival);
+        }
+        if (!s_lightRawValid[lightIdx] || s_lightRaw[lightIdx][3] != beWord) {
+          const Vec4<float> color = unpack_color(ival);
+          if (memcmp(&light.color, &color, sizeof(color)) != 0) {
+            light.color = color;
+            changed = true;
+          }
+          s_lightRaw[lightIdx][3] = beWord;
         }
         break;
       }
@@ -1273,6 +1372,12 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
       default:
         break; // padding (0-2)
       }
+    }
+    if (startOffset == 0 && len == 16 && e == std::endian::big) {
+      std::memcpy(s_lightRaw[lightIdx], data, 64);
+      s_lightRawValid[lightIdx] = 1;
+    } else {
+      s_lightRawValid[lightIdx] = 0;
     }
     if (changed) {
       ++g_gxState.lightsGen; // RL-NX (Stage118): Invalidate cached light uniform/component blocks.

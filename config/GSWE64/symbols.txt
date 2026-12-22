@@ -185,3 +185,18 @@
 7FD249C4 EulerToQuatHot
 7FD24B74 TrsToMtx1Hot
 7FD24D1C TrsToMtx2Hot
+# RL-NX (Stage160): Native Model/Effect/Cull Spine + zlib inflate_fast + quadtree raycast
+7FD5D6B0 InflateFastHot
+7FCACB4C QuadtreeRaycastHot
+7FD28AB0 SubmeshBatchDrawHot
+7FD34F94 MaterialSetupHot
+7FD24EF4 BoneEvalHot
+7FD25E08 ModelRenderHot
+80009FF8 AnimationCurveHot
+# RL-NX (Stage165): Native terrain height+normal query, quadtree node walk, swept-sphere box collision
+7FCB34EC TerrainHeightQueryHot
+7FCAC880 QuadtreeNodeWalkHot
+7FCA8114 CollisionBoxSweepHot
+# RL-NX (Stage166): Native GXLoadTexObj (152 call sites) and animated billboard/particle quad renderer
+80035284 GXLoadTexObjHot
+7FC836DC BillboardQuadDrawHot

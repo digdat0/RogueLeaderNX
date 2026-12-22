@@ -27,14 +27,30 @@ done
 # Clang is a Windows binary, so this is a Windows path even when CMake runs under devkitPro's msys2
 # (where DEVKITPRO is /opt/devkitpro). Override with RL_NX_SYSROOT for a non-default install.
 SYS="${RL_NX_SYSROOT:-C:/devkitPro/devkitA64/aarch64-none-elf/include}"
-# RL-NX (Stage130): Optional Clang Sample-PGO from real Switch hardware profiles (RL_NX_SAMPLE_PGO=<path.prof>).
-PGO_FLAGS=""
+# RL-NX (Stage130/160/161): Optional Clang Sample-PGO (RL_NX_SAMPLE_PGO) + ThinLTO across all 96 code_*.cpp TUs
+# AND libruntime.a (excluding naked-asm sjlj.cpp & threads.cpp) when RL_NX_THINLTO=1.
+LTO_FLAG=""
+if [ "${RL_NX_THINLTO:-0}" = "1" ]; then
+  for _arg in "$@"; do
+    case "$_arg" in
+      *sjlj.cpp|*threads.cpp)
+        LTO_FLAG=""
+        break
+        ;;
+      *build-switch/gen/code_*.cpp|*build-switch\\gen\\code_*.cpp|*src/runtime/*.cpp|*src\\runtime\\*.cpp|*runtime_lto_stamp.cpp)
+        LTO_FLAG="-flto=thin"
+        break
+        ;;
+    esac
+  done
+fi
 if [ -n "${RL_NX_SAMPLE_PGO:-}" ] && [ -f "$RL_NX_SAMPLE_PGO" ]; then
-  exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything \
-    -fprofile-sample-use="$RL_NX_SAMPLE_PGO" -fdebug-info-for-profiling \
+  PGO_WIN="$(cygpath -m "$RL_NX_SAMPLE_PGO")"
+  exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything $LTO_FLAG \
+    -fprofile-sample-use="$PGO_WIN" -fdebug-info-for-profiling \
     -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
     "$@"
 fi
-exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything \
+exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything $LTO_FLAG \
   -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
   "$@"

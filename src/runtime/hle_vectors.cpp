@@ -19,11 +19,19 @@ inline float rdStaticFloat(u32 a){return bflt(ld32be(arenaPtr(a)));}
 // RL-NX (Stage134): On non-oracle path, skip 3 redundant double Newton-Raphson iterations (~45 cycles)
 // and 3 SDA ld32be reads; std::sqrt is already 53-bit IEEE-exact.
 double length(const std::array<float,3>& v){
+#if !defined(RL_NX_ORACLE)
+    if (!g_oracleIo) [[likely]] {
+        // RL-NX (Stage160): Single-precision dot + sqrtf on non-oracle builds (avoids double fcvt/fsqrt).
+        const float sum = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+        return sum == 0.0f ? 0.0 : double(std::sqrt(sum));
+    }
+#else
     if (!g_oracleIo) [[likely]] {
         const double x=v[0], y=v[1], z=v[2];
         const double sum=std::fma(z,z,std::fma(y,y,x*x));
         return sum==0.0 ? 0.0 : std::sqrt(sum);
     }
+#endif
     return nv::length(v,rdStaticFloat(0x8005cf28u),rdStaticFloat(0x8005cf2cu),rdStaticFloat(0x8005cf30u));
 }
 void lengthResult(Ctx& c,const std::array<float,3>& v,double size){c.r[3]=0x80060000u;c.f[1]=size;c.f[2]=c.ps1[2]=double(v[1]);}

@@ -194,14 +194,16 @@ void hotNativeTotals(const char* phase) {
          (unsigned long long)lightCalls.load(std::memory_order_relaxed),
          (unsigned long long)lightFallbacks.load(std::memory_order_relaxed));
 }
+// RL-NX (Stage164): Expose master flag directly so hot-native TUs avoid cross-TU hotMasterOn() call per invocation.
+std::atomic<bool> g_hotMaster{true};
 void hotNativeBoot(bool on, bool lights) {
     lightDisabled = addressDisabled(0x7fd2f26c);
-    master.store(on); lightsOn.store(lights);
+    master.store(on); g_hotMaster.store(on, std::memory_order_relaxed); lightsOn.store(lights);
     hotNativeTotals("boot");
 }
-void setHotMaster(bool on) { master.store(on); hotNativeTotals("master"); }
+void setHotMaster(bool on) { master.store(on); g_hotMaster.store(on, std::memory_order_relaxed); hotNativeTotals("master"); }
 void setHotLights(bool on) { lightsOn.store(on); hotNativeTotals("lights"); }
-bool hotMasterOn() { return master.load(std::memory_order_relaxed); } // RL-NX (Stage105B): avoid seq_cst barrier per hot-native call
+bool hotMasterOn() { return g_hotMaster.load(std::memory_order_relaxed); } // RL-NX (Stage105B/164): avoid seq_cst barrier per hot-native call
 bool hotLightsOn() { return lightsOn.load(); }
 void hle_SelectCachedLights(Ctx& c) {
 #if defined(RL_NX_ORACLE)

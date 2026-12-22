@@ -165,7 +165,7 @@ list(APPEND RL_RUNTIME_SOURCES "${RL_ROOT}/src/common/disc_image.cpp")
 
 add_library(runtime STATIC ${RL_RUNTIME_SOURCES})
 # RL-NX: Reverb matches explicit PPC fused operations; prohibit additional contraction.
-set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_walk.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding. RL-NX (Stage150): + terrain walk native.
+set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_walk.cpp" "${RL_ROOT}/src/runtime/hle_model_spine.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding. RL-NX (Stage160): + model spine.
 target_include_directories(runtime PUBLIC
   "${CMAKE_CURRENT_LIST_DIR}/include"   # RL-NX: execinfo.h / dlfcn.h / sys/prctl.h shims, FIRST
   "${RL_ROOT}/src/runtime" "${RL_ROOT}/src/common" "${RL_ROOT}/build-switch/gen")
@@ -182,6 +182,15 @@ target_link_libraries(runtime PUBLIC ZLIB::ZLIB rl_zstd rl_turbojpeg PNG::PNG nl
 # The guest core and its HLE (cpu/interp/vm/hle_*) are built with Clang like the game code: same
 # compiler as the code they cooperate with, and the naked setjmp of sjlj.cpp survives.
 set_target_properties(runtime PROPERTIES CXX_COMPILER_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/cmake/clang-game-cxx.sh")
+# RL-NX (Stage161/161c): Ensure libruntime.a archives (writing runtime_lto.rsp) before libgame.a runs joint ThinLTO,
+# AND make runtime rebuilds a real (non-order-only) Ninja dependency of libgame.a via a tiny generated stamp TU.
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime_lto_stamp.cpp"
+  COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/runtime_lto_stamp.cpp"
+  DEPENDS runtime
+  COMMENT "Sync ThinLTO stamp for game <- runtime")
+target_sources(game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/runtime_lto_stamp.cpp")
+add_dependencies(game runtime)
 
 # --- the Switch layer ----------------------------------------------------------------------
 file(GLOB RL_SWITCH_SOURCES CONFIGURE_DEPENDS

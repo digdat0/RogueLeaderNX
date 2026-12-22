@@ -503,7 +503,8 @@ void bind_stage(Stage &s, DkStage stage) {
           h = r.handles[idx];
         } else {
           const auto &ts = state.fastTexSets[state.fastTexSetId - 1];
-          h = texture_handle(find_view(ts.views[idx]), find_sampler(ts.samplers[idx]));
+          // RL-NX (Stage164): 5 KB L1D-resident cross-frame handle cache (bypasses find_live<View>/view_slot).
+          h = fast_texture_handle(ts.views[idx], ts.samplers[idx]);
           r.handles[idx] = h;
           r.resolvedMask |= static_cast<uint8_t>(1u << idx);
         }
@@ -593,22 +594,41 @@ bool bind_pipeline() {
   }
   code_make_visible();
   if (state.boundPipeline != p) {
-    // RL-NX (Stage124): Maxwell/deko3d preserves UBO/SSBO/texture bindings across dkCmdBufBindShaders;
-    // pass start and fixed/native helpers still invalidate state.bindings.
-    const DkShader *shaders[] = {&p->vs.shader->shader, &p->fs.shader->shader};
-    dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
-    dkCmdBufBindRasterizerState(R.cmd, &p->raster);
-    dkCmdBufBindDepthStencilState(R.cmd, &p->depth);
-    dkCmdBufBindColorState(R.cmd, &p->color);
-    dkCmdBufBindColorWriteState(R.cmd, &p->write);
+    // RL-NX (Stage124/165): Maxwell/deko3d preserves UBO/SSBO/texture & fixed-function state across draws;
+    // differentially emit only the shaders and fixed-function blocks that changed from prev.
+    const Pipeline *prev = state.boundPipeline;
+    if (!prev || prev->vs.shader != p->vs.shader || prev->fs.shader != p->fs.shader) {
+      const DkShader *shaders[] = {&p->vs.shader->shader, &p->fs.shader->shader};
+      dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    }
+    if (!prev || std::memcmp(&prev->raster, &p->raster, sizeof(DkRasterizerState)) != 0)
+      dkCmdBufBindRasterizerState(R.cmd, &p->raster);
+    if (!prev || std::memcmp(&prev->depth, &p->depth, sizeof(DkDepthStencilState)) != 0)
+      dkCmdBufBindDepthStencilState(R.cmd, &p->depth);
+    if (!prev || std::memcmp(&prev->color, &p->color, sizeof(DkColorState)) != 0)
+      dkCmdBufBindColorState(R.cmd, &p->color);
+    if (!prev || std::memcmp(&prev->write, &p->write, sizeof(DkColorWriteState)) != 0)
+      dkCmdBufBindColorWriteState(R.cmd, &p->write);
     // The vendored deko3d (switch/third_party/deko3d, patch 1) writes the alpha destination factor
     // correctly, so the blend state binds as it is.
-    dkCmdBufBindBlendStates(R.cmd, 0, &p->blend, 1);
-    dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);
-    dkCmdBufBindVtxAttribState(R.cmd, p->attributes.empty() ? nullptr : p->attributes.data(),
-                               p->attributes.size());
-    dkCmdBufBindVtxBufferState(R.cmd, p->vertexStates.empty() ? nullptr : p->vertexStates.data(),
-                               p->vertexStates.size());
+    if (!prev || std::memcmp(&prev->blend, &p->blend, sizeof(DkBlendState)) != 0)
+      dkCmdBufBindBlendStates(R.cmd, 0, &p->blend, 1);
+    if (!prev || prev->bias[0] != p->bias[0] || prev->bias[1] != p->bias[1] || prev->bias[2] != p->bias[2])
+      dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);
+    if (!prev || prev->attributes.size() != p->attributes.size() ||
+        (!p->attributes.empty() &&
+         std::memcmp(prev->attributes.data(), p->attributes.data(),
+                     p->attributes.size() * sizeof(DkVtxAttribState)) != 0)) {
+      dkCmdBufBindVtxAttribState(R.cmd, p->attributes.empty() ? nullptr : p->attributes.data(),
+                                 p->attributes.size());
+    }
+    if (!prev || prev->vertexStates.size() != p->vertexStates.size() ||
+        (!p->vertexStates.empty() &&
+         std::memcmp(prev->vertexStates.data(), p->vertexStates.data(),
+                     p->vertexStates.size() * sizeof(DkVtxBufferState)) != 0)) {
+      dkCmdBufBindVtxBufferState(R.cmd, p->vertexStates.empty() ? nullptr : p->vertexStates.data(),
+                                 p->vertexStates.size());
+    }
     state.boundPipeline = p;
   }
   bind_stage(p->vs, DkStage_Vertex);
@@ -654,7 +674,7 @@ const DrawDiagEnv &draw_diag_env() noexcept {
     d.anyClear = d.skipClearDraw || d.poisonAfterClear || d.clearAfterClear || d.clearLog;
     const char *repeatEnv = getenv("R2_DRAW_REPEAT");
     d.repeat = repeatEnv ? std::max<uint64_t>(1, std::strtoull(repeatEnv, nullptr, 10)) : 1;
-    d.anyFastBlock = (d.range != nullptr) || d.anyClear || (d.repeat != 1);
+    d.anyFastBlock = (d.range != nullptr) || d.anyClear || (d.repeat != 1) || (getenv("R2_DRAW_LOG") != nullptr); // RL-NX (Stage161c)
     return d;
   }();
   return e;

@@ -28,6 +28,9 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <new>
 #include <optional>
 #include <ranges>
@@ -314,9 +317,64 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
                 f.uniforms.capacity(), f.storage.size(), f.storage.capacity());
     }
     if (length > 0) {
-      // RL-NX (Stage158): Inline small copies (<=64B) to avoid out-of-line PLT memmove overhead on A57;
-      // larger buffers use libc memcpy (NEON streaming).
+      // RL-NX (Stage158/162): Inline copies up to 256B with AArch64 NEON to bypass PLT memmove
+      // (covers header224, pool_index rows, and small vertex/uniform pushes).
       uint8_t* dst = target.data() + alignedBegin;
+#if defined(__aarch64__)
+      if (length <= 256) {
+        if (length >= 64) {
+          size_t off = 0;
+          while (off + 64 <= length) {
+            uint8x16_t v0 = vld1q_u8(data + off);
+            uint8x16_t v1 = vld1q_u8(data + off + 16);
+            uint8x16_t v2 = vld1q_u8(data + off + 32);
+            uint8x16_t v3 = vld1q_u8(data + off + 48);
+            vst1q_u8(dst + off, v0);
+            vst1q_u8(dst + off + 16, v1);
+            vst1q_u8(dst + off + 32, v2);
+            vst1q_u8(dst + off + 48, v3);
+            off += 64;
+          }
+          if (off < length) {
+            const size_t tail = length - 64;
+            uint8x16_t v0 = vld1q_u8(data + tail);
+            uint8x16_t v1 = vld1q_u8(data + tail + 16);
+            uint8x16_t v2 = vld1q_u8(data + tail + 32);
+            uint8x16_t v3 = vld1q_u8(data + tail + 48);
+            vst1q_u8(dst + tail, v0);
+            vst1q_u8(dst + tail + 16, v1);
+            vst1q_u8(dst + tail + 32, v2);
+            vst1q_u8(dst + tail + 48, v3);
+          }
+        } else if (length >= 32) {
+          uint8x16_t v0 = vld1q_u8(data);
+          uint8x16_t v1 = vld1q_u8(data + 16);
+          uint8x16_t v2 = vld1q_u8(data + length - 32);
+          uint8x16_t v3 = vld1q_u8(data + length - 16);
+          vst1q_u8(dst, v0);
+          vst1q_u8(dst + 16, v1);
+          vst1q_u8(dst + length - 32, v2);
+          vst1q_u8(dst + length - 16, v3);
+        } else if (length >= 16) {
+          uint8x16_t v0 = vld1q_u8(data);
+          uint8x16_t v1 = vld1q_u8(data + length - 16);
+          vst1q_u8(dst, v0);
+          vst1q_u8(dst + length - 16, v1);
+        } else if (length >= 8) {
+          memcpy(dst, data, 8);
+          memcpy(dst + length - 8, data + length - 8, 8);
+        } else if (length >= 4) {
+          memcpy(dst, data, 4);
+          memcpy(dst + length - 4, data + length - 4, 4);
+        } else {
+          dst[0] = data[0];
+          if (length >= 2) dst[1] = data[1];
+          if (length == 3) dst[2] = data[2];
+        }
+      } else {
+        memcpy(dst, data, length);
+      }
+#else
       if (length <= 64) {
         if (length >= 32) {
           memcpy(dst, data, 32);
@@ -338,6 +396,7 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
       } else {
         memcpy(dst, data, length);
       }
+#endif
     }
     target.commit_written((alignedBegin - begin) + length);
     return {static_cast<uint32_t>(alignedBegin), static_cast<uint32_t>(length)};
@@ -937,16 +996,17 @@ uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureV
     WGPUTextureView view = nullptr;
     uint64_t frameId = UINT64_MAX;
   };
-  static std::array<ViewPinSlot, 512> s_viewPinCache{};
+  // RL-NX (Stage166): 1024-slot dedup prevents duplicate AddRef/Release pairs on >400-view frames.
+  static std::array<ViewPinSlot, 1024> s_viewPinCache{};
   const uint64_t fid = frame.frameId;
   for (unsigned m = usedMask; m != 0; m &= m - 1u) {
     const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
     WGPUTextureView v = views[i];
     if (!v) continue;
-    const size_t h = ((reinterpret_cast<uintptr_t>(v) >> 5) ^ (reinterpret_cast<uintptr_t>(v) >> 14)) & 511u;
+    const size_t h = ((reinterpret_cast<uintptr_t>(v) >> 5) ^ (reinterpret_cast<uintptr_t>(v) >> 15)) & 1023u;
     bool pinned = false;
     for (size_t p = 0; p < 4; ++p) {
-      auto& slot = s_viewPinCache[(h + p) & 511u];
+      auto& slot = s_viewPinCache[(h + p) & 1023u];
       if (slot.frameId == fid && slot.view == v) {
         pinned = true;
         break;
@@ -1174,7 +1234,7 @@ void set_scissor(const ClipRect& cmd) noexcept {
 }
 
 template <>
-void push_draw_command(clear::DrawData data) {
+void push_draw_command(const clear::DrawData& data) { // RL-NX (Stage162): match const& primary template
   push_draw_command(make_draw_command<clear::render>(data));
 }
 
@@ -1755,13 +1815,13 @@ bool push_scene_batch(std::unique_ptr<std::vector<gx::SceneDrawData>> batch) {
   return true;
 }
 template <>
-void push_draw_command(gx::DrawData data) {
+void push_draw_command(const gx::DrawData& data) { // RL-NX (Stage162): pass by const ref
   push_draw_command_direct<gx::render>(data);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 template <>
-void push_draw_command(rmlui::DrawData data) {
+void push_draw_command(const rmlui::DrawData& data) { // RL-NX (Stage162): pass by const ref
   push_draw_command_direct<rmlui::render>(data);
 }
 #endif
@@ -1891,6 +1951,61 @@ bool try_fill_uniform(size_t capacity, UniformFill fill, const void* context, Ra
   fill(writer, context);
   target.commit_written(writer.size());
   range = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(writer.size())};
+  return true;
+}
+
+// RL-NX (Stage162): Direct aligned uniform reservation returning mapped GPU pointer (zero callback/double-copy).
+uint8_t* reserve_uniform(size_t length, Range& range) noexcept {
+  if (!g_recorder.active() || length == 0) return nullptr;
+  auto& target = current_frame_packet().uniforms;
+  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
+  const size_t begin = target.size();
+  const size_t aligned = alignment ? AURORA_ALIGN(begin, alignment) : begin;
+  if (aligned < begin || length > SIZE_MAX - aligned) return nullptr;
+  const size_t padding = aligned - begin;
+  if (!target.owned()) [[likely]] {
+    if (aligned + length > target.capacity()) return nullptr;
+    target.commit_written(padding + length);
+    range = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(length)};
+    return target.data() + aligned;
+  }
+  target.reserve_extra(padding + length);
+  if (padding) target.append_zeroes(padding);
+  target.commit_written(length);
+  range = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(length)};
+  return target.data() + aligned;
+}
+
+// RL-NX (Stage162): Fused append_grid reservation (replaces 4 separate cross-TU calls per grid run).
+bool try_append_grid(size_t vertBytes, size_t idxBytes, size_t vertNeed, size_t idxNeed,
+                     size_t uniformNeed, size_t storageNeed, uint32_t rows,
+                     uint8_t*& outVerts, Range& outVertRange, uint16_t*& outIdx, Range& outIdxRange) noexcept {
+  if (!g_recorder.active()) return false;
+  auto& f = current_frame_packet();
+  const auto fits = [](const ByteBuffer& b, size_t n) { return b.owned() || b.size() + n <= b.capacity(); };
+  if (!fits(f.verts, vertNeed) || !fits(f.indices, idxNeed) || !fits(f.uniforms, uniformNeed) ||
+      !fits(f.storage, storageNeed)) {
+    return false;
+  }
+  auto& idxBuf = f.indices;
+  const size_t idxBegin = idxBuf.size();
+  if (idxBuf.owned()) {
+    idxBuf.reserve_extra(idxBytes);
+  } else if (idxBegin + idxBytes > idxBuf.capacity()) {
+    return false;
+  }
+  idxBuf.commit_written(idxBytes);
+  outIdxRange = {static_cast<uint32_t>(idxBegin), static_cast<uint32_t>(idxBytes)};
+  outIdx = reinterpret_cast<uint16_t*>(idxBuf.data() + idxBegin);
+
+  auto& vtxBuf = f.verts;
+  const size_t vtxBegin = vtxBuf.size();
+  if (vtxBuf.owned()) vtxBuf.reserve_extra(vertBytes);
+  vtxBuf.commit_written(vertBytes);
+  outVertRange = {static_cast<uint32_t>(vtxBegin), static_cast<uint32_t>(vertBytes)};
+  outVerts = vtxBuf.data() + vtxBegin;
+
+  g_recorder.mergedDrawCallCount += rows;
   return true;
 }
 

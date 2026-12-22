@@ -117,6 +117,11 @@ template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
+// RL-NX (Stage162): Direct aligned uniform reservation + fused append_grid helper.
+uint8_t* reserve_uniform(size_t length, Range& range) noexcept;
+bool try_append_grid(size_t vertBytes, size_t idxBytes, size_t vertNeed, size_t idxNeed,
+                     size_t uniformNeed, size_t storageNeed, uint32_t rows,
+                     uint8_t*& outVerts, Range& outVertRange, uint16_t*& outIdx, Range& outIdxRange) noexcept;
 Range push_storage(const uint8_t* data, size_t length);
 // RL-NX (Stage148): storage push at 16-byte alignment (matrix pool rows, read as u32 words).
 Range push_storage_packed(const uint8_t* data, size_t length);
@@ -135,7 +140,7 @@ bool frame_has_room(size_t verts, size_t indices, size_t uniforms, size_t storag
 void note_dropped_draw() noexcept;
 
 template <typename DrawData>
-void push_draw_command(DrawData data);
+void push_draw_command(const DrawData& data); // RL-NX (Stage162): pass by const ref
 template <typename DrawData>
 DrawData* get_last_draw_command();
 template <typename PipelineConfig>

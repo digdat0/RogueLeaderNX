@@ -10,24 +10,64 @@ namespace {
 struct Work { RlArrayKernel run;void* context;uint32_t begin,end;bool measured; };
 struct Worker {
     Thread thread{};UEvent work{},finished{};Work job{};
-    std::atomic<bool> pending{false},done{false};bool started=false;unsigned index;
+    std::atomic<bool> pending{false},done{false};
+    std::atomic<bool> sleeping{false},callerWaiting{false}; // RL-NX (Stage166): Dekker guards to avoid svcSignalProcessWideKey
+    bool started=false;unsigned index;
 };
 Worker s_workers[2];
-std::atomic<bool> s_enabled{false},s_stop{false};
+std::atomic<bool> s_enabled{false},s_stop{false},s_asyncActive{false}; // RL-NX (Stage162): async Core 2 job state
+struct AsyncTramp162 { void(*fn)(void*); void* ctx; };
+AsyncTramp162 s_asyncTramp{};
 std::atomic_flag s_slot=ATOMIC_FLAG_INIT;
 bool s_verified=false;
 std::atomic<uint64_t> s_batches{0},s_elements{0},s_caller{0},s_worker{0},s_wait{0},s_busy{0};
 constexpr uint64_t kWaitSlice=50'000'000;
+constexpr uint64_t kWorkerSpinTicks=480ull; // RL-NX (Stage166): ~25 us @ 19.2 MHz catches bursts without starving prio-0x2C gx_bridge
 bool envOn(const char* key){const char* p=std::getenv(key);return p&&*p&&*p!='0';}
+inline void wakeWorker(Worker& w) {
+    // RL-NX (Stage166): seq_cst Dekker store/load pairs with worker() sleeping flag to skip kernel syscall when spinning.
+    w.pending.store(true, std::memory_order_seq_cst);
+    if (w.sleeping.load(std::memory_order_seq_cst))
+        ueventSignal(&w.work);
+}
+inline void waitWorkerDone(Worker& w) {
+    for (int sp = 0; sp < 256 && !w.done.load(std::memory_order_acquire); ++sp) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    while (!w.done.load(std::memory_order_acquire)) {
+        w.callerWaiting.store(true, std::memory_order_seq_cst);
+        if (!w.done.load(std::memory_order_seq_cst))
+            waitSingle(waiterForUEvent(&w.finished), kWaitSlice);
+        w.callerWaiting.store(false, std::memory_order_release);
+    }
+}
 void worker(void* pointer) {
     auto& w=*static_cast<Worker*>(pointer);rlnxNativeThreadStarted(w.index);
     while(!s_stop.load(std::memory_order_acquire)) {
-        if(R_FAILED(waitSingle(waiterForUEvent(&w.work),kWaitSlice)))continue;
+        if (!w.pending.load(std::memory_order_acquire)) {
+            const uint64_t spinEnd = armGetSystemTick() + kWorkerSpinTicks;
+            while (!w.pending.load(std::memory_order_acquire) && !s_stop.load(std::memory_order_acquire)) {
+                if (armGetSystemTick() >= spinEnd) break;
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+        }
+        if (!w.pending.load(std::memory_order_acquire)) {
+            w.sleeping.store(true, std::memory_order_seq_cst);
+            if (!w.pending.load(std::memory_order_seq_cst) && !s_stop.load(std::memory_order_acquire))
+                (void)waitSingle(waiterForUEvent(&w.work), kWaitSlice);
+            w.sleeping.store(false, std::memory_order_release);
+        }
         if(!w.pending.exchange(false,std::memory_order_acq_rel))continue;
         const Work job=w.job;const auto start=armGetSystemTick();
         job.run(job.context,job.begin,job.end);
         if(job.measured)s_worker.fetch_add(armGetSystemTick()-start,std::memory_order_relaxed);
-        w.done.store(true,std::memory_order_release);ueventSignal(&w.finished);
+        w.done.store(true,std::memory_order_seq_cst);
+        if (w.callerWaiting.load(std::memory_order_seq_cst))
+            ueventSignal(&w.finished);
     }
 }
 // RL-NX: The slot is held through the join. Worker pointers never outlive the caller's batch.
@@ -41,11 +81,10 @@ bool execute(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain,bo
     for(unsigned i=0;i<2;++i) {
         auto& w=s_workers[i];w.done.store(false,std::memory_order_relaxed);
         w.job={run,context,starts[i],ends[i],measured};
-        w.pending.store(true,std::memory_order_release);ueventSignal(&w.work);
+        wakeWorker(w);
     }
     const auto start=armGetSystemTick();run(context,0,first);const auto waitStart=armGetSystemTick();
-    for(auto& w:s_workers)while(!w.done.load(std::memory_order_acquire))
-        waitSingle(waiterForUEvent(&w.finished),kWaitSlice);
+    for(auto& w:s_workers) waitWorkerDone(w);
     if(measured) {
         s_caller.fetch_add(waitStart-start,std::memory_order_relaxed);
         s_wait.fetch_add(armGetSystemTick()-waitStart,std::memory_order_relaxed);
@@ -56,6 +95,7 @@ bool execute(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain,bo
 } // namespace
 extern "C" bool rlnxNativeJobsEnabled(){return s_enabled.load(std::memory_order_acquire);}
 void rlnxNativeJobsShutdown() {
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): join any in-flight async Core 2 job before shutdown
     s_enabled.store(false,std::memory_order_release);s_stop.store(true,std::memory_order_release);
     for(auto& w:s_workers)if(w.started)ueventSignal(&w.work);
     for(auto& w:s_workers)if(w.started){threadWaitForExit(&w.thread);threadClose(&w.thread);w.started=false;}
@@ -72,7 +112,10 @@ void rlnxNativeJobsSet(bool on) {
             for(unsigned i=0;i<2;++i) {
                 auto& w=s_workers[i];w.index=i;ueventCreate(&w.work,true);ueventCreate(&w.finished,true);
                 const int core=i?2:0;
-                Result rc=threadCreate(&w.thread,worker,&w,nullptr,0x10000,0x2D,core);
+                // RL-NX (Stage160): Preemptive Core 2 worker at priority 0x2A (above 0x2C gx_bridge/render)
+                // eliminates Stage 158 caller_wait stalls while keeping Core 0 worker at 0x2D.
+                const int prio=i?0x2A:0x2D;
+                Result rc=threadCreate(&w.thread,worker,&w,nullptr,0x10000,prio,core);
                 if(R_SUCCEEDED(rc)) {
                     rc=svcSetThreadCoreMask(w.thread.handle,core,1ull<<core);
                     if(R_SUCCEEDED(rc))rc=threadStart(&w.thread);
@@ -95,11 +138,37 @@ void rlnxNativeJobsSet(bool on) {
     pc_log_line("[native-jobs] NATIVE JOBS %s (R2_NATIVE_JOBS / - menu NATIVE JOBS)",rlnxNativeJobsEnabled()?"on":"off");
 }
 extern "C" bool rlnxNativeArray(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain) {
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162)
     return rlnxNativeJobsEnabled()&&execute(run,context,elements,grain,true);
 }
-// RL-NX (Stage158): Overlap a single independent native task on Core 2 (s_workers[1]) with caller work on Core 1.
+// RL-NX (Stage162/166): Wait for any in-flight async Core 2 job (fast-path single relaxed/acquire check when idle).
+extern "C" void rlnxNativeCore2WaitAsync() {
+    if (!s_asyncActive.load(std::memory_order_acquire)) [[likely]] return;
+    waitWorkerDone(s_workers[1]);
+    s_asyncActive.store(false, std::memory_order_release);
+    s_slot.clear(std::memory_order_release);
+}
+// RL-NX (Stage162/166): Launch a fire-and-forget job on Core 2 (priority 0x2A); caller MUST join via rlnxNativeCore2WaitAsync().
+extern "C" bool rlnxNativeCore2Async(void(*workerRun)(void*), void* workerCtx) {
+    if (!rlnxNativeJobsEnabled() || !workerRun || !s_workers[1].started) return false;
+    rlnxNativeCore2WaitAsync();
+    if (s_slot.test_and_set(std::memory_order_acquire)) {
+        s_busy.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    s_asyncTramp = {workerRun, workerCtx};
+    auto& w = s_workers[1];
+    w.done.store(false, std::memory_order_relaxed);
+    w.job = {[](void* p, uint32_t, uint32_t) { auto* t = static_cast<AsyncTramp162*>(p); t->fn(t->ctx); }, &s_asyncTramp, 0, 1, true};
+    s_asyncActive.store(true, std::memory_order_release);
+    wakeWorker(w);
+    s_batches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+// RL-NX (Stage158/166): Overlap a single independent native task on Core 2 (s_workers[1]) with caller work on Core 1.
 extern "C" bool rlnxNativeCore2(void(*workerRun)(void*),void* workerCtx,void(*callerRun)(void*),void* callerCtx) {
     if(!rlnxNativeJobsEnabled() || !workerRun || !callerRun || !s_workers[1].started)return false;
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): finish any prior async reverb before taking Core 2 slot
     if(s_slot.test_and_set(std::memory_order_acquire)) {
         s_busy.fetch_add(1,std::memory_order_relaxed);return false;
     }
@@ -108,12 +177,11 @@ extern "C" bool rlnxNativeCore2(void(*workerRun)(void*),void* workerCtx,void(*ca
     auto& w=s_workers[1];
     w.done.store(false,std::memory_order_relaxed);
     w.job={[](void* p,uint32_t,uint32_t){ auto* t=static_cast<Core2Tramp*>(p); t->fn(t->ctx); },&tramp,0,1,true};
-    w.pending.store(true,std::memory_order_release);ueventSignal(&w.work);
+    wakeWorker(w);
     const auto start=armGetSystemTick();
     callerRun(callerCtx);
     const auto waitStart=armGetSystemTick();
-    while(!w.done.load(std::memory_order_acquire))
-        waitSingle(waiterForUEvent(&w.finished),kWaitSlice);
+    waitWorkerDone(w);
     s_caller.fetch_add(waitStart-start,std::memory_order_relaxed);
     s_wait.fetch_add(armGetSystemTick()-waitStart,std::memory_order_relaxed);
     s_batches.fetch_add(1,std::memory_order_relaxed);

@@ -240,6 +240,9 @@ hle TrsToMtx1Hot
 abi TrsToMtx1Hot
 hle TrsToMtx2Hot
 abi TrsToMtx2Hot
+# RL-NX (Stage164): Wire oracle-verified leaf animationCurve (0x80009FF8)
+hle AnimationCurveHot
+abi AnimationCurveHot
 
 
 # RL-NX (Stage153): ABI summaries for verified non-context-switching HLE hooks (prevents opacity propagation
@@ -279,3 +282,29 @@ abi SphereCullHot
 abi BoxCullHot
 abi ObjectCullHot
 abi MovingBoxSlabHot
+
+# RL-NX (Stage160): Native Model/Effect/Cull Spine + zlib inflate_fast + quadtree raycast
+hle InflateFastHot
+abi InflateFastHot
+hle QuadtreeRaycastHot
+abi QuadtreeRaycastHot
+hle SubmeshBatchDrawHot
+abi SubmeshBatchDrawHot
+hle MaterialSetupHot
+abi MaterialSetupHot
+hle BoneEvalHot
+abi BoneEvalHot
+hle ModelRenderHot
+abi ModelRenderHot
+# RL-NX (Stage165): Native terrain height+normal query, quadtree node walk, swept-sphere box collision
+hle TerrainHeightQueryHot
+abi TerrainHeightQueryHot
+hle QuadtreeNodeWalkHot
+abi QuadtreeNodeWalkHot
+hle CollisionBoxSweepHot
+abi CollisionBoxSweepHot
+# RL-NX (Stage166): Native GXLoadTexObj (152 call sites) and animated billboard/particle quad renderer
+hle GXLoadTexObjHot
+abi GXLoadTexObjHot
+hle BillboardQuadDrawHot
+abi BillboardQuadDrawHot

@@ -573,30 +573,33 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   return runtimeKey;
 }
 
-// RL-NX (Stage124): Pre-hashed overload eliminates duplicate 2.2 KB XXH3_hashLong in find_pipeline().
+// RL-NX (Stage165): Unified 4 KB (256-entry) TLS ready-pipeline cache shared by resolve_pipeline_hashed()
+// and pipeline_ready() (cuts 32 KB -> 4 KB L1D footprint so pipeline_ready() hits the cache line just warmed).
+struct TlsPipeReadySlot {
+  PipelineRef key = 0;
+  uint32_t epoch = 0;
+};
+constexpr size_t kTlsPipeReadySize = 256;
+static thread_local TlsPipeReadySlot s_tlsPipeReady[kTlsPipeReadySize]{};
+
+// RL-NX (Stage124/165): Pre-hashed overload eliminates duplicate 2.2 KB XXH3_hashLong in find_pipeline().
 static PipelineRef resolve_pipeline_hashed(const gx::PipelineConfig& config, HashType configHash,
                                            const RenderTargetLayout& layout, PipelinePriority priority) {
   const auto runtimeKey = xxh3_hash(layout.key, configHash);
-  // RL-NX (Stage122): Lock-free lazy TLS cache skips g_pipelineMutex on already-compiled pipelines (Core 0).
-  struct ResolveSlot {
-    PipelineRef key = 0;
-    uint32_t epoch = 0;
-  };
-  constexpr size_t kResolveCacheSize = 1024;
-  thread_local std::unique_ptr<ResolveSlot[]> tlsResolved;
   const uint32_t ep = g_pipelineClearEpoch.load(std::memory_order_acquire);
-  if (!tlsResolved) [[unlikely]] {
-    tlsResolved = std::make_unique<ResolveSlot[]>(kResolveCacheSize);
-  }
-  const size_t slotIdx = (runtimeKey ^ (runtimeKey >> 13) ^ (runtimeKey >> 27)) & (kResolveCacheSize - 1);
-  if (tlsResolved[slotIdx].key == runtimeKey && tlsResolved[slotIdx].epoch == ep) [[likely]] {
+  const size_t slotIdx = (runtimeKey ^ (runtimeKey >> 13) ^ (runtimeKey >> 27)) & (kTlsPipeReadySize - 1);
+  if (s_tlsPipeReady[slotIdx].key == runtimeKey && s_tlsPipeReady[slotIdx].epoch == ep) [[likely]] {
     return runtimeKey;
   }
   // RL-NX (Stage101): fast-path cache check avoids heap-allocating std::function on 99.99% of draws.
   {
     std::lock_guard lock{g_pipelineMutex};
-    if (g_pipelines.contains(runtimeKey)) {
-      tlsResolved[slotIdx] = ResolveSlot{runtimeKey, g_pipelineClearEpoch.load(std::memory_order_relaxed)};
+    const auto it = g_pipelines.find(runtimeKey);
+    if (it != g_pipelines.end() && it->second.main) {
+      s_tlsPipeReady[slotIdx] = TlsPipeReadySlot{runtimeKey, g_pipelineClearEpoch.load(std::memory_order_relaxed)};
+      return runtimeKey;
+    }
+    if (it != g_pipelines.end()) {
       return runtimeKey;
     }
   }
@@ -1321,20 +1324,11 @@ void end_pipeline_frame() {
   }
 }
 
-// RL-NX (Stage124): Lock-free lazy TLS cache in pipeline_ready skips g_pipelineMutex on already-built pipelines.
+// RL-NX (Stage124/165): Shares 4 KB s_tlsPipeReady with resolve_pipeline_hashed() (L1D hit on Core 0).
 bool pipeline_ready(PipelineRef ref) {
-  struct ReadySlot {
-    PipelineRef ref = 0;
-    uint32_t epoch = 0;
-  };
-  constexpr size_t kReadyCacheSize = 1024;
-  thread_local std::unique_ptr<ReadySlot[]> tlsReady;
   const uint32_t ep = g_pipelineClearEpoch.load(std::memory_order_acquire);
-  if (!tlsReady) [[unlikely]] {
-    tlsReady = std::make_unique<ReadySlot[]>(kReadyCacheSize);
-  }
-  const size_t idx = (ref ^ (ref >> 13) ^ (ref >> 27)) & (kReadyCacheSize - 1);
-  if (tlsReady[idx].ref == ref && tlsReady[idx].epoch == ep) [[likely]] {
+  const size_t idx = (ref ^ (ref >> 13) ^ (ref >> 27)) & (kTlsPipeReadySize - 1);
+  if (s_tlsPipeReady[idx].key == ref && s_tlsPipeReady[idx].epoch == ep) [[likely]] {
     return true;
   }
   bool ready = false;
@@ -1346,7 +1340,7 @@ bool pipeline_ready(PipelineRef ref) {
     epNow = g_pipelineClearEpoch.load(std::memory_order_relaxed);
   }
   if (ready) {
-    tlsReady[idx] = ReadySlot{ref, epNow};
+    s_tlsPipeReady[idx] = TlsPipeReadySlot{ref, epNow};
   }
   return ready;
 }

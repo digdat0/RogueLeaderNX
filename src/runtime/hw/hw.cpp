@@ -3,6 +3,9 @@
 // The whole SDK runs recompiled; devices are modelled at the register level, written from
 // the public descriptions of the hardware (YAGCD and the SDK's own register usage).
 #include <cstdio>
+#if defined(__SWITCH__)
+extern "C" void rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): file-scope decl
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
@@ -1080,6 +1083,9 @@ void dspMailFromCpu(u32 m) {
         }
         break;
     case DspState::Ucode: {  // the MusyX ucode (musyx_dsp.cpp)
+#if defined(__SWITCH__)
+        rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): join async Core 2 reverb before DSP reads aux buffers
+#endif
         u32 reply = 0;
         if (musyxDspMail(m, reply)) dspPostMail(reply, true);
         else if (musyxDspPending()) {  // RL-NX (Stage 13): DSP THREAD - the reply comes when the worker is done
@@ -1094,6 +1100,9 @@ void dspMailFromCpu(u32 m) {
 }
 
 void dspReset() {
+#if defined(__SWITCH__)
+    rlnxNativeCore2WaitAsync(); // RL-NX (Stage162)
+#endif
     s_dspState = DspState::Reset;
     s_mailsFromDsp.clear();
     s_mailOutValid = false;

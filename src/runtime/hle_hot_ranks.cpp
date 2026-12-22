@@ -13,16 +13,71 @@
 #include <arm_neon.h>
 #endif
 namespace rt {
+extern std::atomic<bool> g_hotMaster;
 bool hotMasterOn();bool hotFunctionDisabled(u32);
 namespace {
 std::atomic<bool> groupOn{true};
 // RL-NX: Stage 44. Scale the three basis columns and transpose into a 3x4
 // matrix. The paired-single lane used for translation multiplies by one.
+// RL-NX (Stage160/164): Inline fast-span helpers (avoids out-of-line nativeSpan on MEM1/VM hits).
+static inline const u8* fastRankReadM(u8* M, u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtrM(M, a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (const u8* pg = g_vmRead[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
+    return nativeSpan(a, n, false);
+}
+static inline u8* fastRankWriteM(u8* M, u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtrM(M, a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        if (u8* pg = g_vmWrite[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
+    return nativeSpan(a, n, true);
+}
+// RL-NX (Stage164): Single read+write identity span check (in MEM1, read==write is guaranteed; in VM, check g_vmWrite==g_vmRead).
+static inline u8* fastRankRwM(u8* M, u32 a, u32 n) {
+    if (inArenaN(a, n)) [[likely]] return arenaPtrM(M, a);
+    const u32 o = a - kVmStart;
+    if (o < kVmLen && (o & 0xFFFu) + n <= 0x1000u) [[likely]] {
+        u8* pg = g_vmWrite[o >> 12];
+        if (pg && pg == g_vmRead[o >> 12]) [[likely]] return pg + (o & 0xFFFu);
+    }
+    u8* w = nativeSpan(a, n, true);
+    return (w && w == nativeSpan(a, n, false)) ? w : nullptr;
+}
+static inline const u8* fastRankRead(u32 a, u32 n) { return fastRankReadM(memBase(), a, n); }
+static inline u8* fastRankWrite(u32 a, u32 n) { return fastRankWriteM(memBase(), a, n); }
 bool scaledObjectMatrix(Ctx& c) {
     if (g_trace || RT_WATCHING() || c.gqr[0] || (g_irqPending && !g_oracleIo)) return false;
-    const u8* source=nativeSpan(c.r[3],68,false);
-    u8* dest=nativeSpan(c.r[4],48,true);
-    if (!source || !dest || nativeOverlap(source,68,dest,48)) return false;
+    const u8* source = fastRankRead(c.r[3], 68);
+    u8* dest = fastRankWrite(c.r[4], 48);
+    if (!source || !dest || nativeOverlap(source, 68, dest, 48)) return false;
+#if defined(__aarch64__) && !defined(RL_NX_ORACLE)
+    // RL-NX (Stage160): Full NEON vrev32q_u8 load + vmulq_n_f32 + 3x4 transpose + vrev32q_u8 store.
+    const float scale = bflt(ld32be(source + 64));
+    if (!std::isfinite(scale)) return false;
+    const float32x4_t q0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(source + 0)));   // v0, v1, v2, v3
+    const float32x4_t q1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(source + 16)));  // v4, v5, v6, v7
+    const float32x4_t q2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(source + 32)));  // v8, v9, v10, v11
+    const float32x4_t s0 = vmulq_n_f32(q0, scale);
+    const float32x4_t s1 = vmulq_n_f32(q1, scale);
+    const float32x4_t sc2 = {scale, 1.0f, 1.0f, 1.0f};
+    const float32x4_t s2 = vmulq_f32(q2, sc2);
+    // Transpose 4x3 columns (v0..2, v3..5, v6..8, v9..11) into 3x4 rows:
+    // row0 = {v0, v3, v6, v9}, row1 = {v1, v4, v7, v10}, row2 = {v2, v5, v8, v11}
+    const float32x4_t row0 = {vgetq_lane_f32(s0, 0), vgetq_lane_f32(s0, 3), vgetq_lane_f32(s1, 2), vgetq_lane_f32(s2, 1)};
+    const float32x4_t row1 = {vgetq_lane_f32(s0, 1), vgetq_lane_f32(s1, 0), vgetq_lane_f32(s1, 3), vgetq_lane_f32(s2, 2)};
+    const float32x4_t row2 = {vgetq_lane_f32(s0, 2), vgetq_lane_f32(s1, 1), vgetq_lane_f32(s2, 0), vgetq_lane_f32(s2, 3)};
+    vst1q_u8(dest + 0,  vrev32q_u8(vreinterpretq_u8_f32(row0)));
+    vst1q_u8(dest + 16, vrev32q_u8(vreinterpretq_u8_f32(row1)));
+    vst1q_u8(dest + 32, vrev32q_u8(vreinterpretq_u8_f32(row2)));
+    c.r[3] = c.r[4];
+    c.f[1] = double(vgetq_lane_f32(s0, 2)); c.ps1[1] = double(vgetq_lane_f32(s0, 3));
+    c.f[2] = double(vgetq_lane_f32(s1, 0)); c.ps1[2] = double(vgetq_lane_f32(s1, 1));
+    return true;
+#else
     std::array<float,12> values;
     const float scale=bflt(ld32be(source+64));
     for(unsigned i=0;i<12;++i)values[i]=bflt(ld32be(source+4*i));
@@ -37,34 +92,37 @@ bool scaledObjectMatrix(Ctx& c) {
     c.f[1]=s2d(fbits(values[2]));c.ps1[1]=s2d(fbits(values[3]));
     c.f[2]=s2d(fbits(values[4]));c.ps1[2]=s2d(fbits(values[5]));
     return true;
+#endif
 }
 
-// RL-NX: Stage 48. Move a resident indexed node to the list head. Resolve
+// RL-NX: Stage 48/164. Move a resident indexed node to the list head. Resolve
 // every touched link before the first store, retaining the original write order.
 bool moveListNodeToHead(Ctx& c) {
     if(g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo))return false;
+    u8* const M = memBase();
     const u32 listAddress=c.r[3];
-    u8* list=nativeSpan(listAddress,24,true);
-    if(!list || list!=nativeSpan(listAddress,24,false))return false;
+    u8* list=fastRankRwM(M,listAddress,24);
+    if(!list)return false;
     const u32 nodeAddress=ld32be(list+20)+16*c.r[4],headAddress=ld32be(list+12);
     if(nodeAddress==headAddress){c.r[4]=nodeAddress;return true;}
-    u8* node=nativeSpan(nodeAddress,8,true);
-    if(!node || node!=nativeSpan(nodeAddress,8,false) || nativeOverlap(list,24,node,8))return false;
+    u8* node=fastRankRwM(M,nodeAddress,8);
+    if(!node || nativeOverlap(list,24,node,8))return false;
     const u32 previousAddress=ld32be(node),nextAddress=ld32be(node+4);
     const std::array<u32,3> addresses={previousAddress,nextAddress,headAddress};
     std::array<u8*,3> links{};
     for(unsigned i=0;i<3;++i)if(addresses[i]) {
-        links[i]=nativeSpan(addresses[i],8,true);
-        if(!links[i] || links[i]!=nativeSpan(addresses[i],8,false) ||
+        links[i]=fastRankRwM(M,addresses[i],8);
+        if(!links[i] ||
            nativeOverlap(links[i],8,list,24) || nativeOverlap(links[i],8,node,8))return false;
         for(unsigned j=0;j<i;++j)if(links[j] && links[j]!=links[i] && nativeOverlap(links[i],8,links[j],8))return false;
     }
-    if(nodeAddress==ld32be(list+16))st32be(list+16,previousAddress);
+    u32 tail=ld32be(list+16);
+    if(nodeAddress==tail){tail=previousAddress;st32be(list+16,tail);}
     if(links[0])st32be(links[0]+4,nextAddress);
     if(links[1])st32be(links[1],previousAddress);
     // RL-NX: The count decrement/increment pair has no intervening observer.
     if(links[2])st32be(links[2],nodeAddress);
-    if(!ld32be(list+16))st32be(list+16,nodeAddress);
+    if(!tail)st32be(list+16,nodeAddress);
     st32be(node+4,headAddress);st32be(node,0);st32be(list+12,nodeAddress);
     c.r[4]=headAddress;
     return true;
@@ -481,35 +539,37 @@ bool textureCoordinateGenerator(Ctx& c) {
     return true;
 }
 
-// RL-NX: Stage 56 candidate. Sample constant, full-float and packed cubic
+// RL-NX: Stage 56/164. Sample constant, full-float and packed cubic
 // animation records. Searching is read-only, so any pending loop IRQ can use
 // the original entry before a guest write. The private conversion frame is dead.
 bool animationCurve(Ctx& c) {
     if(g_trace || RT_WATCHING() || (g_irqPending && !g_oracleIo))return false;
     const u32 sp=c.r[1],sourceAddress=c.r[3],stateAddress=c.r[4];
-    if(sp<0x80000040u || sp>=0x90000000u)return false;
-    u8* frame=nativeSpan(sp-64,64,true);const u8* header=nativeSpan(sourceAddress,12,false);
-    if(!frame || !header || nativeOverlap(frame,64,header,12))return false;
+    if(sp<0x80000040u || sp>=0x90000000u || !inArenaN(sp-64u,64u))return false;
+    u8* const M = memBase();
+    u8* const frame=arenaPtrM(M, sp-64u);
+    const u8* header=fastRankReadM(M, sourceAddress,12);
+    if(!header || nativeOverlap(frame,64,header,12))return false;
     const u32 flags=header[0];
     if(flags&2){
-        u8* output=nativeSpan(stateAddress,4,true);const u32 value=ld32be(header+4);
+        u8* output=fastRankWriteM(M, stateAddress,4);const u32 value=ld32be(header+4);
         if(!output || !std::isfinite(bflt(value)) || nativeOverlap(output,4,header,12) || nativeOverlap(output,4,frame,64))return false;
         st32be(output,value);return true;
     }
     if(!std::isfinite(c.f[1]))return false;
-    u8* state=nativeSpan(stateAddress,16,true);
-    if(!state || state!=nativeSpan(stateAddress,16,false) || nativeOverlap(state,16,frame,64) || nativeOverlap(state,16,header,12))return false;
+    u8* state=fastRankRwM(M, stateAddress,16);
+    if(!state || nativeOverlap(state,16,frame,64) || nativeOverlap(state,16,header,12))return false;
     const bool floatTime=(flags&9)!=0,fullCoefficients=(flags&8)!=0,storedC=(flags&4)!=0;
     const u32 stride=2*((fullCoefficients?8u:storedC?5u:4u)+(floatTime?2u:1u));
     const u32 first=sourceAddress+12,end=ld32be(state+8),initialCursor=ld32be(state+4);
     if(first<sourceAddress || end<=first || (end-first)%stride || (end-first)/stride>4096 ||
        initialCursor<first || initialCursor>=end || (initialCursor-first)%stride)return false;
-    const u32 bytes=end-first+stride;const u8* records=nativeSpan(first,bytes,false);
+    const u32 bytes=end-first+stride;const u8* records=fastRankReadM(M, first,bytes);
     if(!records || nativeOverlap(records,bytes,state,16) || nativeOverlap(records,bytes,frame,64))return false;
     double xScale=1,yScale=1,factor=s2d(ld32be(header+4));
     if(!floatTime || !fullCoefficients){
-        const u8* constants=nativeSpan(0x80096a20,24,false);
-        if(!constants || nativeOverlap(constants,24,state,16) || nativeOverlap(constants,24,frame,64))return false;
+        const u8* constants=arenaPtrM(M, 0x80096a20u);
+        if(nativeOverlap(constants,24,state,16) || nativeOverlap(constants,24,frame,64))return false;
         if((!floatTime || !fullCoefficients) && (ld32be(constants+8)!=0x43300000u || ld32be(constants+12)!=0x80000000u))return false;
         if(!floatTime && (ld32be(constants+16)!=0x43300000u || ld32be(constants+20)!=0))return false;
         xScale=s2d(ld32be(constants));yScale=s2d(ld32be(constants+4));
@@ -634,7 +694,7 @@ bool orientedSegmentBox(Ctx& c) {
 
 struct Entry {
     u32 address;bool (*native)(Ctx&);void (*translated)(Ctx&);
-    bool disabled=false;std::atomic<u64> calls{0},fallbacks{0};
+    bool disabled=false;u64 calls=0,fallbacks=0;
 };
 Entry entries[]={
 {0x7fc0a8b4u,scaledObjectMatrix,f_7FC0A8B4_orig},
@@ -650,27 +710,32 @@ Entry entries[]={
 {0x80032340u,vertexAttributeFormat,f_80032340_orig},
 {0x80036aecu,tevOrder,f_80036AEC_orig},
 {0x800327d4u,textureCoordinateGenerator,f_800327D4_orig},
+{0x80009ff8u,animationCurve,f_80009FF8_orig},
 };
-bool enabled(const Entry& entry){return hotMasterOn() && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
+inline bool enabled(const Entry& entry){return g_hotMaster.load(std::memory_order_relaxed) && groupOn.load(std::memory_order_relaxed) && !entry.disabled;}
 void note(const char* phase,const Entry& entry){
     logf("hot-native","%s %08X enabled=%d calls=%llu fallback=%llu",phase,entry.address,enabled(entry),
-         (unsigned long long)entry.calls.load(),(unsigned long long)entry.fallbacks.load());
+         (unsigned long long)entry.calls,(unsigned long long)entry.fallbacks);
 }
-// RL-NX (Stage131): Direct template dispatch eliminates 2 indirect function-pointer calls per
-// hot-rank invocation (including hle_BeginCleanHot inside hle_TerrainGrid1B8CHot) and allows inlining.
+// RL-NX (Stage131/164): Direct template dispatch without cross-TU hotMasterOn() or atomic RMW per call.
 template<bool (*Native)(Ctx&), void (*Orig)(Ctx&)>
 __attribute__((always_inline)) inline void runDirect(Entry& entry, Ctx& c){
 #if defined(RL_NX_ORACLE)
     oracleProbe(entry.address,c);
 #endif
-    if(enabled(entry) && Native(c)){
-        if(g_oracleIo)logf("hot-oracle","%08X ran native",entry.address);
-        else { const u64 prev=entry.calls.load(std::memory_order_relaxed); entry.calls.store(prev+1,std::memory_order_relaxed); if(prev==0) [[unlikely]] note("first native",entry); }
+    if(enabled(entry) && Native(c)) [[likely]] {
+#if defined(RL_NX_ORACLE)
+        if(g_oracleIo) [[unlikely]] { logf("hot-oracle","%08X ran native",entry.address); return; }
+#endif
+        if(++entry.calls == 1u) [[unlikely]] note("first native",entry);
         return;
     }
+#if defined(RL_NX_ORACLE)
     if(g_oracleIo && (entry.address==0x7fc0a8b4u || entry.address==0x7fc12848u) && c.gqr[0])
         logf("hot-oracle","%08X translated GQR fallback",entry.address); // RL-NX: Stage 51 proof of the guarded path.
-    if(!g_oracleIo)entry.fallbacks.store(entry.fallbacks.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+    if(!g_oracleIo)
+#endif
+        ++entry.fallbacks;
     Orig(c);
 }
 } // namespace
@@ -693,6 +758,7 @@ void hle_VertexDescriptorHot(Ctx& c){runDirect<vertexDescriptor,f_80031E54_orig>
 void hle_VertexAttributeFormatHot(Ctx& c){runDirect<vertexAttributeFormat,f_80032340_orig>(entries[10],c);}
 void hle_TevOrderHot(Ctx& c){runDirect<tevOrder,f_80036AEC_orig>(entries[11],c);}
 void hle_TextureCoordGeneratorHot(Ctx& c){runDirect<textureCoordinateGenerator,f_800327D4_orig>(entries[12],c);}
+void hle_AnimationCurveHot(Ctx& c){runDirect<animationCurve,f_80009FF8_orig>(entries[13],c);}
 
 
 

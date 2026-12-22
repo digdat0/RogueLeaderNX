@@ -264,6 +264,9 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
       .directTexSetCount = static_cast<uint32_t>(frame.directTexSets.size()),
   });
   const auto& size = info.colorAttachments[SceneColorAttachmentIndex].size;
+  // RL-NX (Stage165): 1-entry PipelineRef MRU avoids get_pipeline_raw() on consecutive same-pipeline draws.
+  PipelineRef lastPipeRef = 0;
+  const CompiledPipeline* lastPipePtr = nullptr;
   for (auto& command : info.commands) {
     switch (command.type) {
     case CommandType::SetViewport: {
@@ -290,17 +293,26 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
         }
         break;
       }
-      // RL-NX (Stage124): Native packets with zero-refcount raw pipeline & bind-group handles.
+      // RL-NX (Stage124/165): Zero-copy gx::DrawData reference (eliminates 144B per-draw copy) + 1-entry PipelineRef MRU.
       const bool scene = is_scene_draw(command.data.draw);
-      const auto data = scene ? gx::scene_draw_compatibility(scene_draw_payload(command.data.draw)) : gx_draw_payload(command.data.draw);
+      gx::DrawData sceneCompatStorage;
+      const gx::DrawData& data = scene
+          ? (sceneCompatStorage = gx::scene_draw_compatibility(scene_draw_payload(command.data.draw)))
+          : gx_draw_payload(command.data.draw);
       const CompiledPipeline* pipePtr = nullptr;
-      if (scene) {
+      if (scene) [[unlikely]] {
         pipePtr = &scene_draw_payload(command.data.draw).preparedPipeline;
       } else {
-        pipePtr = get_pipeline_raw(data.pipeline);
-        if (!pipePtr) {
-          std::atomic_ref{detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
-          break;
+        if (data.pipeline == lastPipeRef && lastPipePtr != nullptr) [[likely]] {
+          pipePtr = lastPipePtr;
+        } else {
+          pipePtr = get_pipeline_raw(data.pipeline);
+          if (!pipePtr) {
+            std::atomic_ref{detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+          lastPipeRef = data.pipeline;
+          lastPipePtr = pipePtr;
         }
       }
       const uint32_t directTexId = scene ? 0u : data.bindGroups.directTexSetId;

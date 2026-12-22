@@ -83,10 +83,16 @@ View* find_view(WGPUTextureView v);
 Samp* find_sampler(WGPUSampler s);
 
 // Render worker: the view's image descriptor slot, written on first use (kEmptyImage if none is
-// free or the view is invalid)
-uint32_t view_slot(View* v);
+// free or the view is invalid). RL-NX (Stage164): inline fast path skips cold v->tex deref.
+uint32_t view_slot_slow(View* v);
+inline uint32_t view_slot(View* v) {
+    if (v && v->slot != 0) [[likely]] return v->slot;
+    return view_slot_slow(v);
+}
 // A combined handle for a view and a sampler (null sampler: the nearest-clamp one)
 DkResHandle texture_handle(View* v, Samp* s);
+// RL-NX (Stage164): Render-worker-only L1D-resident (5 KB) cross-frame WGPUTextureView/WGPUSampler -> DkResHandle cache.
+DkResHandle fast_texture_handle(WGPUTextureView v, WGPUSampler s);
 
 // Render worker, at the frame's start: descriptor slots of views released since are retired
 void objects_frame_start();
