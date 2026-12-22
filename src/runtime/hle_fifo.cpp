@@ -61,10 +61,10 @@ void hle_GxArrayNative(Ctx& c) {
         u8* state=slot<4?context():nullptr;
         if(slot>=4||state) {
             const u32 base=c.r[4]&0x3fffffffu,stride=c.r[5]&255;
-            nf::Packet<6> packet;packet.cp(index|0xa0,base);submit(packet);
-            if(slot<4)word(state+slot*4+0x88,base);
-            packet.length=0;packet.cp(index|0xb0,stride);submit(packet);
-            if(slot<4)word(state+slot*4+0x98,stride);
+            // RL-NX (Stage167): base and stride leave as one 12-byte append: the same bytes in the same order, half the
+            // gather-pipe calls (five arrays per submesh made this the largest gxNativeFifoAppend caller).
+            nf::Packet<12> packet;packet.cp(index|0xa0,base);packet.cp(index|0xb0,stride);submit(packet);
+            if(slot<4){word(state+slot*4+0x88,base);word(state+slot*4+0x98,stride);}
             c.ca=index>=12;c.r[3]=slot<4?rd32(0x80095b60u)+slot*4:0xcc010000u;c.r[4]=stride;return;
         }
     }

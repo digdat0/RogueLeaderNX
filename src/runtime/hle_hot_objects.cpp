@@ -109,7 +109,17 @@ bool nextLiveObject(Ctx& c) {
                 arg4 = ld32be(objectsBase + objOff);
                 const u8* flag = inArenaN(arg4 + 122u,2) ? arenaPtrM(M, arg4 + 122u) : fastReadSpanM(M, arg4 + 122u, 2);
                 if (!flag) [[unlikely]] return false;
-                if (hotHalf(flag) == 0) { result = handle; break; }
+                if (hotHalf(flag) == 0) {
+                    result = handle;
+                    // RL-NX (Stage167): warm the object the next call will test while the caller works on this one
+                    // (that flag load stalled 0.144 ms/frame). Both table reads are bounds-proven above.
+                    if (nextLink != 0xffffu) {
+                        const u32 nh = ld32be(linksBase + 8u * nextLink + 4u);
+                        if (nh != 0xffffffffu)
+                            __builtin_prefetch(M + ld32be(objectsBase + 4u * (nh & 0x3fffu)) + 122u, 0, 3);
+                    }
+                    break;
+                }
             }
             next = nextLink;
         }

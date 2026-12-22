@@ -145,15 +145,9 @@ void hle_ReverbHIBatch(Ctx& c) {
                 }, nullptr);
             }
             if (!asyncLaunched) {
-                // RL-NX (Stage166): When VM spans preclude fire-and-forget async, split channels synchronously across
-                // Core 2 (L+R pair) and Core 1 (S) while Core 1 joins (resident VM spans are safe through the join).
-                struct RevSplit166 { nr::Channel* ch; };
-                RevSplit166 sp{b.channels};
-                if (!rlnxNativeCore2(
-                        [](void* p) { auto* s = static_cast<RevSplit166*>(p); nr::processPair(s->ch[0], s->ch[1]); }, &sp,
-                        [](void* p) { auto* s = static_cast<RevSplit166*>(p); nr::process(s->ch[2]); }, &sp)) {
-                    nr::processTriple(b.channels[0], b.channels[1], b.channels[2]);
-                }
+                // RL-NX (Stage167): Stage 166's Core 2 split removed: game thread 0.144 -> 0.120 ms/frame, but
+                // +0.166 ms on Core 2 and +0.15 ms of join waiting.
+                nr::processTriple(b.channels[0], b.channels[1], b.channels[2]);
             }
 #elif defined(__aarch64__) && !defined(RL_NX_ORACLE)
             nr::processTriple(b.channels[0], b.channels[1], b.channels[2]);

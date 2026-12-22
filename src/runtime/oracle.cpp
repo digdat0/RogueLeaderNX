@@ -17,6 +17,8 @@
 // (~100 ms), so a run takes a handful.
 #include <cstdio>  // RL-NX (9.55)
 #include <string>
+#include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>  // RL-NX (9.55): functions already probed
 #include <cstdlib>
@@ -249,6 +251,20 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
         if (inArena(sp) && (sp & kGuestRamMask) >= kChunk)
             memset(mem + ((sp & kGuestRamMask) - kChunk), 0, kChunk);  // RL-NX (Stage 16): mem
     }
+#if defined(RL_NX_ORACLE)
+    // RL-NX (Stage167): R2_ORACLE_SCRATCH=<hex>,... also ignores what those functions leave in r4, f1, f2, CA and the
+    // LR save word at sp+4. The PowerPC ABI makes them dead on return; list a function only after reading its callers.
+    static const std::string scratch = [] { const char* e = getenv("R2_ORACLE_SCRATCH"); return std::string(e ? e : ""); }();
+    char pcHex[9];
+    snprintf(pcHex, sizeof pcHex, "%08X", pc);
+    if (!hitLimit && scratch.find(pcHex) != std::string::npos) {
+        logf("oracle", "%08X %s returned r3=%08X", pc, interpreted ? "reference" : "native", work.r[3]);
+        work.r[4] = start.r[4];
+        for (int i : {1, 2}) work.f[i] = start.f[i], work.ps1[i] = start.ps1[i];
+        work.ca = start.ca;
+        if (inArena(start.r[1])) memset(mem + (start.r[1] & kGuestRamMask) + 4u, 0, 4);
+    }
+#endif
     if (!hitLimit) {
         h = stateHash(work, mem, lockedCachePtr());  // RL-NX (Stage 16): mem
         const int k = interpreted ? 0 : 1;  // RL-NX (9.55): for the mismatch report
@@ -349,8 +365,16 @@ void oracleProbe(u32 pc, Ctx& c) {
     } else if (s_seen % every) {
         return;
     }
-    static std::unordered_set<u32> s_done;
-    if (!s_done.insert(pc).second) return;
+    // RL-NX (Stage167): R2_ORACLE_REPEAT=<n> probes each selected function up to n times, at its 1st, 2nd, 4th, 8th...
+    // entry, so a native is compared in several game states instead of only its first call.
+    static const u32 repeat = [] {
+        const char* e = getenv("R2_ORACLE_REPEAT");
+        const u32 k = e ? u32(atoi(e)) : 1u;
+        return k ? std::min(k, 24u) : 1u;
+    }();
+    static std::unordered_map<u32, u32> s_done;
+    const u32 entry = ++s_done[pc];
+    if ((entry & (entry - 1u)) != 0u || (entry >> repeat) != 0u) return;
     if (!s_scratch) {
         captureVmCode();  // RL-NX (9.55): before anything can overwrite the image
         s_scratch = static_cast<u8*>(calloc(1, kGuestRamSize + kArenaSlack));  // RL-NX (Stage 3): + slack (ctx.h inArena)

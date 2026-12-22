@@ -49,13 +49,17 @@ void call(Ctx& c, u32 target);
 
 // One guest function: runs until it returns (blr) or tail-calls out.
 void run(Ctx& c, u32 pc) {
+    // RL-NX (Stage167): both globals are fixed for the life of one run() (a nested probe restores them), so gameplay
+    // skips the step limit and the oracle fetch test on every instruction. Animation clips are PPC programs.
+    const u64 limit = g_interpLimit;
+    const bool probing = g_oracleIo;
     for (u64 steps = 0;; steps++) {
-        if (g_interpLimit && steps >= g_interpLimit) { g_interpHitLimit = true; return; }
+        if (limit && steps >= limit) [[unlikely]] { g_interpHitLimit = true; return; }
         if ((steps & 0x3FF) == 0) poll(c, pc);
         // RL-NX (9.55): inside an oracle probe, VM-module code comes from the oracle's pristine copy (the pager
         // keeps most of those pages out of memory; the recompiled code never needs them resident)
         u32 w;
-        if (!(g_oracleIo && oracleCode(pc, w))) w = rd32(pc);
+        if (!(probing && oracleCode(pc, w))) w = rd32(pc);
         const u32 D = fD(w), A = fA(w), B = fB(w), C = fC(w);
         auto& r = c.r;
         auto& f = c.f;

@@ -1017,6 +1017,10 @@ void note_zfreeze_reference_layout(const PosLayout& layout, const u8* lastVerts,
   z.pending = true;
 }
 
+// RL-NX (Stage167): set while replaying a draw whose immediate successor, with no state between, overwrites the
+// reference triangle and NBT cache before anything can read them.
+static bool sRefSuperseded = false;
+
 void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noexcept {
   // RL-NX (Stage158): Active zFreeze uses the pre-freeze reference plane; draws while zFreeze is on never replace it.
   if (g_gxState.zFreeze) [[unlikely]] return;
@@ -1969,12 +1973,12 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
                    cx, cy, at(cx, cy), at(cx, vp.top), at(cx, vp.top + vp.height), at(vp.left + vp.width, cy));
         }
       }
-  } else if (triangles) {
+  } else if (triangles && !sRefSuperseded) { // RL-NX (Stage167)
     // before any culling: the reference triangle is often drawn with GX_CULL_ALL
     note_zfreeze_reference(fmt, verts + (vtxCount - 3) * vtxSize, vtxSize);
   }
   // RL-NX (Stage124): Inline fast-reject skips out-of-line note_nbt call on non-NBT draws (>95% of draws).
-  if (g_gxState.vtxDesc[GX_VA_NRM] != GX_NONE && g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM].cnt != GX_NRM_XYZ) [[unlikely]] {
+  if (!sRefSuperseded && g_gxState.vtxDesc[GX_VA_NRM] != GX_NONE && g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM].cnt != GX_NRM_XYZ) [[unlikely]] {
     note_nbt(fmt, verts + (vtxCount - 1) * vtxSize);
   }
   if (sDrawCache.nbtCacheGen != g_gxState.nbtCacheGen && reads_nbt_cache(fmt)) {
@@ -2916,7 +2920,11 @@ static void replay_grid141(const uint8_t* p,uint32_t rows,uint32_t vertices) {
       // primitive and format while sharing projection, depth and buffer checks.
       translatorNote(1);
       ByteReader reader{std::span<const uint8_t>{p+3,n*8}};
+      // RL-NX (Stage167): the next strip of this grid (same state and format) records its own reference triangle,
+      // through append_grid or draw_prim, before anything can read this one.
+      fifo::sRefSuperseded=left>1 && p[3+n*8+2]>=3u;
       fifo::draw_prim<true>(GX_TRIANGLESTRIP,static_cast<GXVtxFmt>(0),n,reader);
+      fifo::sRefSuperseded=false;
       AURORA_ASSERT(reader.empty(),"grid strip size mismatch");
       s136::note138(s136::Replay);
       p+=3+n*8;
@@ -2962,9 +2970,25 @@ static void apply_pending(const uint8_t* p, uint32_t totalBytes) {
       uint32_t size;
       std::memcpy(&size,p,4);
       p+=4;
+      const uint8_t* const after=p+((size+3u)&~3u);
+      __builtin_prefetch(after+64,0,3); // RL-NX (Stage167): written by the bridge core, cold here
       if (tag==kTagGrid) replay_grid141(p,(hdr>>16)&255,hdr&65535);
-      else immediate::draw(uint8_t(hdr>>16),uint16_t(hdr),{p,size});
-      p+=(size+3u)&~3u;
+      else {
+        // RL-NX (Stage167): the next record is a triangle draw of the same format with at least one whole
+        // primitive: it records its own reference before any reader, so this draw's copy is dead work.
+        bool superseded=false;
+        if (after+8<=end) {
+          uint32_t nh;
+          std::memcpy(&nh,after,4);
+          const uint32_t nop=(nh>>16)&255u, prim=nop&0xF8u;
+          superseded=(nh>>24)==kTagDraw && (nop&7u)==((hdr>>16)&7u) && (nh&65535u)>=4u &&
+                     (prim==0x80u||prim==0x90u||prim==0x98u||prim==0xA0u);
+        }
+        fifo::sRefSuperseded=superseded;
+        immediate::draw(uint8_t(hdr>>16),uint16_t(hdr),{p,size});
+        fifo::sRefSuperseded=false;
+      }
+      p=after;
       break;
     }
 #endif

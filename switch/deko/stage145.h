@@ -35,12 +35,18 @@ struct Traffic {
     uint64_t reused=0,sent=0,candidate=0,vertices=0,indices=0;
     void miss(uint32_t frame,uintptr_t addr,uint32_t size,uint64_t a,uint64_t b,uint64_t c) {
         sent+=size;
+        // RL-NX (Stage167): the candidate lookup answered its question (2% of bytes) and cost Core 0 about
+        // 0.15 ms/frame whenever PERF LOG was on. Kept for an explicit diagnostic build.
+#ifndef RL_NX_TRAFFIC_CANDIDATES
+        (void)frame; (void)addr; (void)a; (void)b; (void)c;
+#else
         if (size<24) return;
         uint64_t h=a^(b>>7)^(c<<5)^size;
         auto& e=seen[((h^(h>>32))*0x9e3779b97f4a7c15ULL)>>55];
         if (e.frame==frame && e.size==size && e.addr!=addr && e.a==a && e.b==b && e.c==c)
             candidate+=size;
         e={a,b,c,addr,size,frame};
+#endif
     }
     void publish(uint64_t v,uint64_t i,uint64_t s,uint64_t u) {
         if (enabled.load(std::memory_order_relaxed)) {

@@ -831,6 +831,31 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
+#if defined(RL_NX_ORACLE)
+    // RL-NX (Stage167): oracle builds only. R2_ORACLE_AUTOPLAY=<steps> presses one button per 45 polls (held for 12):
+    // S start, A B X Y, U D L R, '.' nothing; the last step repeats. The attract demo never reaches the terrain,
+    // collision and billboard natives, so the gate has to start a mission.
+    static const char* const autoplay = getenv("R2_ORACLE_AUTOPLAY");
+    if (autoplay && *autoplay && !menu) {
+        static u32 polls = 0;
+        const size_t step = std::min<size_t>(polls / 45u, strlen(autoplay) - 1u);
+        if (polls++ % 45u < 12u) {
+            u16 b = 0;
+            switch (autoplay[step]) {
+            case 'S': b = 0x1000; break;
+            case 'A': b = 0x0100; break;
+            case 'B': b = 0x0200; break;
+            case 'X': b = 0x0400; break;
+            case 'Y': b = 0x0800; break;
+            case 'L': b = 0x0001; break;
+            case 'R': b = 0x0002; break;
+            case 'D': b = 0x0004; break;
+            case 'U': b = 0x0008; break;
+            }
+            padState(0).buttons |= b;
+        }
+    }
+#endif
     // RL-NX: all four final SI pad states; menu edges never enter the tape.
     bool blocked = menu;
     for (bool held : heldFromMenu) blocked |= held;

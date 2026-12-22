@@ -8,9 +8,9 @@ recompilation of the game.
 
 This repo and NRO do not include any Nintendo assets. You need your own legally obtained copy of Star Wars Rogue Squadron II: Rogue Leader, dumped to an .iso file or compressed to an .rvz file with Dolphin. We do not condone piracy and will not respond to requests for game image files!
 
-> Status: **v0.2.4** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
-> The five performance options below are enabled by default. On the development build used for this
-> release (4846), two stock handheld flights averaged 59.07 FPS and 49.92 FPS on Hoth respectively.
+> Status: **v0.2.6** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
+> The five performance options below are enabled by default. The last development build measured with the
+> profiler off (4929) averaged 55.1 FPS on Hoth. The v0.2.6 build itself is not measured on hardware yet.
 > Heavy Hoth combat still drops below 60 FPS. New shaders may stutter on first use.
 
 ## What you need
@@ -38,7 +38,7 @@ sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one ima
 
 - **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
 - **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
-- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so v0.2.4 generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
+- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so the new version generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
 
 | Folder | What is in it |
 |---|---|

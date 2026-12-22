@@ -970,6 +970,7 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
           auto& payload = s_texMruPayloads[setIdx][w];
           textureBind.texObj = payload.obj;
           textureBind.rawRef = payload.ref.get();
+          __builtin_prefetch(textureBind.rawRef, 0, 3); // RL-NX (Stage167): build_bind_groups reads it next
           textureBind.tlutObjId = palTlutId;
           textureBind.tlutDataVersion = palTlutVer;
           textureBind.generation = s_bindGeneration;

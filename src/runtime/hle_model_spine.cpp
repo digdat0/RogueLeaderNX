@@ -11,6 +11,7 @@
 #include "native_span.h"
 #include "hw/gx_fifo.h" // RL-NX (Stage166): gxNativeFifoReady / gxNativeFifoAppend for GXLoadTexObjHot & BillboardQuadDrawHot
 #include <cmath>
+#include <cstdlib> // RL-NX (Stage167): getenv
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -361,8 +362,18 @@ void hle_QuadtreeNodeWalkHot(Ctx& c) {
         return;
     }
     u8* const M = memBase();
-    (void)quadtreeNodeWalkNative(c, M, c.r[3], c.r[4], c.r[5], c.r[6], c.r[7], c.r[8], c.r[9],
-                                 bflt(d2s(c.f[1])), bflt(d2s(c.f[2])));
+    // RL-NX (Stage167): the original's LR save in the caller's frame and its r4/f2 results (oracle: this entry differed
+    // in exactly those). The raycast calls quadtreeNodeWalkNative directly and never reads them.
+    const u32 sp0 = c.r[1], node = c.r[3], origin = c.r[4], dir = c.r[5];
+    const float t0 = bflt(d2s(c.f[1])), radius = bflt(d2s(c.f[2]));
+    wr32S(M, sp0 + 4u, c.lr);
+    c.r[4] = 0x7FDF0000u;
+    c.f[2] = c.ps1[2] = s2d(fbits(bflt(rd32F(M, dir + 8u)) * t0));
+    const u32 hit = quadtreeNodeWalkNative(c, M, node, origin, dir, c.r[6], c.r[7], c.r[8], c.r[9], t0, radius);
+    if ((hit & 0xFFu) != 0u) {
+        c.r[4] = sp0 - 0x150u + 0x90u;
+        c.f[2] = c.ps1[2] = s2d(rd32S(M, sp0 - 0x150u + 0x34u));
+    }
 }
 
 static u32 quadtreeRaycastRec(Ctx& c, u8* M, u32 node, u32 rayOrigin, u32 rayDir,
@@ -616,6 +627,7 @@ void hle_SubmeshBatchDrawHot(Ctx& c) {
         const u32 sub = rd32F(M, entryPtr);
         const u32 geom = rd32F(M, sub + 4u);
         const u32 vtxFmt = rd16F(M, geom + 4u);
+        __builtin_prefetch(M + rd32F(M, geom + 0x24u), 0, 3); // RL-NX (Stage167): display list tag byte, read below
 
         if (vtxFmt != lastVtxFmt) {
             lastVtxFmt = vtxFmt;
@@ -948,6 +960,7 @@ void hle_ModelRenderHot(Ctx& c) {
         c.lr = 0x7FD2607Cu;
         (void)f_7FD26900_reg(c, mtxBuf, rd8F(M, inst + 0x182u));
         for (u32 sn = md + 0x28u; sn; sn = rd32F(M, sn)) {
+            __builtin_prefetch(M + rd32F(M, sn), 0, 3); // RL-NX (Stage167): next bone record (0.055 ms/frame stall)
             const u32 bIdx = rd16F(M, sn + 0x04u);
             if (bIdx == 0u) {
                 const u8* srcP = spineRead(mvMtx, 48u);
@@ -1227,7 +1240,11 @@ void hle_ModelRenderHot(Ctx& c) {
                 wr32F(M, fadeBatchPtr + 0x08u, batchEntriesBase);
                 wr32F(M, fadeBatchPtr + 0x0Cu, 0u);
                 for (u32 sm = rd32F(M, mg + 0x08u); sm; sm = rd32F(M, sm)) {
+                    // RL-NX (Stage167): hints only. Descriptor and bone matrix now, next submesh node early.
+                    __builtin_prefetch(M + rd32F(M, sm), 0, 3);
+                    __builtin_prefetch(M + rd32F(M, sm + 0x04u), 0, 3);
                     const u32 bIdx = rd16F(M, sm + 0x0Au);
+                    if (bIdx) __builtin_prefetch(M + boneBase + (bIdx - 1u) * 48u, 0, 3);
                     u32 smMtx = mvMtx;
                     if (bIdx) {
                         c.r[3] = sp + 0x40u; c.r[4] = mvMtx; c.r[5] = boneBase + (bIdx - 1u) * 48u;
@@ -1558,7 +1575,10 @@ void hle_TerrainHeightQueryHot(Ctx& c) {
 // ============================================================================
 void hle_CollisionBoxSweepHot(Ctx& c) {
 #if defined(RL_NX_ORACLE)
-    oracleProbe(0x7FCA8114u, c);
+    // RL-NX (Stage167): R2_ORACLE_DEEP=1 probes only calls that pass the slab test below (nothing written by then), so
+    // the hit path is compared too; at the entry nearly every sampled call is an early miss.
+    static const bool deep = getenv("R2_ORACLE_DEEP") != nullptr;
+    if (!deep) oracleProbe(0x7FCA8114u, c);
 #endif
     if (g_trace || RT_WATCHING()) [[unlikely]] {
         f_7FCA8114_orig(c);
@@ -1622,6 +1642,9 @@ void hle_CollisionBoxSweepHot(Ctx& c) {
         }
     }
 
+#if defined(RL_NX_ORACLE)
+    if (deep) oracleProbe(0x7FCA8114u, c); // RL-NX (Stage167)
+#endif
     // Allocate guest stack frame (0x98) to pass stack pointers to f_7FCA7980_reg.
     const u32 savedLr = c.lr;
     const u32 savedSp = c.r[1];
@@ -1899,11 +1922,11 @@ void hle_BillboardQuadDrawHot(Ctx& c) {
     const u32 tex0 = 0x7FDF391Cu + u32(idx0) * 32u;
     const u32 tex1 = 0x7FDF391Cu + u32(idx1) * 32u;
     if (!gxLoadTexObjNative(c, tex0, 0u)) {
-        c.r[3] = tex0; c.r[4] = 0u; c.lr = 0x7FC83750u;
+        c.r[3] = tex0; c.r[4] = 0u; c.lr = 0x7FC8375Cu; // RL-NX (Stage167): the original's return address
         f_80035284_orig(c);
     }
     if (!gxLoadTexObjNative(c, tex1, 1u)) {
-        c.r[3] = tex1; c.r[4] = 1u; c.lr = 0x7FC83760u;
+        c.r[3] = tex1; c.r[4] = 1u; c.lr = 0x7FC83770u; // RL-NX (Stage167): the original's return address
         f_80035284_orig(c);
     }
 
@@ -1941,9 +1964,9 @@ void hle_BillboardQuadDrawHot(Ctx& c) {
     const float d2_1 = scale * (-a1v + b1);
     const float d2_2 = scale * (-a2v + b2);
 
-    c.r[3] = 0u; c.lr = 0x7FC83898u;
+    c.r[3] = 0u; c.lr = 0x7FC838ACu; // RL-NX (Stage167): the original's return address
     f_80037BB4(c);
-    c.r[3] = 0x80u; c.r[4] = 0u; c.r[5] = 4u; c.lr = 0x7FC838A8u;
+    c.r[3] = 0x80u; c.r[4] = 0u; c.r[5] = 4u; c.lr = 0x7FC838BCu; // RL-NX (Stage167): the original's return address
     f_80033130(c);
 
     u8 pkt[56];

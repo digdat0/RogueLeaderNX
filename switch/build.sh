@@ -79,6 +79,9 @@ if [ -n "${RL_NX_SAMPLE_PGO:-}" ]; then
   fi
   RUN+=("RL_NX_SAMPLE_PGO=$(cygpath -am "$RL_NX_SAMPLE_PGO")")
 fi
+# RL-NX (Stage167): the ThinLTO switch was lost the same way: builds 4935/4936 silently came out without cross-file
+# inlining (1.8 MB less game code). The compiler and archiver wrappers both read it from the environment.
+RUN+=("RL_NX_THINLTO=${RL_NX_THINLTO:-0}")
 "${RUN[@]}" cmake -S switch -B build-switch -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$(cygpath -u "$PWD")/switch/cmake/SwitchFoxhollow.cmake" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -UCMAKE_NINJA_FORCE_RESPONSE_FILE \

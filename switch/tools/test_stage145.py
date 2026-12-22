@@ -151,7 +151,7 @@ int main(){
     assert(totals[Frames]==1);
 }
 """)
-        subprocess.run(['g++','-I.','-std=c++20','-O2',source,'-o',exe],check=True)
+        subprocess.run(['g++','-I.','-DRL_NX_TRAFFIC_CANDIDATES','-std=c++20','-O2',source,'-o',exe],check=True)
         subprocess.run([exe],check=True)
 
 

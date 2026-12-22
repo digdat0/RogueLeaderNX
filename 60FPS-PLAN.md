@@ -1,6 +1,32 @@
 # Sustained 60 FPS on stock Switch hardware
 
-Stage 148 development (build 4870) starts from the 4866 known-good baseline. [AGENTS.md](AGENTS.md) covers build inputs, rollback and release procedures.
+Current build: Stage 167 (4938, v0.2.6). Last measured on hardware: `4929` and `4931`. [AGENTS.md](AGENTS.md) covers build inputs, rollback and release procedures.
+
+## Stage 167 build 4938 (v0.2.6, not yet flown)
+
+- **Removed from Stage 166:** the 25 us Core 2 worker spin (about 0.9 ms/frame on Core 2) and the Core 2 reverb split (+0.166 ms on Core 2 for -0.024 ms on Core 1).
+- **Game thread:** prefetches in the model, submesh and live-object walks; array base and stride sent as one append; the interpreter reads its two mode flags once per run. Terrain tiles are offloaded only from 24,576 bytes and shadow rows only from 1,024 output bytes, with Core 1 keeping 60%.
+- **FIFO thread:** array uploads remember the size really used, not the 1.5x growth (host test: 578,048 to 384,512 B); reference triangles that the next draw overwrites are not copied (4,754 of 71,555 in the host test); the PERF LOG candidate lookup is compiled out (about 0.15 ms/frame).
+- **Fixed:** return addresses in the billboard native; LR slot, r4 and f2 in the direct entry of `7FCAC880`. Neither is a known gameplay fault.
+- **Build trap:** `RL_NX_THINLTO=1` was missing from the generated build command, so a build could silently lose ThinLTO (game code 9.7 to 7.9 MB, NRO 26.6 to 24.8 MB). `switch/build.sh` now passes it on. Ninja does not rebuild when it changes: delete the game objects and check that `build-switch/libgame_thinlto.o` is new.
+- **Not done:** a native version of the interpreted routine at `806AE784`. These are separate PowerPC programs, one per animation clip.
+- **Checks:** Host tests 145, 167, collision167 and perf report pass. Ryujinx oracle (4934, 4939): sweep 299 passed, 1 failed (`8000538C`, CA flag, known before), 22 skipped; the fault run is caught every time. The natives of Stages 160-166 that the attract demo reaches: 125 comparisons with the translated original match and 3 differ, all `7FCAC880`, since fixed (the interpreter as reference gave 97 and 22). In a scripted Death Star flight the fixed `7FCAC880` matches the interpreter 8 of 8; against the translated original 3 of 8 differ, only in the rounding of f2, a dead scratch register. Box collision `7FCA8114` differed there 7 of 7, only in r4, f1, f2 and the LR save word, all dead on return in its eight callers; `test_collision167.py` compares it with the original on 3,000,000 random calls, 1,302,132 of them hits: 0 differences. NOT verified by the oracle, because no emulator run reaches them: terrain height `7FCB34EC`, billboard `7FC836DC`, terrain and shadow `7FCBED90` and `7FCC068C`; inflate `7FD5D6B0` is skipped (it needs the pager). Probe build 4937 ran 240 s in Ryujinx without a fatal line. The oracle-only probe changes made after 4938 compile to nothing in release builds. Two emulator runs ended in the disc error screen; both times another compile had starved the emulator to 0.5-7 FPS and the game's 10 s disc timeout ran out. Four runs on a quiet PC, up to 688 s, did not.
+- **Expectation:** unmeasured. The savings are well below the 4 ms of time these functions take in total.
+- **Next flight:** profiler off, PERF LOG on, Hoth and Death Star, 30 minutes or longer if possible. No session since the 161c FIFO crash fixes ran past 669 s. Compare with the unprofiled `4929` log (`LOGS 12212026-181730`).
+
+## Stages 160-166 (builds 4913-4931)
+
+| Build | Stage | Result |
+|---|---|---|
+| 4913 | 160 | Native model, effect and cull functions; zero-copy FIFO spans |
+| 4915, 4916 | 161, 161b | Crashed at 1653 s and 517 s |
+| 4920 | 161c | FIFO fixes for those crashes; neither seen since |
+| 4925 | 162 | Direct uniform writes; its pipeline MRU was slower and was reverted in 163 |
+| 4928 | 163, 164 | NEON box test, terrain strip paths, handle cache |
+| 4929 | 165 | Profiler off: Hoth 55.1 FPS average, about 51 at 10k-12k draws, 46.5 at 12k+ |
+| 4931 | 166 | Profiler on, against profiled 4929: Hoth -0.38 ms overall, -0.85 ms at 10k+ draws |
+
+Details per stage: [AGENTS.md](AGENTS.md) section 11.
 
 ## Stage 159b build (build 4908, installed 2026-12-20, kept)
 

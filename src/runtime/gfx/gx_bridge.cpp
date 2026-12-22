@@ -1371,9 +1371,11 @@ void sendArray(u32 n, u32 need) {
     // RL-NX (Stage122): Reset hint.size on base collision so small arrays never inherit a colliding large array's size.
     if (hint.base != a.base) {
         hint.base = a.base;
-        hint.size = size;
-    } else if (size > hint.size) {
-        hint.size = size;
+        hint.size = need;
+    } else if (need > hint.size) {
+        // RL-NX (Stage167): remember real demand. Storing `size` kept the speculative 1.5x growth of a resend,
+        // so every later frame copied (Core 0) and fetched those unused bytes again.
+        hint.size = need;
     }
     // RL-NX: Stage 67 resolved array descriptor; original lifetime/fence rules are unchanged.
     if(native::active())native::array(n,host,size,false); // RL-NX: Stage71 no array descriptor byte stream.

@@ -1280,10 +1280,13 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
                         }
                     }
                 };
-                // RL-NX (Stage162/166): Byte-balanced 40%/60% Core 1/Core 2 split (Core 2 is ~59% idle).
+                // RL-NX (Stage167): offload only batches whose work outlasts the wake + join round trip. In 4931 the
+                // jobs cost Core 1 0.40 ms/frame (own share + wait) for 0.41 ms of total work; the 1,536 B floor
+                // was about 1 us of writing. Core 2 starts late, so Core 1 keeps the larger 60% share.
+                static constexpr u32 kTileOffloadMin167 = 24576u;
                 unsigned mid = count >> 1;
-                if (totalBytes >= 1536u) {
-                    const u32 splitBytes = (totalBytes * 2u) / 5u;
+                if (totalBytes >= kTileOffloadMin167) {
+                    const u32 splitBytes = (totalBytes * 3u) / 5u;
                     mid = 1u;
                     while (mid + 1u < count && jobs[mid].offset < splitBytes) ++mid;
                     TileRange160 c1Range{jobs, outBuf, &e, 0, mid};
@@ -2196,7 +2199,7 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                 const u32 ringBytes = 7u * ringCells;
                 const u32 ringBase = r3 - 7u * ((r6 - r4) + (r6 - c.r[5]) * r6);
                 const u64 totalOut64 = u64(numRows) * u64(rowOutBytes);
-                u8* const outMem = (spanOk && rowOutBytes >= 2u && totalOut64 <= 0x1800000u && tblCount > 0u && tblCount <= 256u)
+                u8* const outMem = (spanOk && rowOutBytes >= 2u && totalOut64 >= 1024u /* RL-NX (Stage167): below this the join costs more than the work */ && totalOut64 <= 0x1800000u && tblCount > 0u && tblCount <= 256u)
                                        ? nativeSpan(r7, u32(totalOut64), true)
                                        : nullptr;
                 const u8* const tableMem = outMem ? nativeSpan(tableArr + u32(minTblIdx << 2), tblCount * 4u, false) : nullptr;
@@ -2221,7 +2224,7 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                         }
                         if (th) tblSpans[numTblSpans++] = {tg, th, tlen};
                     }
-                    const u32 mid = std::max(1u, (numRows * 2u) / 5u);
+                    const u32 mid = std::max(1u, (numRows * 3u) / 5u); // RL-NX (Stage167): Core 1 keeps 60%, the worker wakes late
                     // Advance (s30, r3, s3C, s38) to row mid-1, mid, and numRows (for final c.r[3]).
                     u32 curS30 = s30, curR3 = r3, curS3C = s3C, curS38 = s38;
                     u32 prevS30 = 0, prevR3 = 0, prevS3C = 0, prevS38 = 0;

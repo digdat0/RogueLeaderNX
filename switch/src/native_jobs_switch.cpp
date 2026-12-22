@@ -22,7 +22,6 @@ std::atomic_flag s_slot=ATOMIC_FLAG_INIT;
 bool s_verified=false;
 std::atomic<uint64_t> s_batches{0},s_elements{0},s_caller{0},s_worker{0},s_wait{0},s_busy{0};
 constexpr uint64_t kWaitSlice=50'000'000;
-constexpr uint64_t kWorkerSpinTicks=480ull; // RL-NX (Stage166): ~25 us @ 19.2 MHz catches bursts without starving prio-0x2C gx_bridge
 bool envOn(const char* key){const char* p=std::getenv(key);return p&&*p&&*p!='0';}
 inline void wakeWorker(Worker& w) {
     // RL-NX (Stage166): seq_cst Dekker store/load pairs with worker() sleeping flag to skip kernel syscall when spinning.
@@ -46,15 +45,8 @@ inline void waitWorkerDone(Worker& w) {
 void worker(void* pointer) {
     auto& w=*static_cast<Worker*>(pointer);rlnxNativeThreadStarted(w.index);
     while(!s_stop.load(std::memory_order_acquire)) {
-        if (!w.pending.load(std::memory_order_acquire)) {
-            const uint64_t spinEnd = armGetSystemTick() + kWorkerSpinTicks;
-            while (!w.pending.load(std::memory_order_acquire) && !s_stop.load(std::memory_order_acquire)) {
-                if (armGetSystemTick() >= spinEnd) break;
-#if defined(__aarch64__)
-                __asm__ volatile("yield");
-#endif
-            }
-        }
+        // RL-NX (Stage167): no idle spin. At priority 0x2A it cost Core 2 about 0.9 ms/frame (build 4931 profile)
+        // ahead of gx_bridge/render and saved the game thread only about 0.04 ms of signalling.
         if (!w.pending.load(std::memory_order_acquire)) {
             w.sleeping.store(true, std::memory_order_seq_cst);
             if (!w.pending.load(std::memory_order_seq_cst) && !s_stop.load(std::memory_order_acquire))
