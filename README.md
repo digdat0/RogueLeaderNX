@@ -1,11 +1,8 @@
-# Star Wars Rogue Squadron II: Rogue Leader Switch Port
-RogueLeaderNX for Nintendo Switch Homebrew
+# Star Wars Rogue Squadron II: Rogue Leader Switch Port (RogueLeaderNX)
 
 Star Wars Rogue Squadron II: Rogue Leader (GameCube, USA, `GSWE64` revision 0) running natively on a
-Nintendo Switch as a homebrew `.nro`.
-
-It is a Switch port of [Red Two](https://github.com/gminustwo/red_two) by gminustwo, a static
-recompilation of the game. 
+Nintendo Switch as a homebrew `.nro`. It is a Switch port of [Red Two](https://github.com/gminustwo/red_two) 
+by gminustwo, a static recompilation of the game. 
 
 This repo and NRO do not include any Nintendo assets. You need your own legally obtained copy of Star Wars Rogue Squadron II: Rogue Leader, dumped to an .iso file or compressed to an .rvz file with Dolphin. We do not condone piracy and will not respond to requests for game image files!
 
