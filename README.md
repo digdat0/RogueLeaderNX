@@ -1,5 +1,5 @@
-# Star Wars Rogue Squadron II: Rogue Leader
-# RogueLeaderNX for Nintendo Switch Homebrew
+# Star Wars Rogue Squadron II: Rogue Leader Switch Port
+RogueLeaderNX for Nintendo Switch Homebrew
 
 Star Wars Rogue Squadron II: Rogue Leader (GameCube, USA, `GSWE64` revision 0) running natively on a
 Nintendo Switch as a homebrew `.nro`.
