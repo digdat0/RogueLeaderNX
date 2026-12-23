@@ -33,7 +33,6 @@ sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one ima
 
 - **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
 - **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
-- **Upgrading from an older release:** Replace `RogueLeader-NX.nro` and `initial_cache.bin` in `sdmc:/switch/RogueLeader-NX/`. If upgrading from v0.1.x, delete your old `config/settings.cfg` so the new version generates a fresh one, and delete any legacy `initial_dksh_cache.bin` / `initial_pipeline_cache.db` files next to the NRO. The game creates its other folders itself:
 
 | Folder | What is in it |
 |---|---|
