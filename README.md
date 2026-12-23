@@ -1,4 +1,5 @@
-# RogueLeaderNX: Star Wars Rogue Squadron II: Rogue Leader for Nintendo Switch
+# Star Wars Rogue Squadron II: Rogue Leader
+# RogueLeaderNX for Nintendo Switch Homebrew
 
 Star Wars Rogue Squadron II: Rogue Leader (GameCube, USA, `GSWE64` revision 0) running natively on a
 Nintendo Switch as a homebrew `.nro`.
@@ -8,10 +9,7 @@ recompilation of the game.
 
 This repo and NRO do not include any Nintendo assets. You need your own legally obtained copy of Star Wars Rogue Squadron II: Rogue Leader, dumped to an .iso file or compressed to an .rvz file with Dolphin. We do not condone piracy and will not respond to requests for game image files!
 
-> Status: **v0.2.6** — playable on retail Switch hardware in handheld mode at 720p (stock 1020 MHz CPU).
-> The five performance options below are enabled by default. The last development build measured with the
-> profiler off (4929) averaged 55.1 FPS on Hoth. The v0.2.6 build itself is not measured on hardware yet.
-> Heavy Hoth combat still drops below 60 FPS. New shaders may stutter on first use.
+> NOTE: This is an AI assisted project.
 
 ## What you need
 
@@ -70,12 +68,6 @@ game sees no controller input.
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
 | UPDATE | looks for a newer release on GitHub and installs it |
 
-**Debug tab (build 4865 and later)**
-
-With `R2_DEBUG_MENU=1` in `config/settings.cfg`, press L/R or left/right to change tabs.
-PERF LOG and PROFILER are first. All performance controls and timing diagnostics live here.
-INPUT RECORD and INPUT REPLAY are last. The move preserves saved choices and defaults.
-
 Settings are remembered between runs. Delete `config/settings.cfg` to go back to the defaults.
 
 ## HD textures
@@ -95,13 +87,6 @@ resolution.
 To use it, unpack the pack's `GSWE64` folder into `sdmc:/switch/RogueLeader-NX/mods/hd/`, then switch **HD TEXTURES**
 on in the `-` menu.
 
-## Updating
-
-The **UPDATE** row in the Game tab asks GitHub for the latest release of
-[digdat0/RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX/releases). If there is a newer release it
-offers to download it; if there is none, nothing is offered. After the download it asks to restart and
-starts the new version by itself. You can also copy a new `RogueLeader-NX.nro` over the old one by hand.
-
 ## Reporting a problem
 
 Open an issue on the [Issues](../../issues/new/choose) page. Please include:
@@ -113,34 +98,18 @@ Open an issue on the [Issues](../../issues/new/choose) page. Please include:
   if you can, since it adds detail. The log shows paths from your SD card but nothing else personal,
 - a screenshot or a short video for anything you can see.
 
-## Building
-
-Requirements: devkitPro with devkitA64 and the Switch portlibs, CMake 3.25+, Ninja, Git Bash on Windows
-(or any POSIX shell), and your own disc image. The first build recompiles the game from your disc into
-`build-switch/gen/`, which is yours alone and is never committed or shared.
-
-```bash
-bash switch/tools/prepare-refs.sh   # once: fetches the reference trees
-bash switch/build-dawn.sh           # once
-bash switch/build-sdl.sh            # once
-
-RL_NX_DEKO=1 bash switch/build.sh 8     # -> build-switch/RogueLeader-NX.nro (deko3d, the console build)
-```
-
-`AGENTS.md` is the complete developer handoff: architecture, build, debugging, current state and the
-plan. Older port notes are kept for history in `docs/archive/`.
-
 ## Credits
 
-- **Red Two** by [gminustwo](https://github.com/gminustwo/red_two), the static recompilation this port is built on.
+- **Red Two** by [gminustwo](https://github.com/gminustwo/red_two), the static recompilation this port is built on. Many thanks for your great port!
 - **Aurora** by [encounter](https://github.com/encounter/aurora), the GX renderer.
 - **General_Han_Solo**, the HD texture pack ([down-sampled Switch version](https://mega.nz/file/IMdn2JQC#6VKreFPqE9n9Oyxu58Kpo3mcaDSFdwHkkxvephdvlzg), see above).
 - **davy** on SteamGridDB, the [Rogue Leader icon art](https://www.steamgriddb.com/grid/544663).
 - Switch homebrew groundwork from [KartPadNX](https://github.com/KawaiiBunga/KartPadNX), [Melee-NX](https://github.com/KawaiiBunga/Melee-NX) and [SwitchWaker](https://github.com/centollOS/SwitchWaker) (notices in `switch/licenses/`).
+- The Switch Port Zone Discord community, many learnings and information shared! 
 - [devkitPro](https://devkitpro.org/), [libnx](https://github.com/switchbrew/libnx), [deko3d](https://github.com/devkitPro/deko3d), [uam](https://github.com/devkitPro/uam) and the Switch homebrew community.
 
 The port was made by digdat0. The previous README for upstream Red Two on PC is kept in
-[`docs/README.RedTwoPC.md`](docs/README.RedTwoPC.md).
+[`docs/README.RedTwoPC.md`](docs/README.RedTwoPC.md). Please do not report issues to the RedTwo team for this port.
 
 ## Legal
 
