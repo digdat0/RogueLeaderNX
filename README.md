@@ -76,12 +76,12 @@ down-sampling them to a size that performs well on the Switch 1. The conversion 
 original pack with a different preset if you want a different size trade-off, for example higher
 resolution.
 
-- Down-sampled pack for the Switch (download): <https://mega.nz/file/IMdn2JQC#6VKreFPqE9n9Oyxu58Kpo3mcaDSFdwHkkxvephdvlzg>
+- Down-sampled pack for the Switch (download): <https://mega.nz/file/JdcEgIbD#nBf-RO_Dn6s5dMkl3RvDQnQCSNSsV8avUvvA_zlKT_k>
 - Original pack: <https://emulationking.com/nintendo/gamecube/games/starwarsroguesquadroniirogueleader/texturepacks/generalhansolo/>
 - Dolphin Emulator Forum thread: <https://forums.dolphin-emu.org/Thread-star-wars-rogue-leader-rebel-strike-jedi-knight-23rd-march-2026>
 
 To use it, unpack the pack's `GSWE64` folder into `sdmc:/switch/RogueLeader-NX/mods/hd/`, then switch **HD TEXTURES**
-on in the `-` menu.
+on in the `-` options menu.
 
 ## Reporting a problem
 
