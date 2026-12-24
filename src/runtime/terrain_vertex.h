@@ -51,6 +51,19 @@ static inline u8* emitTerrainVertFull(u8* out, u32 x, u32 z,
     return out + 11;
 }
 
+// RL-NX (Stage180): a vertex of the swaying ground: the blend byte holds the height above the cell, unscaled.
+static inline u8* emitSwayVertex(u8* out, u32 x, u32 z, float h, float ny, float gx, float gz, float shade, float depth) {
+    st16beLeaf(out + 0, u16(x));
+    st16beLeaf(out + 2, qS16Leaf(h, 128.0f));
+    st16beLeaf(out + 4, u16(z));
+    out[6] = qU8Leaf(shade, 1.0f);
+    out[7] = qU8Leaf(depth, 1.0f);
+    out[8] = qS8Leaf(ny, 1.0f);
+    out[9] = qS8Leaf(gx, 1.0f);
+    out[10] = qS8Leaf(gz, 1.0f);
+    return out + 11;
+}
+
 // Stage 142. The four signed channels are bounded by [-128,127].
 // Doubled endpoints (including half-step seams) times a Q16 weight give
 // Q17 numerators in [-2^24,2^24], exactly representable by the guest FMA.

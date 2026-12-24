@@ -203,3 +203,10 @@
 7FCC163C HeightTerrainFrame173   # RL-NX (Stage173): (view r3) per terrain: moves the detail rings (7FCC8E10), spans, walk, vertices (7FCC0284), arrays, tiles (7FCC0A00)
 7FCC0284 HeightTerrainBuild173   # RL-NX (Stage173): (terrain r3) redirects the gather pipe to the vertex buffer [state+0x10] and builds every row record's vertices (11 bytes each)
 7FCBF5B4 HeightTerrainRow173     # RL-NX (Stage173): (vertex fn, strip fn, strip fn, level, step, spans, f1, f2; r9 row, r10 span count) one 128-unit row of one detail level
+# RL-NX (Stage181): Revenge on Yavin's heaviest leaves
+7FC7B278 ShipTrail181            # RL-NX (Stage181): (trail r3, pass r4: only 2 draws) fades a ring of 28-byte points and draws it as two crossed ribbons
+7FCA522C CollisionTree181        # RL-NX (Stage181): (set, origin, dir, &len, sphere, out, hit, node, f1 radius, f2 half size, [sp+8] centre) segment against a quadtree of placed objects
+7FD2731C ModelMatrixSend181      # RL-NX (Stage181): (3x4 matrix, normal out) position, texture and normal matrix as three XF loads
+8003218C VertexDescriptorSend181 # RL-NX (Stage181): GX library: CP 50/60, vertex specs, vertex size
+# RL-NX (Stage183)
+7FCA3DC4 ScatteredObjects183     # RL-NX (Stage183): (set r3, view r4) culls, fades and draws the 28-byte placed objects of a map one by one

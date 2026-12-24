@@ -32,6 +32,7 @@
 
 extern "C" {
 unsigned long long g_rlFmBase = 0;  // the window (fastmem_entry.S reads it), 0 until mapped
+void rlnx_vm_ro_changed(unsigned idx, long long frame, double ms);  // RL-NX (Stage182): vm.cpp
 __attribute__((visibility("hidden"))) unsigned char g_rlFmMap[1u << 20];  // RL-NX (Stage 14): 1 per mapped window page
 }
 
@@ -62,6 +63,7 @@ Result s_vmErr = 0;
 unsigned char s_vmRo[kVmPages];
 unsigned long long s_vmRoSum[kVmPages];
 unsigned s_vmRoMapped = 0, s_vmRoChanged = 0, s_vmRoFirst = ~0u;
+u64 s_vmRoTick[kVmPages];  // RL-NX (Stage182): when the read-only alias was made
 unsigned long long pageSum(const void* p) {
     const unsigned long long* w = static_cast<const unsigned long long*>(p);
     unsigned long long a = 0x9E3779B97F4A7C15ull, b = 0;
@@ -79,6 +81,10 @@ void roCheck(unsigned idx) {
     if (pageSum(s_vm[idx]) != s_vmRoSum[idx]) {
         if (!s_vmRoChanged) s_vmRoFirst = idx;
         s_vmRoChanged++;
+        // RL-NX (Stage182): both sessions with such a page ended in a damaged level file, so say which page and what ran
+        if (s_vmRoChanged <= 32)
+            rlnx_vm_ro_changed(idx, static_cast<const char*>(s_vm[idx]) - static_cast<const char*>(s_ram.dst),
+                               double(armTicksToNs(armGetSystemTick() - s_vmRoTick[idx])) / 1e6);
     }
 }
 VirtmemReservation* s_resv = nullptr;
@@ -275,6 +281,7 @@ extern "C" void rlnx_fm_vm_map(unsigned idx, void* frame, int readOnly) {
     if (readOnly) {  // RL-NX (Stage 16c)
         s_vmRo[idx] = 1;
         s_vmRoSum[idx] = pageSum(frame);
+        s_vmRoTick[idx] = armGetSystemTick();  // RL-NX (Stage182)
         s_vmRoMapped++;
     }
 }

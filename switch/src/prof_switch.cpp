@@ -28,6 +28,7 @@ extern "C" void pc_log_line(const char* fmt, ...);
 #include "perfmon.h"  // RL-NX: rlPmFrame (perfmon_switch.cpp)
 extern "C" const char rl_nx_build_stamp[]; // main_switch.cpp
 extern "C" void rl_nx_prof_anchor(void);
+extern "C" volatile unsigned long long g_rlLoadTick;  // RL-NX (Stage182): hw.cpp, the game's last big disc read
 extern "C" void fhAIStats(int* underruns, int* low, int* maxWaitUs); // port/src/ai_shim.c
 extern "C" bool aurora_direct_renderer(void);                         // switch/deko/direct.cpp
 extern "C" bool aurora_frame_overlap(void);                           // extern/aurora/lib/aurora.cpp
@@ -248,9 +249,24 @@ void sampler_main(void*) {
     const bool lockRetOk = (*reinterpret_cast<const u32*>(lockRet - 4) >> 26) == 0x25; // a bl there
     const u64 period = 1000000000ull / kHz;
     u64 next = now_ns();
+    bool loading = false;
     for (;;) {
         if (!g_enabled.load(std::memory_order_acquire)) {
             svcSleepThread(50000000ll);
+            next = now_ns();
+            continue;
+        }
+        // RL-NX (Stage182): no samples while a level loads and for 2 s after its last big read. Of the level loads since
+        // build 4700, 4 of 337 with the profiler on ended in a damaged file and none of 365 with it off. How pausing a
+        // thread could do that is not known, and loading is not what is measured.
+        const u64 load = g_rlLoadTick;
+        const bool nowLoading = load != 0 && armTicksToNs(armGetSystemTick() - load) < 2000000000ull;
+        if (nowLoading != loading) {
+            loading = nowLoading;
+            pc_log_line(loading ? "[prof] a level is loading: no samples" : "[prof] loading done: sampling again");
+        }
+        if (loading) {
+            svcSleepThread(20000000ll);
             next = now_ns();
             continue;
         }

@@ -1,4 +1,5 @@
-// RL-NX (Stage143). GSWE64 l07/00 only. Read from the mounted image.
+// RL-NX (Stage143). GSWE64 l07/00 only. No longer in the game: resource_repair.h (Stage182) covers every packed file.
+// Kept for switch/tools/test_stage143.py. Read from the mounted image.
 // Called while 7FD5B1BC still owns the output, before 7FD5B4E0 fixes up offsets.
 #pragma once
 #include <memory>

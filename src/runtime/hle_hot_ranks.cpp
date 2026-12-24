@@ -240,7 +240,7 @@ bool beginPrimitiveClean(Ctx& c) {
             if(rd32(M,r6+0x4f0u)&1u){c.lr=0x80033170u;c.r[1]=r1;(void)f_80035A40_reg(c,c.r[4],c.r[5]);}
             if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&2u){c.lr=0x80033184u;(void)f_800361D4_reg(c,c.r[5]);}
             if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&4u){c.lr=0x80033198u;(void)f_80033438_reg(c);}
-            if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&8u){c.lr=0x800331acu;c.r[1]=r1;(void)f_8003218C_reg(c);}
+            if(rd32(M,rd32S(M,0x80095b60u)+0x4f0u)&8u){c.lr=0x800331acu;c.r[1]=r1;(void)f_8003218C(c);}
             {const u32 r3=rd32S(M,0x80095b60u);
              if(rd32(M,r3+0x4f0u)&16u){c.lr=0x800331c0u;c.r[3]=r3;c.r[6]=r6;f_8003269C(c);}}
             wr32P(M,rd32S(M,0x80095b60u)+0x4f0u,0);

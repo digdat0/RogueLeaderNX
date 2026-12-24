@@ -5,7 +5,7 @@
 
 #include "runtime.h"
 #ifdef __SWITCH__
-#include "resource_retry.h"
+#include "resource_repair.h"  // RL-NX (Stage182)
 #endif
 
 namespace rt {
@@ -101,8 +101,11 @@ void hle_OSReport(Ctx& c) {
              c.lr,c.r[1],c.r[3],c.r[4],c.r[5],c.r[6],guestBacktrace().c_str());
     if (failed || text.find("--------- shared data loaded ")!=std::string::npos)
         vmResourceCheck(failed);
-    if (text.find("ERROR: Checksum for resource l07/00 does not match !")!=std::string::npos)
-        logf("resource","l07/00 retry %s",retryResource143(c));
+    if (failed) {  // RL-NX (Stage182): every packed file, not only l07/00
+        const size_t a=text.find("resource ")+9, b=text.find(" does not match",a);
+        const std::string name=b==std::string::npos ? std::string() : text.substr(a,b-a);
+        logf("resource","%s: %s",name.c_str(),repairResource182(c,name));
+    }
 #endif
 }
 

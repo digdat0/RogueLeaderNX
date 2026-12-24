@@ -20,6 +20,8 @@ extern "C" void rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): file-scope decl
 #include <unordered_map>
 #if defined(__SWITCH__)
 extern "C" void melee_nx_perf_background_thread(const char* name);
+extern "C" volatile unsigned long long g_rlLoadTick;  // RL-NX (Stage182)
+volatile unsigned long long g_rlLoadTick = 0;         // when the game last read a big piece of a file (prof_switch.cpp)
 #endif
 
 #include "../mods.h"
@@ -360,6 +362,8 @@ void onDi() {
     if (!s_diOp.active) return;
     const u32 cmd = s_diOp.cmd0 >> 24;
     if (cmd == 0xA8) {
+        // RL-NX (Stage182): the profiler takes no samples while a level loads (it reads 256 KiB at a time)
+        if (s_diOp.len >= 0x10000) g_rlLoadTick = rlPmTick();
         u8* dst = physPtr(s_diOp.mar, s_diOp.len);
         if (!dst) fatal("DVD read to bad address %08X len %X", s_diOp.mar, s_diOp.len);
         const u64 off = (s_diOp.cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
@@ -373,6 +377,15 @@ void onDi() {
             readOk = discRead(off, dst, s_diOp.len);
         }
         if (!readOk) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
+#if defined(RL_NX_PCTEST)
+        // RL-NX (Stage182): PC test program only. R2_DISC_FLIP=<hex disc offset> damages that byte once, to test the repair.
+        static u64 flip = [] { const char* v = getenv("R2_DISC_FLIP"); return v ? strtoull(v, nullptr, 16) : 0ull; }();
+        if (flip && flip >= off && flip < off + s_diOp.len) {
+            dst[flip - off] ^= 0x10;
+            logf("dvd", "test: damaged the byte read from %llX", (unsigned long long)flip);
+            flip = 0;
+        }
+#endif
         watchHost(s_diOp.mar, s_diOp.len, "DVD read");
         di[DIMAR] = s_diOp.mar + s_diOp.len;
     }
@@ -394,6 +407,7 @@ void diStart() {
         // RL-NX (Stage119/Lever C): Begin SD card read immediately on Core 0 async worker.
         if (s_diOp.len > 0) {
             const u64 off = (cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
+            if (s_diOp.len >= 0x10000) g_rlLoadTick = rlPmTick();  // RL-NX (Stage182)
             s_diAsync.submit(off, s_diOp.len);
         }
         {   // transfer time: R2_DVD_SPEED=<MB/s>, else the drive's ~3 MB/s or 200 (fast loading)

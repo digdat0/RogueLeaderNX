@@ -78,6 +78,9 @@ RLN_BIN(veorq, u32, uint32x4_t, ^) RLN_BIN(vorr, u8, uint8x8_t, |) RLN_BIN(vorrq
 RLN_BIN(veorq, u8, uint8x16_t, ^) RLN_BIN(vandq, u16, uint16x8_t, &) RLN_BIN(vorrq, u16, uint16x8_t, |) RLN_BIN(vaddq, s32, int32x4_t, +)
 RLN uint32x4_t vceqq_u32(uint32x4_t a, uint32x4_t b) { return (uint32x4_t)(a == b); } RLN uint32x4_t vceqq_f32(float32x4_t a, float32x4_t b) { return (uint32x4_t)(a == b); }
 RLN uint32x4_t vcltq_f32(float32x4_t a, float32x4_t b) { return (uint32x4_t)(a < b); } RLN uint8x8_t vcgt_s8(int8x8_t a, int8x8_t b) { return (uint8x8_t)(a > b); }
+// RL-NX (Stage183): for the scattered objects' test (hle_yavin181.cpp)
+RLN uint32x4_t vcgtq_f32(float32x4_t a, float32x4_t b) { return (uint32x4_t)(a > b); } RLN uint32x4_t vcgeq_f32(float32x4_t a, float32x4_t b) { return (uint32x4_t)(a >= b); }
+RLN uint32x4_t vbicq_u32(uint32x4_t a, uint32x4_t b) { return a & ~b; } RLN uint32_t vaddvq_u32(uint32x4_t v) { return v[0] + v[1] + v[2] + v[3]; }
 RLN uint32x4_t vtstq_u32(uint32x4_t a, uint32x4_t b) { return (uint32x4_t)((a & b) != 0u); }
 RLN uint32x4_t vbslq_u32(uint32x4_t m, uint32x4_t a, uint32x4_t b) { return (m & a) | (~m & b); }
 RLN float32x4_t vbslq_f32(uint32x4_t m, float32x4_t a, float32x4_t b) { return (float32x4_t)vbslq_u32(m, (uint32x4_t)a, (uint32x4_t)b); }
@@ -110,3 +113,7 @@ RLN uint8x16x2_t vld2q_u8(const uint8_t* p) { return rln::ldn<uint8x16x2_t, 2>(p
 RLN uint8x16x4_t vld4q_u8(const uint8_t* p) { return rln::ldn<uint8x16x4_t, 4>(p); } RLN uint16x8x2_t vld2q_u16(const uint16_t* p) { return rln::ldn<uint16x8x2_t, 2>(p); }
 RLN uint16x8x3_t vld3q_u16(const uint16_t* p) { return rln::ldn<uint16x8x3_t, 3>(p); } RLN uint16x8x4_t vld4q_u16(const uint16_t* p) { return rln::ldn<uint16x8x4_t, 4>(p); }
 RLN float32x4x4_t vld4q_f32(const float* p) { return rln::ldn<float32x4x4_t, 4>(p); }
+// RL-NX (Stage181): collision tree. Maximum and minimum pass a NaN on, as FMAXV/FMINV do.
+RLN float32x4_t vdivq_f32(float32x4_t a, float32x4_t b) { return a / b; } RLN uint32x4_t vcltzq_f32(float32x4_t a) { return (uint32x4_t)(a < 0.0f); }
+RLN float vmaxvq_f32(float32x4_t a) { float m = a[0]; for (int i = 1; i < 4; ++i) m = m != m ? m : a[i] != a[i] || a[i] > m ? a[i] : m; return m; }
+RLN float vminvq_f32(float32x4_t a) { float m = a[0]; for (int i = 1; i < 4; ++i) m = m != m ? m : a[i] != a[i] || a[i] < m ? a[i] : m; return m; }

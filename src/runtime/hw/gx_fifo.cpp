@@ -1556,6 +1556,39 @@ extern "C" void rlnxBurstTotals(uint64_t* out) {
     for (unsigned i = 0; i < BCount149; ++i) out[i] = s_b149[i].load(std::memory_order_relaxed);
 }
 
+#if defined(RL_NX_PCTEST)
+// RL-NX (Stage181): R2_YAVIN_VERIFY: the bytes that went through the gather pipe since gxPcTapPos, read back from the ring
+// (every burst is stored there) and the pipe's rest.
+u32 gxPcTapPos(u32& pending) { pending = gpLen(); return s_piWp & 0x03FFFFE0u; }
+void gxPcTapRead(u32 pos, u32 pending, std::vector<u8>& out) {
+    const u32 end = s_piWp & 0x03FFFFE0u;
+    out.clear();
+    if (end < pos) { out.insert(out.end(), g_ram + pos, g_ram + s_piEnd + 32u); pos = s_piBase; }
+    out.insert(out.end(), g_ram + pos, g_ram + end);
+    out.insert(out.end(), s_gp, s_gp + gpLen());
+    out.erase(out.begin(), out.begin() + pending);
+}
+#endif
+// RL-NX (Stage184): the bytes of a short piece of the pipe's stream, read back from the FIFO in MEM1 (every burst is stored
+// there, whoever parses it) and the pipe's rest. 0: more than `max`, or not to be had.
+u32 gxTapPos(u32& pending) { pending = gpLen(); return s_piWp & 0x03FFFFE0u; }
+u32 gxTapRead(u32 pos, u32 pending, u8* out, u32 max) {
+    const u32 end = s_piWp & 0x03FFFFE0u, rest = gpLen(), room = max + 64u;
+    u8 b[1024];
+    if (room > sizeof b) return 0;
+    u32 n = 0;
+    if (end < pos) {                                // round the FIFO's end
+        const u32 stop = s_piEnd + 32u;
+        if (stop < pos || stop > kGuestRamSize || stop - pos > room) return 0;
+        n = stop - pos; memcpy(b, g_ram + pos, n); pos = s_piBase;
+    }
+    if (end < pos || end > kGuestRamSize || n + (end - pos) + rest > room) return 0;
+    memcpy(b + n, g_ram + pos, end - pos); n += end - pos;
+    memcpy(b + n, s_gp, rest); n += rest;
+    if (n < pending || n - pending > max) return 0;
+    memcpy(out, b + pending, n - pending);
+    return n - pending;
+}
 // RL-NX: Caller checks readiness before its first side effect. Debug caller attribution uses the original.
 bool gxNativeFifoReady() { return g_oracleIo || (s_fastPipe && !s_callerOn); }
 // Stage137: the uncommitted raw window owns the packet until finish. Require

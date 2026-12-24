@@ -29,6 +29,9 @@ int main() {
     eq("bsl", vbslq_u32(vdupq_n_u32(0xFF00FF00), vdupq_n_u32(0x11223344), vdupq_n_u32(0x55667788)), vdupq_n_u32(0x11663388));
     eq("maxv", vmaxvq_u16(g), uint16_t(16)); eq("fma", vfmaq_n_f32(a, c, 2.f), float32x4_t{11, 14, 17, 20});
     eq("tst", vtstq_u32(uint32x4_t{1, 2, 4, 0}, vdupq_n_u32(5)), uint32x4_t{~0u, 0, ~0u, 0});
+    // RL-NX (Stage183)
+    eq("cgt", vcgtq_f32(float32x4_t{1, 2, NAN, 4}, float32x4_t{2, 2, 0, 3}), uint32x4_t{0, 0, 0, ~0u}); eq("cge", vcgeq_f32(float32x4_t{1, 2, NAN, 4}, float32x4_t{2, 2, 0, 3}), uint32x4_t{0, ~0u, 0, ~0u});
+    eq("bic", vbicq_u32(vdupq_n_u32(0xFF00FF00), vdupq_n_u32(0x0F0F0F0F)), vdupq_n_u32(0xF000F000)); eq("addv", vaddvq_u32(uint32x4_t{1, 2, 4, 8}), uint32_t(15));
     eq("qadd", vqaddq_u8(vdupq_n_u8(250), ix), uint8x16_t{250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 252, 253, 254, 255, 255});
     printf(bad ? "FAILED %d\n" : "PASS neon shim\n", bad); return bad;
 }

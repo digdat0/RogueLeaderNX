@@ -15,6 +15,8 @@ PadState& padState(int port);
 // RL-NX: Native packets preserve every 32-byte gather burst and command order.
 bool gxNativeFifoReady();
 void gxNativeFifoAppend(const u8* bytes,u32 length);
+u32 gxTapPos(u32& pending); // RL-NX (Stage184): where the next pipe byte goes; gxTapRead: the bytes since then (0: not to be had)
+u32 gxTapRead(u32 pos, u32 pending, u8* out, u32 max);
 void gxGuardMemory(u32 phys, u32 len); // RL-NX (Stage173): waits until the queue no longer refers to these MEM1 bytes
 bool gxTilePacketsOk(); // RL-NX (Stage173): the worker parses raw FIFO bytes, so a tile packet (gx/tile_packet.hpp) may be written
 // Stage137: same-thread leaf only. No FIFO operations between reserve and commit.

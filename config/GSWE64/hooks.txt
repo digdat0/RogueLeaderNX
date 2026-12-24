@@ -315,3 +315,15 @@ hle HeightTerrainBuild173
 abi HeightTerrainBuild173
 hle HeightTerrainRow173
 abi HeightTerrainRow173
+# RL-NX (Stage181): ship trails, collision tree and two GX senders (hle_yavin181.cpp)
+hle ShipTrail181
+abi ShipTrail181
+hle CollisionTree181
+abi CollisionTree181
+hle ModelMatrixSend181
+abi ModelMatrixSend181
+hle VertexDescriptorSend181
+abi VertexDescriptorSend181
+# RL-NX (Stage183): the small objects scattered over a map (hle_yavin181.cpp)
+hle ScatteredObjects183
+abi ScatteredObjects183

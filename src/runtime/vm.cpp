@@ -399,6 +399,16 @@ static void checkTranslations(bool full) {
 
 void vmCheckFrame() { checkTranslations(false); }
 
+// RL-NX (Stage182): fastmem_switch.cpp found a read-only page whose bytes changed while the game had it mapped. Names the page,
+// its frame, how long it was mapped, and the guest code that ran when it was unmapped.
+extern "C" void rlnx_vm_ro_changed(unsigned idx, long long frame, double ms) {
+    const Ctx& c = curCtx();
+    std::string chain = guestBacktrace();
+    while (!chain.empty() && chain.back() == '\n') chain.pop_back();
+    logf("vm-ro", "read-only page %08X (frame %08llX) changed after %.1f ms mapped; leaving in fn %08X lr %08X, last fault address %08X; %s",
+         unsigned(kVmStart + (idx << 12)), 0x80000000ull + (unsigned long long)frame, ms, c.curFn, c.lr, c.dar, chain.c_str());
+}
+
 // RL-NX (Stage143): correlate stale translations and alias changes with
 // resource boundaries before parsing can obscure the initial failure.
 #if defined(RL_NX_FASTMEM)

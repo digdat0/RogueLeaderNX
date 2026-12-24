@@ -23,7 +23,7 @@ static u32 ld32be(const u8* p) { return u32(p[0]) << 24 | u32(p[1]) << 16 | u32(
 static void st(u32 a, u32 v) { u8* p = g_ram + (a - kGuestRamBase); p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 static const u8* nativeSpan(u32 a, u32 n, bool) { u32 o = a - kGuestRamBase; return o < kSize && n <= kSize - o ? g_ram + o : nullptr; }
 struct Ring { const u8* cells; u32 bytes; };
-static struct { Ring ring[9]; s32 lastLevel; u32 tables; } s_env;
+static struct { Ring ring[9]; s32 lastLevel; u32 tables; struct { u32 guest, bytes; } wave; } s_env; static bool s_waveOpen; // RL-NX (Stage180)
 static u8* s_target; static u32 s_bytes; static s32 s_zMin, s_zMax; static std::atomic<uintptr_t> s_begin{0};
 static int finished; static void finishBuild() { ++finished; }
 ''' + freed + r'''
@@ -41,10 +41,14 @@ int main() {
     const u32 list = add(4 * 64, true); s_env.tables = list; small();
     s_zMin = 10; s_zMax = 20;                      // rows read tables 9..22
     for (u32 i = 0; i < 64; ++i) { const u32 t = add(700, i >= 9 && i <= 22); for (u32 k = 0; k < 1; ++k) st(list + 4 * i, t + 16); if (i % 7 == 0) small(); }
+    const u32 wave = add(0x4800, false); small();  // RL-NX (Stage180): the wave table counts only while swaying rows wait
+    s_env.wave = {wave + 2 * 300, 0x400u + 0x3FEu + 2u};
     CHECK(at < kGuestRamBase + kSize);
     s_begin = 1;
     int used = 0; for (auto& x : b) { const bool f = frees(x.at, x.size); if (f != x.used) { printf("block %08X size %X: finished %d, needed %d\n", x.at, x.size, f, x.used); return 1; } used += f; }
     CHECK(used == 4 + 1 + 1 + 14);
+    int sway = 0; s_waveOpen = true; for (auto& x : b) { const bool f = frees(x.at, x.size); CHECK(f == (x.used || x.at + 0x20 == wave)); sway += f; }
+    CHECK(sway == used + 1); s_waveOpen = false;
     // no believable header, or no memory there: finish
     CHECK(frees(b[0].at, 0)); CHECK(frees(b[0].at, 0xFFFFFFF0u));
     finished = 0; terrainJobsBlockFreed(0x7E000020u); CHECK(finished == 1);
@@ -100,7 +104,7 @@ static Result svcGetInfo(u64* v, u32 id, Handle h, u64 s) { (void)h; (void)s;
     case InfoType_HeapRegionAddress: *v = 0x1000000000ull; break; case InfoType_HeapRegionSize: *v = 0x200000000ull; break;
     case InfoType_AliasRegionAddress: *v = 0x2000000000ull; break; case InfoType_AliasRegionSize: *v = 0x1000000000ull; break;
     case InfoType_StackRegionAddress: *v = 0x4000000000ull; break; case InfoType_StackRegionSize: *v = 0x80000000ull; break;
-    case InfoType_TotalMemorySize: *v = heapSize + 0x400000; break; default: *v = 0; } return 0; }
+    case InfoType_TotalMemorySize: *v = heapSize + 0x200000; break; /* RL-NX (Stage181): was 2 MiB more than the memory behind it: 1 run in 10 crashed */ default: *v = 0; } return 0; }
 static Result svcQueryMemory(MemoryInfo* m, u32* p, u64 a) { (void)p; m->addr = a & ~0x3FFFFFFFull; m->size = 0x40000000; m->type = freeSpace ? 0 : 3; return 0; }
 static Result svcSetHeapSize(void** at, u64 n) { *at = heapMem; heapSize = n; return 0; }
 static Result svcMapProcessCodeMemory(Handle h, u64 d, u64 s, u64 n) { (void)h; if (failMap) return 0xD401; mapDst = d; mapSrc = s; mapSize = n; ++maps; return 0; }

@@ -38,7 +38,16 @@ constexpr u32 kMaxSpans = 20, kMaxRows = 4096, kMaxLevels = 8;
 constexpr u32 kRowBytes = 11;
 
 struct Ring { const u8* cells; s32 n, originX, originZ, headX, headZ; u32 bytes; }; // one level's cells, n * n, wrapped
+// RL-NX (Stage180): the swaying ground (Yavin's jungle, water): its height and slope come from a wave table, not from the cell.
+// The place in the table is 16 x 16 steps of 16 units, mixed with 16 x 16 steps of 256 units.
+struct Wave {
+    u16 fine[256], coarse[256]; // [state+78], [state+7C]: byte offsets, combined with xor
+    const u8* height;           // [state+74] + 2 * phase [state+370]: s16 heights, 128 to the unit; the s8 slopes are 0x400 bytes on
+    u32 guest, bytes;           // the part of the table in use
+    float depth;                // [state+378]: height above the cell -> the vertex's blend byte
+};
 struct Env {
+    Wave wave;               // RL-NX (Stage180): set only in builds with swaying rows
     Ring ring[kMaxLevels + 1];
     s32 lastLevel;           // the coarsest: no seam to a coarser one
     float eyeX, eyeZ;        // +328, +330
@@ -52,6 +61,7 @@ struct Row {
     s32 level, step, z, count;
     float near2, invRange;   // f1, f2 of 7FCBF5B4
     bool last;               // 33C4 strips (no seam), else 3494/37DC
+    bool sways;              // RL-NX (Stage180): 3BC4, else 3D88/4748: the same strips over the wave table
     u32 offset, bytes;       // in the vertex buffer
 };
 
@@ -107,7 +117,7 @@ void smoothShades(const Env& e, const Ring& r, Cell at, u8* out, s32 step, s32 s
         const u8* p = guest(e.tables + (u32(z >> 7) << 2), 4);
         const u32 g = p ? ld32be(p) : 0;
         const u32 o = g - kGuestRamBase; // a MEM1 table with room for its longest offset: read it directly
-        return {g, o < kGuestRamSize - 0x40000u ? g_ram + o : nullptr};
+        return {g, o >= 0x4000u && o < kGuestRamSize - 0x40000u ? g_ram + o : nullptr}; // RL-NX (Stage180): columns from -4096
     };
     Table t1 = table(z0 - step), t2 = table(z0);
     u32 h0 = 0, h1 = 0; // the last two column sums
@@ -385,6 +395,128 @@ u8* stripBetween(const Env& e, u8* out, u32 x, u32 z, s32 pairs, u32 step, s32 s
     return out;
 }
 
+// --- RL-NX (Stage180): the swaying strips ---
+// They walk like the three above. A vertex is a sample of the wave table at its x, z; the slope is the difference between the
+// samples d before and behind it, d being the step of the level the vertex belongs to.
+struct Sway { float h, depth, ny, gx, gz, shade; };
+struct WaveLine { // the table's place for one z
+    const u16 *fine, *coarse;
+    WaveLine(const Wave& v, u32 z) : fine(v.fine + (z & 0xF0u)), coarse(v.coarse + ((z >> 4) & 0xF0u)) {}
+    u32 at(u32 x) const { return u32(fine[(x >> 4) & 15u] ^ coarse[(x >> 8) & 15u]); }
+};
+struct WaveRows { // the lines a vertex at z samples: its own and the two d away
+    WaveLine mid, before, after;
+    const Wave& v;
+    u32 d;
+    WaveRows(const Wave& wave, u32 z, u32 dist) : mid(wave, z), before(wave, z - dist), after(wave, z + dist), v(wave), d(dist) {}
+    Sway at(u32 x, const u8* cell, const u8* shade) const {
+        const u8 *p = v.height + mid.at(x), *g = v.height + 0x400u;
+        const float h = float(s16((p[0] << 8) | p[1])) * (1.0f / 128.0f);
+        return {h, (h - float(s8(cell[0]))) * v.depth, -float(d), float(s8(g[mid.at(x - d)]) - s8(g[mid.at(x + d)])),
+                float(s8(g[before.at(x)]) - s8(g[after.at(x)])), float(shade[0])};
+    }
+};
+inline Sway halfway(const Sway& a, const Sway& b) { // ny: twice the finer step, as the original's sum of two halves
+    return {a.h * 0.5f + b.h * 0.5f, a.depth * 0.5f + b.depth * 0.5f, a.ny, a.gx * 0.5f + b.gx * 0.5f, a.gz * 0.5f + b.gz * 0.5f,
+            a.shade * 0.5f + b.shade * 0.5f};
+}
+inline Sway mix(const Sway& a, const Sway& b, u32 w) {
+    const float t = float(u16(s32(w) >> 11)) * (1.0f / 65536.0f);
+    return {fmaF(b.h - a.h, t, a.h), fmaF(b.depth - a.depth, t, a.depth), fmaF(b.ny - a.ny, t, a.ny), fmaF(b.gx - a.gx, t, a.gx),
+            fmaF(b.gz - a.gz, t, a.gz), fmaF(b.shade - a.shade, t, a.shade)};
+}
+inline u8* emit(u8* out, u32 x, u32 z, const Sway& v) {
+    return emitSwayVertex(out, x, z, v.h, v.ny, v.gx, v.gz, v.shade, v.depth);
+}
+// 7FCC3BC4
+u8* swayLast(const Env& e, u8* out, u32 x, u32 z, u32 count, u32 step, Weight w, Cursors& c) {
+    const u32 wrap = u32(c.stride[3]) * 7u;
+    const WaveRows own(e.wave, z, step);
+    for (; count; --count) {
+        Sway v = own.at(x, c.at(3), c.shade[3]);
+        if (s32(w.w) > 0) {
+            const float t = float(u16(s32(w.w) >> 11)) * (1.0f / 65536.0f);
+            v.h = fmaF(e.far - v.h, t * t, v.h);
+        }
+        out = emit(out, x, z, v);
+        x += step;
+        w.next();
+        c.cell[3] += 7u;
+        ++c.shade[3];
+        if (--c.left[3] == 0) c.cell[3] -= wrap;
+    }
+    return out;
+}
+
+// 7FCC3D88
+u8* swayAlong(const Env& e, u8* out, u32 x, u32 z, s32 pairs, u32 step, s32 seam, Weight w, Cursors& c) {
+    const u32 wrap1 = u32(c.stride[1]) * 7u, wrap3 = u32(c.stride[3]) * 7u;
+    const WaveRows own(e.wave, z, step), wide(e.wave, z, step * 2u);
+    const auto shared = [&] {
+        if (s32(w.w) >= kFullWeight) { out = emit(out, x, z, wide.at(x, c.at(0), c.shade[0])); return; }
+        Sway v = own.at(x, c.at(3), c.shade[3]);
+        if (s32(w.w) > 0) v = mix(v, wide.at(x, c.at(0), c.shade[0]), w.w);
+        out = emit(out, x, z, v);
+    };
+    for (s32 i = 0; i < pairs; ++i) {
+        shared();
+        x += step;
+        w.next();
+        c.cell[3] += 7u, ++c.shade[3], --c.left[3];
+        if (s32(w.w) <= 0) out = emit(out, x, z, own.at(x, c.at(3), c.shade[3]));
+        else {
+            const Sway a = wide.at(x - step, c.at(0), c.shade[0]), b = wide.at(x + step, c.at(1), c.shade[1]);
+            if (s32(w.w) < kFullWeight) out = emit(out, x, z, mix(own.at(x, c.at(3), c.shade[3]), halfway(a, b), w.w));
+            else if (seam == 0) out = emit(out, x, z, halfway(a, b));
+            else out = emit(out, x + u32(seam), z, seam > 0 ? b : a);
+        }
+        x += step;
+        w.next();
+        c.cell[0] = c.cell[1];
+        c.cell[1] += 7u, c.cell[3] += 7u;
+        ++c.shade[0], ++c.shade[1], ++c.shade[3];
+        if (--c.left[1] == 0) c.cell[1] -= wrap1;
+        if (--c.left[3] == 0) c.cell[3] -= wrap3;
+    }
+    shared();
+    c.cell[3] += 7u, ++c.shade[3], --c.left[3];
+    return out;
+}
+
+// 7FCC4748
+u8* swayBetween(const Env& e, u8* out, u32 x, u32 z, s32 pairs, u32 step, s32 seam, Weight w, Cursors& c) {
+    const u32 wrap0 = u32(c.stride[0]) * 7u, wrap3 = u32(c.stride[3]) * 7u;
+    const WaveRows own(e.wave, z, step), wideA(e.wave, z - step, step * 2u), wideB(e.wave, z + step, step * 2u);
+    const auto coarse = [&](int i) {
+        c.cell[i] += 7u, ++c.shade[i];
+        if (--c.left[i] == 0) c.cell[i] -= wrap0;
+    };
+    // where: -1 the first, 1 the last, 0 between; off: line 0's vertex is that far ahead in x, line 2's that far behind
+    const auto vertex = [&](int where, u32 off) {
+        if (s32(w.w) <= 0) { out = emit(out, x, z, own.at(x, c.at(3), c.shade[3])); return; }
+        const Sway a = wideA.at(x + off, c.at(0), c.shade[0]), b = wideB.at(x - off, c.at(2), c.shade[2]);
+        if (s32(w.w) < kFullWeight) out = emit(out, x, z, mix(own.at(x, c.at(3), c.shade[3]), halfway(a, b), w.w));
+        else if (where == 0) out = emit(out, x, z, halfway(a, b));
+        else out = emit(out, x, z + u32(where * seam), where < 0 ? a : b);
+    };
+    for (s32 i = 0; i < pairs; ++i) {
+        vertex(i == 0 ? -1 : 0, 0);
+        x += step;
+        w.next();
+        coarse(0);
+        c.cell[3] += 7u, ++c.shade[3], --c.left[3];
+        vertex(0, step);
+        x += step;
+        w.next();
+        coarse(2);
+        c.cell[3] += 7u, ++c.shade[3];
+        if (--c.left[3] == 0) c.cell[3] -= wrap3;
+    }
+    vertex(1, 0);
+    c.cell[3] += 7u, ++c.shade[3], --c.left[3];
+    return out;
+}
+
 inline s32 shadeStride(const Row& r, s32 shift) { // 7FCBF1A8: shades in one line, two border cells per span included
     s32 n = 0;
     for (s32 i = 0; i < r.count; i += 2) n += (s32((r.spans[i + 1] + 1u) << 7) >> shift) + 3 - (s32(r.spans[i] << 7) >> shift);
@@ -442,9 +574,14 @@ void buildRow(const Env& e, const Row& r, u8* out) {
             const float d = dx * dx + dz2 - r.near2;
             const Weight w{u32(toInt(e.scale * (r.invRange * d))), u32(toInt(e.scale * (area + r.invRange * (float(step) * (e.two * dx))))), ddw};
             const s32 n = ((xEnd - x) >> (r.level + 4)) + 1;
-            if (r.last) out = stripLast(e, out, u32(x), u32(z), u32(n), u32(step), w, c);
+            const s32 atSeam = ((z - z0) & 127) ? 0 : z == z0 ? -step : step;
+            if (r.sways) { // RL-NX (Stage180)
+                if (r.last) out = swayLast(e, out, u32(x), u32(z), u32(n), u32(step), w, c);
+                else if (between) out = swayBetween(e, out, u32(x), u32(z), n >> 1, u32(step), step, w, c);
+                else out = swayAlong(e, out, u32(x), u32(z), n >> 1, u32(step), atSeam, w, c);
+            } else if (r.last) out = stripLast(e, out, u32(x), u32(z), u32(n), u32(step), w, c);
             else if (between) out = stripBetween(e, out, u32(x), u32(z), n >> 1, u32(step), step, w, c);
-            else out = stripAlong(e, out, u32(x), u32(z), n >> 1, u32(step), ((z - z0) & 127) ? 0 : z == z0 ? -step : step, w, c);
+            else out = stripAlong(e, out, u32(x), u32(z), n >> 1, u32(step), atSeam, w, c);
             if (i < r.count - 2) {
                 const s32 gap = s32((r.spans[i + 2] - r.spans[i + 1] - 1u) << 7) >> shift;
                 for (int k = 3; k >= first; --k) {
@@ -587,6 +724,30 @@ bool openEnv() {
     return s_env.one == 1.0f;
 }
 
+// RL-NX (Stage180): the wave table, once per build, at its first swaying row. The phase moves in 7FCBD414 at the next frame's
+// start, after terrainJobsFinish; the offsets are copied, the heights are read in place.
+bool s_waveOpen = false;
+bool openWave() {
+    const auto w = [](u32 o) { return rd32(kState + o); };
+    Wave& v = s_env.wave;
+    const u32 fine = w(0x78), coarse = w(0x7C), phase = w(0x370);
+    const u8 *a = nativeSpan(fine, 512u, false), *b = nativeSpan(coarse, 512u, false);
+    if (!a || !b || ((fine | coarse) & 511u) || phase > 0x100000u) return false; // the game puts the place into the pointer's low bits
+    u32 bits = 0;
+    for (u32 i = 0; i < 256; ++i) {
+        v.fine[i] = u16((a[2 * i] << 8) | a[2 * i + 1]);
+        v.coarse[i] = u16((b[2 * i] << 8) | b[2 * i + 1]);
+        bits |= u32(v.fine[i] | v.coarse[i]);
+    }
+    v.guest = w(0x74) + 2u * phase;
+    v.bytes = 0x400u + bits + 2u; // no offset is larger than all their bits together
+    const u32 o = v.guest - kGuestRamBase;
+    if (o >= kGuestRamSize || v.bytes > kGuestRamSize - o) return false; // MEM1 only, as the rings
+    v.height = g_ram + o;
+    v.depth = bflt(w(0x378));
+    return s_waveOpen = true;
+}
+
 bool wanted() {
 #if defined(RL_NX_PCTEST)
     if (!g_pcSide) return false;
@@ -611,6 +772,7 @@ void terrainJobsBlockFreed(u32 p) {
     needed = needed || holds(kGuestRamBase + u32(s_target - g_ram), s_bytes);
     for (s32 i = 0; i <= s_env.lastLevel && !needed; ++i)
         needed = holds(kGuestRamBase + u32(s_env.ring[i].cells - g_ram), s_env.ring[i].bytes);
+    needed = needed || (s_waveOpen && holds(s_env.wave.guest, s_env.wave.bytes)); // RL-NX (Stage180)
     // a row reads the tables from one below its z to two above it (smoothShades: z0 - step .. z1 + step)
     const u32 list = s_env.tables + (u32(s_zMin - 1) << 2), n = u32(s_zMax - s_zMin + 4);
     needed = needed || holds(list, n * 4u);
@@ -653,20 +815,38 @@ void hle_HeightTerrainRow173(Ctx& c) {
     if (!s_recording) { f_7FCBF5B4_orig(c); return; }
     if (s_refused) return;
     const u32 count = c.r[10], fn = c.r[3], along = c.r[4], between = c.r[5];
-    const bool last = fn == 0x7FCC233Cu && along == 0x7FCC33C4u && between == along;
-    const bool blended = fn == 0x7FCC23F0u && along == 0x7FCC3494u && between == 0x7FCC37DCu;
+    // RL-NX (Stage180): the second of each pair is the swaying ground
+    const bool swayLast = fn == 0x7FCC26A8u && along == 0x7FCC3BC4u && between == along;
+    const bool swayBlended = fn == 0x7FCC28F0u && along == 0x7FCC3D88u && between == 0x7FCC4748u;
+    const bool last = swayLast || (fn == 0x7FCC233Cu && along == 0x7FCC33C4u && between == along);
+    const bool blended = swayBlended || (fn == 0x7FCC23F0u && along == 0x7FCC3494u && between == 0x7FCC37DCu);
     const s32 level = s32(c.r[6]), step = s32(c.r[7]);
     const u8* spans = nativeSpan(c.r[8], count * 4u, false);
     s_refused = true;
+#if defined(RL_NX_PCTEST) // RL-NX (Stage180): which check gives a row back to the game
+    const auto refuse = [&](const char* why) {
+        static u32 seen = 0;
+        if (++seen % 100 != 1) return;
+        const auto w = [](u32 o) { return rd32(kState + o); };
+        logf("terrain", "refused %u: %s; fn %08X along %08X between %08X level %d of %d step %d count %u spans %u-%u %u-%u; wave %08X %08X %08X phase %u", seen, why, fn, along,
+             between, level, s_env.lastLevel, step, count, spans ? ld32be(spans) : 0, spans ? ld32be(spans + 4) : 0, spans && count > 2 ? ld32be(spans + 8) : 0,
+             spans && count > 2 ? ld32be(spans + 12) : 0, w(0x74), w(0x78), w(0x7C), w(0x370));
+    };
+#else
+    const auto refuse = [](const char*) {};
+#endif
     if (count < 2 || count > kMaxSpans || (count & 1) || !(last || blended) || level < 0 || level > s_env.lastLevel || last != (level == s_env.lastLevel) ||
-        step != (16 << level) || step > 128 || 7 - (s_env.lastLevel - level) != 4 + level || !spans || s_rowCount >= kMaxRows) return;
+        step != (16 << level) || step > 128 || 7 - (s_env.lastLevel - level) != 4 + level || !spans || s_rowCount >= kMaxRows) return refuse("shape");
+    if ((swayLast || swayBlended) && !s_waveOpen && !openWave()) return refuse("wave table");
     Row& r = s_rows[s_rowCount];
     u32 perLine = 0;
     for (u32 i = 0; i < count; ++i) r.spans[i] = ld32be(spans + 4 * i);
     for (u32 i = 0; i < count; i += 2) {
-        if (s32(r.spans[i]) < 0 || s32(r.spans[i + 1]) < s32(r.spans[i]) || r.spans[i + 1] > 4096u || (i && r.spans[i] <= r.spans[i - 1])) return;
+        // RL-NX (Stage180): signed: past the map's edge the first columns are negative (Kothlis), and the rings wrap there as well
+        const s32 from = s32(r.spans[i]), to = s32(r.spans[i + 1]);
+        if (from < -4096 || to < from || to > 4096 || (i && from <= s32(r.spans[i - 1]))) return refuse("span order");
         const u32 n = (((r.spans[i + 1] + 1u - r.spans[i]) << 7) >> (level + 4)) + 1u;
-        if (!last && !(n & 1u)) return;
+        if (!last && !(n & 1u)) return refuse("odd length");
         perLine += n;
     }
     r.level = level;
@@ -678,6 +858,7 @@ void hle_HeightTerrainRow173(Ctx& c) {
     r.near2 = bflt(d2s(c.f[1]));
     r.invRange = bflt(d2s(c.f[2]));
     r.last = last;
+    r.sways = swayLast || swayBlended;
     r.offset = s_bytes;
     r.bytes = perLine * u32(128 / step + 1) * kRowBytes;
     s_bytes += r.bytes;
@@ -712,7 +893,7 @@ void hle_HeightTerrainBuild173(Ctx& c) {
         const bool check = verifying() && at < kGuestRamSize && openEnv();
         const Ctx entry = c;
         if (check) { // record, then build it the game's way, then compare (R2_TERRAIN_VERIFY=1)
-            s_recording = true, s_refused = false, s_rowCount = s_bytes = 0;
+            s_recording = true, s_refused = s_waveOpen = false, s_rowCount = s_bytes = 0;
             f_7FCC0284_orig(c);
             s_recording = false;
             c = entry;
@@ -742,7 +923,7 @@ void hle_HeightTerrainBuild173(Ctx& c) {
     }
     const Ctx entry = c;
     const DropCheck drops; // RL-NX (Stage175)
-    s_recording = true, s_refused = false, s_rowCount = s_bytes = 0;
+    s_recording = true, s_refused = s_waveOpen = false, s_rowCount = s_bytes = 0;
     f_7FCC0284_orig(c);
     s_recording = false;
     drops.done(s_bytes / kRowBytes);
