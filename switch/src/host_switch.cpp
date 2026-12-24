@@ -242,10 +242,8 @@ void frame() {}
 }  // namespace ra
 
 // --- widescreen helpers (gfx/menu.cpp) ------------------------------------------------------
-// The menu owns the widescreen settings; with no menu, the game runs at its native aspect.
+// RL-NX (Stage170): setHudAnchoring and noteWidenedAspect are in gx_bridge.cpp (the RESOLUTION row's 16:9 settings).
 namespace gfx {
-void noteWidenedAspect(float) {}  // (the menu's widescreen settings; see gx_bridge.h)
-void setHudAnchoring(bool) {}
 // The desktop F1 menu and the Android touch controls have no Switch counterpart yet (§E 6).
 void menuEvent(const void*) {}
 void touchDraw() {}
@@ -273,7 +271,7 @@ void textureFrame(bool) {}
 
 // --- settings helpers -----------------------------------------------------------------------
 namespace settings {
-// The game's own 4:3 (the aspect settings live in the desktop menu).
+// RL-NX (Stage170): 16:9 with a WIDE setting of the RESOLUTION row, else the game's own 4:3.
 float aspectValue(Aspect a) { return a == Aspect::R16_9 ? 16.0f / 9.0f : 4.0f / 3.0f; }
 const char* stickCurveName(StickCurve c) {
     switch (c) {

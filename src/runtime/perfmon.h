@@ -112,6 +112,9 @@ static inline uint64_t rlPmTick(void) {
     uint64_t t;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
     return t;
+#elif defined(RL_NX_PCTEST) /* RL-NX (Stage173): the PC test program's 19.2 MHz clock (switch/pctest) */
+    extern uint64_t rlPcTick(void);
+    return rlPcTick();
 #else
     return 0;
 #endif

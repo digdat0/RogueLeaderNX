@@ -16,6 +16,7 @@
 #include <zlib.h>    // RL-NX (Stage133): crc32 for initial_cache.bin verification
 #include <zstd.h>    // RL-NX (Stage133): streaming zstd extraction of initial_cache.bin
 
+#include "hd_auto.h"       // RL-NX (Stage179): HD TEXTURES on by itself when a pack is there
 #include "hw/musyx_dsp.h"  // rt::audio::init (the MusyX/DSP interface this file provides)
 #include "log_switch.h"  // melee_nx_log_capture_stdio: stdout/stderr -> logs/log.txt on the SD card
 #include "log_sessions.h" // RL-NX: sequential archives keep prior perf/crash sessions.
@@ -69,13 +70,14 @@ int s_screenFd = -1;
 // reads them, and every line that is set is logged, so a log always says how a build was run.
 // RL-NX (v0.2.0): Embedded verified optimal settings, extracted to config/settings.cfg
 // on first boot if the file does not yet exist. Deleting config/settings.cfg restores these.
+#define RL_NX_DEFAULTS_VERSION "1.0.0"  // RL-NX (Stage176): the release these defaults belong to
 static constexpr const char kDefaultSettingsCfg[] =
-    "# RogueLeader-NX v0.2.0 optimized default settings\n"
+    "# RogueLeader-NX v" RL_NX_DEFAULTS_VERSION " optimized default settings\n"
     "R2_DEBUG_MENU=0\n"
     "R2_FPS=0\n"
     "R2_STATS=0\n"
     "R2_PROFILER=0\n"
-    "R2_PERFLOG=1\n"
+    "R2_PERFLOG=0\n"  // RL-NX (Stage179): off for new installs (about 5 KB of log a second); a saved 1 is kept
     "R2_GPU_TIMING=0\n"
     "R2_BRIDGE_THREAD=1\n"
     "R2_GP_THREAD=1\n"
@@ -88,6 +90,7 @@ static constexpr const char kDefaultSettingsCfg[] =
     "R2_NATIVE_MOVIE=1\n"
     "R2_CP_LAG=1\n"
     "R2_HD_TEXTURES=0\n"
+    "R2_RESOLUTION=1280x720\n"  // RL-NX (Stage176): wide
     "R2_ASYNC_VBLANK=1\n"
     "R2_DSP_FAST=1\n"
     "R2_DSP_THREAD=1\n"
@@ -152,7 +155,7 @@ void loadOptions() {
         if (FILE* wf = fopen(RL_SD_ROOT "/config/settings.cfg", "wb")) {
             fwrite(kDefaultSettingsCfg, 1, sizeof(kDefaultSettingsCfg) - 1, wf);
             fclose(wf);
-            rt::logf("opts", "extracted default optimized config/settings.cfg (v0.2.0)");
+            rt::logf("opts", "extracted default optimized config/settings.cfg (v" RL_NX_DEFAULTS_VERSION ")");
         }
         f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
         if (!f) return;
@@ -205,6 +208,8 @@ extern "C" __attribute__((noreturn)) void kartpad_exit_to_loader(void);
 extern "C" void rlUpdaterSetNroPath(const char* path);  // RL-NX (2026-11-27): updater_switch.cpp
 extern "C" void rlUpdaterApplyPending(void);
 
+extern "C" void rlBootProgress(float fraction, const char* detail);  // RL-NX (Stage174): deko/device.cpp
+
 // RL-NX (Stage133): One-time boot auto-extractor for single-file zstd-compressed initial_cache.bin.
 // Extracts initial_dksh_cache.bin and initial_pipeline_cache.db into cache/seed/ atomically on first launch
 // (or whenever packId changes), verified via CRC-32. Existing loose root files still work as fallback.
@@ -231,7 +236,7 @@ bool fileExistsNonEmpty(const char* path) {
 }
 
 bool extractZstdPayload(FILE* in, uint64_t compSize, uint64_t expectedUncomp, uint32_t expectedCrc,
-                        const char* dstPath) {
+                        const char* dstPath, uint64_t doneBefore, uint64_t allBytes) {
     if (compSize == 0 || expectedUncomp == 0) return true;
     std::string tmpPath = std::string(dstPath) + ".tmp";
     FILE* out = fopen(tmpPath.c_str(), "wb");
@@ -276,6 +281,8 @@ bool extractZstdPayload(FILE* in, uint64_t compSize, uint64_t expectedUncomp, ui
                 }
                 crc = crc32(crc, outBuf.data(), static_cast<uInt>(zout.pos));
                 written += zout.pos;
+                // RL-NX (Stage174): the first 60% of the bar, by bytes written
+                rlBootProgress(0.60f * float(doneBefore + written) / float(allBytes), "FIRST START: UNPACKING SHADERS");
             }
         }
     }
@@ -336,8 +343,9 @@ void extractInitialCacheBundle() {
     printf("[seed] extracting initial_cache.bin (id=%s, dksh=%llu->%llu, pipe=%llu->%llu)...\n",
            expectedStamp, (unsigned long long)hdr.dkshComp, (unsigned long long)hdr.dkshUncomp,
            (unsigned long long)hdr.pipeComp, (unsigned long long)hdr.pipeUncomp);
-    const bool ok1 = extractZstdPayload(f, hdr.dkshComp, hdr.dkshUncomp, hdr.dkshCrc, dkshOut);
-    const bool ok2 = ok1 && extractZstdPayload(f, hdr.pipeComp, hdr.pipeUncomp, hdr.pipeCrc, pipeOut);
+    const uint64_t all = hdr.dkshUncomp + hdr.pipeUncomp;
+    const bool ok1 = extractZstdPayload(f, hdr.dkshComp, hdr.dkshUncomp, hdr.dkshCrc, dkshOut, 0, all);
+    const bool ok2 = ok1 && extractZstdPayload(f, hdr.pipeComp, hdr.pipeUncomp, hdr.pipeCrc, pipeOut, hdr.dkshUncomp, all);
     fclose(f);
 
     if (ok1 && ok2) {
@@ -352,6 +360,9 @@ void extractInitialCacheBundle() {
 }
 }  // namespace
 
+// RL-NX (Stage174): called by switch/deko/device.cpp between the first loading picture and the shader load
+extern "C" void rlBootUnpackShaders(void) { extractInitialCacheBundle(); }
+
 int main(int argc, char** argv) {
     // RL-NX (2026-11-27): no text console any more. It showed a boot report for a moment before the renderer took the
     // screen (a flash on every start) and was where "no disc image" was said. The first thing on screen is now the
@@ -365,6 +376,8 @@ int main(int argc, char** argv) {
     mkdir(RL_SD_ROOT "/config", 0777);        // RL-NX: settings.cfg, Aurora's input.json
     mkdir(RL_SD_ROOT "/cache", 0777);         // RL-NX: deko/ shaders, aurora/ caches, update.nro
     mkdir(RL_SD_ROOT "/cache/aurora", 0777);  // Aurora's pipeline cache (dawn_cache.db) and bindings
+    mkdir(RL_SD_ROOT "/mods", 0777);          // RL-NX (Stage176): made at every start, so an HD texture pack has a folder to
+    mkdir(RL_SD_ROOT "/mods/hd", 0777);       // be copied into (gx_bridge.cpp kHdDir); an existing one is left as it is
     // RL-NX (2026-11-27): the in-game updater: where this NRO lives (argv[0]), and the leftovers of the last update
     rlUpdaterSetNroPath(argc > 0 ? argv[0] : nullptr);
     rlUpdaterApplyPending();
@@ -377,8 +390,7 @@ int main(int argc, char** argv) {
     else
         printf("warning: no log file at %s\n", RL_LOG_PATH);
 
-    // RL-NX (Stage133): Extract single-file initial_cache.bin into cache/seed/ once before GFX init.
-    extractInitialCacheBundle();
+    // RL-NX (Stage174): initial_cache.bin is unpacked by the renderer's set-up, once the loading screen is up (rlBootUnpackShaders).
 
     // Title takeover: applet mode has too little memory for the 256 MiB guest arena.
     const AppletType applet = appletGetAppletType();
@@ -388,6 +400,9 @@ int main(int argc, char** argv) {
         banner("launch mode: title takeover (ok)");
 
     loadOptions();  // before anything reads an R2_* switch
+    // RL-NX (Stage179): before the next line, which reads the file again
+    if (rlnx::hd_auto::apply(RL_SD_ROOT "/mods/hd", RL_SD_ROOT "/config/settings.cfg"))
+        rt::logf("opts", "texture pack found in mods/hd: HD TEXTURES switched on (once; the - menu decides from now on)");
     rt::gfx::menuLoadPrefs();  // RL-NX: the - menu's saved rows from config/settings.cfg (same file loadOptions just read)
     // RL-NX: R2_ICOUNT=1 (guest instruction metering) and R2_STATE_HASH=<frame>[,...] (the
     // differential harness) are read here, before the guest boots. Both are inert otherwise.

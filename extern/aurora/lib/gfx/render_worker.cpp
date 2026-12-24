@@ -343,7 +343,7 @@ size_t BoundedQueue::size() const {
   return m_sizeAtomic.load(std::memory_order_seq_cst);
 }
 
-FrameSlotPool::FrameSlotPool(size_t slotCount) : m_freeSlots(slotCount, true) {}
+FrameSlotPool::FrameSlotPool(size_t slotCount, bool takeTurns) : m_freeSlots(slotCount, true), m_takeTurns(takeTurns) {}
 
 size_t FrameSlotPool::acquire() {
   std::unique_lock lock{m_mutex};
@@ -366,9 +366,12 @@ size_t FrameSlotPool::acquire() {
 
 std::optional<size_t> FrameSlotPool::try_acquire() {
   std::lock_guard lock{m_mutex};
-  for (size_t i = 0; i < m_freeSlots.size(); ++i) {
+  const size_t n = m_freeSlots.size(), first = m_takeTurns ? m_next : 0; // RL-NX (Stage172)
+  for (size_t k = 0; k < n; ++k) {
+    const size_t i = (first + k) % n;
     if (m_freeSlots[i]) {
       m_freeSlots[i] = false;
+      m_next = (i + 1) % n;
       return i;
     }
   }

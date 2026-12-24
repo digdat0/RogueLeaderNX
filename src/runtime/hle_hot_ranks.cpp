@@ -9,7 +9,7 @@
 #include <cmath>
 #include <utility>
 #include <cstdlib> // RL-NX: Stage 51 explicit fallback fixture options.
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
 #include <arm_neon.h>
 #endif
 namespace rt {
@@ -54,7 +54,7 @@ bool scaledObjectMatrix(Ctx& c) {
     const u8* source = fastRankRead(c.r[3], 68);
     u8* dest = fastRankWrite(c.r[4], 48);
     if (!source || !dest || nativeOverlap(source, 68, dest, 48)) return false;
-#if defined(__aarch64__) && !defined(RL_NX_ORACLE)
+#if (defined(__aarch64__) || defined(RL_NX_PC_NEON)) && !defined(RL_NX_ORACLE)
     // RL-NX (Stage160): Full NEON vrev32q_u8 load + vmulq_n_f32 + 3x4 transpose + vrev32q_u8 store.
     const float scale = bflt(ld32be(source + 64));
     if (!std::isfinite(scale)) return false;
@@ -187,7 +187,7 @@ bool objectTagMatch(Ctx& c) {
     for(unsigned item=0;item<unsigned(requested);++item){
         if((g_irqPending && !g_oracleIo))return false;
         bool found=false;unsigned remaining=memberCount;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
         u32 raw;std::memcpy(&raw,input+4*item,4);
         const auto value=vdupq_n_u32(raw);
         while(remaining>=4){
@@ -271,6 +271,7 @@ bool handleCachedPosition(Ctx& c) {
     const u8* globals=nativeSpan(0x7fdecef4u,8,false);
     if(!stack || !source || !globals)return false;
     const u32 offset=4*(handle&0xfffu);
+    __builtin_prefetch(memBase()+ld32be(globals)+offset,0,3); // RL-NX (Stage168): read below, after the generation test
     const u8* generation=nativeSpan(ld32be(globals+4)+offset,4,false);
     if(!generation || ld32be(generation)!=(handle>>12))return false;
     const u8* slot=nativeSpan(ld32be(globals)+offset,4,false);
@@ -335,6 +336,11 @@ bool objectPositionAccessor(Ctx& c) {
         const u32 offset=4*(handle&0xfffu);
         const u8* generation=nativeSpan(ld32be(globals+4)+offset,4,false);
         const u8* slot=nativeSpan(ld32be(globals)+offset,4,false);
+        if(slot){ // RL-NX (Stage168): the object's valid flag and cached position miss together, not one after the other
+            const u32 object=ld32be(slot);
+            __builtin_prefetch(memBase()+object+529u,0,3);
+            __builtin_prefetch(memBase()+object+440u,0,3);
+        }
         if(!generation || !slot || ld32be(generation)!=(handle>>12) ||
            nativeOverlap(stack,136,generation,4) || nativeOverlap(stack,136,slot,4))return false;
         const u8* object=nativeSpan(ld32be(slot),530,false);

@@ -313,14 +313,15 @@ std::atomic<int> g_bgCount{0};
 
 // RL-NX: Fixed native job cores/priorities were set at worker creation, without guest execution.
 extern "C" void rlnxNativeThreadStarted(unsigned index) {
-    if(index>=2)return;
+    if(index>2)return;
     const Handle handle=threadGetCurHandle();
-    const char* name=index ? "native jobs c2" : "native jobs c0";
+    const char* name=index==2 ? "terrain jobs" : index ? "native jobs c2" : "native jobs c0"; // RL-NX (Stage173)
     const int i=g_bgCount.fetch_add(1);
     if(i<kBgMax){g_bgNames[i]=name;g_bgHandles[i].store(handle,std::memory_order_release);}
     s32 preferred=-1,priority=0;u64 mask=0;
     svcGetThreadCoreMask(&preferred,&mask,handle);svcGetThreadPriority(&priority,handle);
     pc_log_line("THREAD %s: actual 0x%llx preferred %d priority %d",name,(unsigned long long)mask,preferred,priority);
+    if(index==2)return; // RL-NX (Stage173): the profiler has no slot for it
     rlProfNameRole(7+index,name);melee_nx_prof_register(7+index);
 }
 

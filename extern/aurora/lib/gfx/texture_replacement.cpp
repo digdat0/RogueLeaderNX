@@ -43,7 +43,16 @@ namespace aurora::texture {
 namespace {
 constexpr Module Log{"aurora::texture"};
 
+#ifdef __SWITCH__
+// RL-NX (Stage169): was 4 GiB, so nothing was ever unloaded. One mission uses about 100-130 MiB of HD textures. Over the
+// budget, textures that only this cache still holds go, oldest first. Over the hard cap no more are loaded and the
+// game's own textures show instead.
+constexpr uint64_t kReplacementCacheBudgetBytes = 192ull << 20;
+constexpr uint64_t kReplacementCacheHardBytes = 288ull << 20;
+#else
 constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
+constexpr uint64_t kReplacementCacheHardBytes = UINT64_MAX;
+#endif
 constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
 constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
 
@@ -141,6 +150,7 @@ absl::flat_hash_set<uint64_t> s_failedIds;
 absl::flat_hash_set<TextureSourceKey, SourceKeyHash> s_reportedMisses;
 std::list<ReplacementKey> s_replacementLru;
 uint64_t s_replacementCacheBytes = 0;
+std::atomic<uint64_t> s_replacementHeld{0}, s_replacementUnloads{0}, s_replacementRefused{0}; // RL-NX (Stage169): log line
 uint64_t s_nextRegistrationId = 1;
 uint64_t s_nextSequence = 1;
 uint32_t s_sourceEntryCount = 0;
@@ -537,6 +547,13 @@ bool validate_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t 
   if (gfx::is_block_aligned(format, width, height)) {
     return true;
   }
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST)
+  // RL-NX (Stage169b): whole blocks are a WebGPU rule. deko3d takes any size (the small mip levels are never aligned) and
+  // the file already holds the partial blocks. Packs have a few such textures: 90x90, 105x105 and 738x738 HUD parts.
+  if (gfx::format_info(format).blockWidth == 4 && gfx::format_info(format).blockHeight == 4) {
+    return true;
+  }
+#endif
 
   const auto info = gfx::format_info(format);
   Log.warn(
@@ -1099,11 +1116,21 @@ void touch_cached_replacement(decltype(s_cacheByKey)::iterator it) noexcept {
 }
 
 void evict_replacement_cache_if_needed() noexcept {
-  while (s_replacementCacheBytes > kReplacementCacheBudgetBytes && !s_replacementLru.empty()) {
-    const auto key = s_replacementLru.back();
+  // RL-NX (Stage169): the list is only reordered by lookups, and a bound texture is not looked up again, so its place
+  // says little. A texture some other cache or a queued frame still holds (use_count above 1) stays: dropping it frees
+  // nothing and would reload it at once.
+  auto next = s_replacementLru.end();
+  while (s_replacementCacheBytes > kReplacementCacheBudgetBytes && next != s_replacementLru.begin()) {
+    --next;
+    const auto key = *next;
     const auto cache = s_cacheByKey.find(key);
+    if (cache != s_cacheByKey.end() && cache->second.handle.use_count() > 1) {
+      continue;
+    }
     const uint64_t id = cache == s_cacheByKey.end() ? 0 : cache->second.id;
+    ++next; // stays valid when the entry before it is erased
     erase_cache_locked(key);
+    s_replacementUnloads.fetch_add(1, std::memory_order_relaxed);
     if (id != 0) {
       gx::texture::invalidate_replacement(id);
       gx::texture::invalidate_bindings();
@@ -1128,6 +1155,7 @@ void cache_replacement_locked(const ReplacementKey& key, uint64_t id, gfx::Textu
                             });
   s_replacementCacheBytes += replacementBytes;
   evict_replacement_cache_if_needed();
+  s_replacementHeld.store(s_replacementCacheBytes, std::memory_order_relaxed); // RL-NX (Stage169)
 }
 
 const ReplacementEntry* select_entry(const std::vector<ReplacementEntry>& entries) noexcept {
@@ -1241,6 +1269,14 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
     if (auto handle = create_converted_texture_handle(snapshot, *prefetched)) {
       cache_replacement_locked(key, entry->id, handle, Tier::Full);
       return gfx::texture_replacement::ReplacementResult{.handle = std::move(handle), .id = entry->id};
+    }
+  }
+  // RL-NX (Stage169): over the hard cap even after unloading: the game's own texture this time.
+  if (s_replacementCacheBytes > kReplacementCacheHardBytes) {
+    evict_replacement_cache_if_needed();
+    if (s_replacementCacheBytes > kReplacementCacheHardBytes) {
+      s_replacementRefused.fetch_add(1, std::memory_order_relaxed);
+      return std::nullopt;
     }
   }
   if constexpr (gx::texture::AsyncTextureReplacements) {
@@ -1664,6 +1700,11 @@ void clear_replacements() {
 }
 
 // RL-NX (Stage 12): see limit_replacement_size (textures loaded after the call)
+// RL-NX (Stage169)
+ReplacementCacheUsage replacement_cache_usage() noexcept {
+  return {s_replacementHeld.load(std::memory_order_relaxed), s_replacementUnloads.load(std::memory_order_relaxed),
+          s_replacementRefused.load(std::memory_order_relaxed)};
+}
 void set_replacement_max_size(uint32_t maxSize) { s_replacementMaxSize.store(maxSize, std::memory_order_relaxed); }
 
 void set_replacement_priority_floor(int32_t floor) {
@@ -1941,6 +1982,10 @@ StreamingStats process_streaming() noexcept {
 
     gx::texture::invalidate_replacement(completion.entry.id);
     gx::texture::invalidate_bindings();
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175): R2_HD_LOG=1: when each HD texture replaces the game's
+    static const bool hdLog = std::getenv("R2_HD_LOG") != nullptr;
+    if (hdLog) Log.warn("HD in: frame {} {}", gfx::current_frame(), io::fs_path_to_string(completion.entry.path.filename()));
+#endif
     ++stats.publishes;
     stats.publishBytes += bytes;
   }

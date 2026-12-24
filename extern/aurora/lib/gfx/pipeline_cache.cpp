@@ -14,8 +14,20 @@
 #include "../sqlite_utils.hpp"
 #include "../webgpu/gpu.hpp"
 
+#ifdef _WIN32
+#include <io.h> // RL-NX (Stage174): _commit
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+#ifdef __SWITCH__
+#include <unistd.h>
+#endif
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -41,6 +53,11 @@ constexpr const char* InitialPipelineCacheName = "initial_pipeline_cache.db";
 constexpr const char* SdlVfsName = "aurora_pipeline_cache_sdl_vfs";
 
 using NewPipelineCallback = std::function<CompiledPipeline()>;
+
+#ifdef __SWITCH__
+// RL-NX (Stage174): the loading screen's bar (switch/deko/device.cpp). Main thread, before the renderer's threads draw.
+extern "C" void rlBootProgress(float fraction, const char* detail);
+#endif
 
 struct PendingPipeline {
   PipelineRef hash;
@@ -70,7 +87,9 @@ struct KnownPipeline {
 
 struct SdlVfsSqliteFile {
   sqlite3_file base;
-  SDL_IOStream* io = nullptr;
+  // RL-NX (Stage174): the whole file, read once when it is opened. SQLite asks for one 4 KiB page at a time in no useful
+  // order, which cost 26 to 57 s per start on the SD card; one pass over the file takes about half a second.
+  std::vector<uint8_t>* data = nullptr;
 };
 
 static std::mutex g_pipelineMutex;
@@ -100,10 +119,18 @@ static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
 
-static sqlite3* g_pipelineCacheDb = nullptr;
-static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
-static sqlite3_stmt* g_pipelineCacheUpsertStmt = nullptr;
-static bool g_pipelineCacheBroken = false;
+// RL-NX (Stage174): pipelines met on this machine that the bundled list does not have, appended to one flat file. The database
+// that used to hold both (pipeline_cache.db) is neither read nor written any more; it stays on the card for older builds.
+static std::FILE* g_localFile = nullptr;
+static size_t g_localBytes = 0;
+constexpr size_t kLocalLimit = 16u << 20; // about 7,000 pipelines; past it nothing more is recorded
+struct LocalRecord {
+  uint32_t magic; // kLocalMagic
+  uint32_t type, configVersion, configSize, firstFrameUsed, reserved;
+  uint64_t check; // of the config bytes: a record cut short by a power-off is dropped with what follows it
+};
+static_assert(sizeof(LocalRecord) == 32);
+constexpr uint32_t kLocalMagic = 0x31504C52u; // "RLP1"
 static std::thread g_pipelineCacheWriterThread;
 static std::condition_variable g_pipelineCacheWriterCv;
 static std::mutex g_pipelineCacheWriterMutex;
@@ -111,45 +138,46 @@ static std::deque<PipelineCacheWrite> g_pipelineCacheWriteQueue;
 static bool g_pipelineCacheWriterStop = false;
 static int g_sdlVfsRegisterResult = SQLITE_ERROR;
 
+// RL-NX (Stage174): a whole file in one read; false when it is missing or empty
+static bool read_file(const char* path, std::vector<uint8_t>& out) {
+  SDL_IOStream* io = SDL_IOFromFile(path, "rb");
+  if (io == nullptr) return false;
+  const Sint64 size = SDL_GetIOSize(io);
+  size_t total = 0;
+  if (size > 0) {
+    out.resize(static_cast<size_t>(size));
+    while (total < out.size()) {
+      const size_t got = SDL_ReadIO(io, out.data() + total, out.size() - total);
+      if (got == 0) break;
+      total += got;
+    }
+  }
+  SDL_CloseIO(io);
+  return size > 0 && total == out.size();
+}
+
 static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) { return reinterpret_cast<SdlVfsSqliteFile*>(file); }
 
 static sqlite3_vfs* default_vfs(sqlite3_vfs* vfs) { return static_cast<sqlite3_vfs*>(vfs->pAppData); }
 
 static int sdl_vfs_close(sqlite3_file* file) {
   auto* vfsFile = sdl_vfs_file(file);
-  if (vfsFile->io != nullptr) {
-    SDL_CloseIO(vfsFile->io);
-    vfsFile->io = nullptr;
-  }
+  delete vfsFile->data;
+  vfsFile->data = nullptr;
   return SQLITE_OK;
 }
 
 static int sdl_vfs_read(sqlite3_file* file, void* buffer, int amount, sqlite3_int64 offset) {
   auto* vfsFile = sdl_vfs_file(file);
-  if (vfsFile->io == nullptr || offset < 0 || amount < 0) {
+  if (vfsFile->data == nullptr || offset < 0 || amount < 0) {
     return SQLITE_IOERR_READ;
   }
-  if (SDL_SeekIO(vfsFile->io, offset, SDL_IO_SEEK_SET) < 0) {
-    return SQLITE_IOERR_SEEK;
-  }
-
-  auto* dst = static_cast<uint8_t*>(buffer);
-  int total = 0;
-  while (total < amount) {
-    const size_t read = SDL_ReadIO(vfsFile->io, dst + total, static_cast<size_t>(amount - total));
-    if (read == 0) {
-      if (SDL_GetIOStatus(vfsFile->io) == SDL_IO_STATUS_EOF) {
-        std::memset(dst + total, 0, static_cast<size_t>(amount - total));
-        return SQLITE_IOERR_SHORT_READ;
-      }
-      return SQLITE_IOERR_READ;
-    }
-    if (read > static_cast<size_t>(std::numeric_limits<int>::max() - total)) {
-      return SQLITE_IOERR_READ;
-    }
-    total += static_cast<int>(read);
-  }
-  return SQLITE_OK;
+  const size_t size = vfsFile->data->size();
+  const size_t have = static_cast<size_t>(offset) < size ? std::min(size - static_cast<size_t>(offset), static_cast<size_t>(amount)) : 0;
+  if (have != 0) std::memcpy(buffer, vfsFile->data->data() + offset, have);
+  if (have == static_cast<size_t>(amount)) return SQLITE_OK;
+  std::memset(static_cast<uint8_t*>(buffer) + have, 0, static_cast<size_t>(amount) - have);
+  return SQLITE_IOERR_SHORT_READ;
 }
 
 static int sdl_vfs_write(sqlite3_file*, const void*, int, sqlite3_int64) { return SQLITE_READONLY; }
@@ -160,15 +188,10 @@ static int sdl_vfs_sync(sqlite3_file*, int) { return SQLITE_OK; }
 
 static int sdl_vfs_file_size(sqlite3_file* file, sqlite3_int64* size) {
   auto* vfsFile = sdl_vfs_file(file);
-  if (vfsFile->io == nullptr || size == nullptr) {
+  if (vfsFile->data == nullptr || size == nullptr) {
     return SQLITE_IOERR_FSTAT;
   }
-
-  const auto ioSize = SDL_GetIOSize(vfsFile->io);
-  if (ioSize < 0) {
-    return SQLITE_IOERR_FSTAT;
-  }
-  *size = static_cast<sqlite3_int64>(ioSize);
+  *size = static_cast<sqlite3_int64>(vfsFile->data->size());
   return SQLITE_OK;
 }
 
@@ -223,16 +246,17 @@ static constexpr sqlite3_io_methods SdlVfsIoMethods{
 static int sdl_vfs_open(sqlite3_vfs*, sqlite3_filename name, sqlite3_file* file, int flags, int* outFlags) {
   auto* vfsFile = sdl_vfs_file(file);
   vfsFile->base.pMethods = nullptr;
-  vfsFile->io = nullptr;
+  vfsFile->data = nullptr;
 
   if (name == nullptr || (flags & SQLITE_OPEN_READWRITE) != 0 || (flags & SQLITE_OPEN_READONLY) == 0) {
     return SQLITE_CANTOPEN;
   }
 
-  vfsFile->io = SDL_IOFromFile(name, "rb");
-  if (vfsFile->io == nullptr) {
+  auto data = std::make_unique<std::vector<uint8_t>>();
+  if (!read_file(name, *data)) {
     return SQLITE_CANTOPEN;
   }
+  vfsFile->data = data.release();
 
   vfsFile->base.pMethods = &SdlVfsIoMethods;
   if (outFlags != nullptr) {
@@ -375,7 +399,7 @@ static PipelineCacheWrite make_pipeline_cache_write(ShaderType type, PipelineRef
 }
 
 static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
-  if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr) {
+  if (g_localFile == nullptr) {
     return;
   }
 
@@ -466,7 +490,7 @@ static void remember_pipeline_config_hashed(ShaderType type, const Config& confi
   {
     std::lock_guard lock{g_pipelineMutex};
     auto [it, inserted] = g_knownPipelines.try_emplace(cacheKey, KnownPipeline{type, config, firstFrameUsed});
-    changed = inserted || firstFrameUsed < it->second.firstFrameUsed;
+    changed = inserted; // RL-NX (Stage174): an earlier first use alone is not worth a card write in the middle of a game
     it->second.firstFrameUsed = std::min(it->second.firstFrameUsed, firstFrameUsed);
     epNow = g_pipelineClearEpoch.load(std::memory_order_relaxed);
   }
@@ -627,24 +651,6 @@ static PipelineRef resolve_pipeline(ShaderType type, const rmlui::PipelineConfig
 }
 #endif
 
-static void pipeline_cache_abort() {
-  g_pipelineCacheBroken = true;
-  if (g_pipelineCacheLoadStmt != nullptr) {
-    sqlite3_finalize(g_pipelineCacheLoadStmt);
-    g_pipelineCacheLoadStmt = nullptr;
-  }
-  if (g_pipelineCacheUpsertStmt != nullptr) {
-    sqlite3_finalize(g_pipelineCacheUpsertStmt);
-    g_pipelineCacheUpsertStmt = nullptr;
-  }
-  if (g_pipelineCacheDb != nullptr) {
-    sqlite3_close(g_pipelineCacheDb);
-    g_pipelineCacheDb = nullptr;
-  }
-}
-
-static bool write_pipeline_cache_record(const PipelineCacheWrite& write);
-
 static std::string pipeline_cache_seed_path() {
   if (g_config.resourcesPath == nullptr || g_config.resourcesPath[0] == '\0') {
 #ifdef __SWITCH__
@@ -704,302 +710,143 @@ static sqlite3* open_pipeline_cache_seed_db(const std::string& path) {
   return seedDb;
 }
 
-static void seed_pipeline_cache() {
-  if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr || g_pipelineCacheUpsertStmt == nullptr) {
-    return;
-  }
-
-  const auto seedPath = pipeline_cache_seed_path();
-  sqlite3* seedDb = open_pipeline_cache_seed_db(seedPath);
-  if (seedDb == nullptr) {
-    return;
-  }
-
-  sqlite3_stmt* seedStmt = nullptr;
-  auto closeSeed = [&] {
-    if (seedStmt != nullptr) {
-      sqlite3_finalize(seedStmt);
-      seedStmt = nullptr;
-    }
-    sqlite3_close(seedDb);
-  };
-
-  auto ret = sqlite3_prepare_v3(seedDb,
-                                "SELECT type, hash, config_version, config_size, config, first_frame_used "
-                                "FROM pipeline_cache",
-                                -1, 0, &seedStmt, nullptr);
-  if (ret != SQLITE_OK) {
-    Log.warn("Failed to read bundled pipeline cache rows from '{}': {}", seedPath, sqlite3_errmsg(seedDb));
-    closeSeed();
-    return;
-  }
-
-  bool writeFailed = false;
-  bool readFailed = false;
-  uint32_t mergedRows = 0;
-  uint32_t skippedRows = 0;
-  {
-    sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
-    if (!tx) {
-      Log.error("Failed to begin pipeline cache seed transaction");
-      closeSeed();
-      pipeline_cache_abort();
-      return;
-    }
-
-    while ((ret = sqlite3_step(seedStmt)) == SQLITE_ROW) {
-      const auto typeValue = sqlite3_column_int(seedStmt, 0);
-      const auto hashValue = sqlite3_column_int64(seedStmt, 1);
-      const auto configVersionValue = sqlite3_column_int(seedStmt, 2);
-      const auto configSizeValue = sqlite3_column_int(seedStmt, 3);
-      const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(seedStmt, 4));
-      const auto configBlobSize = sqlite3_column_bytes(seedStmt, 4);
-      const auto firstFrameUsedValue = sqlite3_column_int64(seedStmt, 5);
-      constexpr auto MaxShaderTypeValue = std::numeric_limits<std::underlying_type_t<ShaderType>>::max();
-      if (typeValue < 0 || typeValue > MaxShaderTypeValue || configVersionValue < 0 || configSizeValue < 0 ||
-          configSizeValue != configBlobSize || (configBlobSize > 0 && configBlob == nullptr) ||
-          firstFrameUsedValue < 0 || firstFrameUsedValue > std::numeric_limits<uint32_t>::max()) {
-        ++skippedRows;
-        continue;
-      }
-
-      PipelineCacheWrite write{
-          .type = static_cast<ShaderType>(typeValue),
-          .hash = static_cast<PipelineRef>(hashValue),
-          .configVersion = static_cast<uint32_t>(configVersionValue),
-          .config = ByteBuffer(static_cast<size_t>(configBlobSize)),
-          .firstFrameUsed = static_cast<uint32_t>(firstFrameUsedValue),
-      };
-      if (configBlobSize > 0) {
-        std::memcpy(write.config.data(), configBlob, static_cast<size_t>(configBlobSize));
-      }
-
-      if (!write_pipeline_cache_record(write)) {
-        writeFailed = true;
-        break;
-      }
-      ++mergedRows;
-    }
-
-    if (!writeFailed && ret != SQLITE_DONE) {
-      Log.warn("Failed while reading bundled pipeline cache rows from '{}': {}", seedPath, sqlite3_errmsg(seedDb));
-      readFailed = true;
-    }
-
-    if (!writeFailed && !readFailed) {
-      tx.commit();
-    }
-  }
-
-  closeSeed();
-
-  if (writeFailed) {
-    pipeline_cache_abort();
-    return;
-  }
-
-  if (!readFailed) {
-    Log.info("Seeded pipeline cache from '{}' ({} rows merged, {} rows skipped)", seedPath, mergedRows, skippedRows);
-  }
-}
-
-static bool prepare_pipeline_cache_db() {
-  if (g_pipelineCacheBroken) {
+// RL-NX (Stage174): one stored pipeline into the list of known ones; false when this build cannot use it
+template <typename PipelineConfig>
+static bool accept_stored_config(ShaderType type, uint32_t wantedVersion, const uint8_t* blob, size_t size, uint32_t firstFrameUsed) {
+  if (blob == nullptr || size != sizeof(PipelineConfig)) {
     return false;
   }
-  if (g_pipelineCacheDb != nullptr) {
-    return true;
-  }
-
-  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
-  auto ret = sqlite3_open(path.c_str(), &g_pipelineCacheDb);
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to open pipeline cache database: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
+  PipelineConfig config;
+  std::memcpy(&config, blob, sizeof(config));
+  if (config.version != wantedVersion) {
     return false;
   }
-
-  ret = sqlite::exec(g_pipelineCacheDb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to set pipeline cache pragmas: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return false;
-  }
-
-  bool schemaFailed = false;
-  {
-    sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
-    if (!tx) {
-      Log.error("Failed to begin pipeline cache schema transaction");
-      schemaFailed = true;
-    } else {
-      ret = sqlite::exec(g_pipelineCacheDb, "CREATE TABLE IF NOT EXISTS aurora_schema(value INTEGER);");
-      if (ret != SQLITE_OK) {
-        Log.error("Failed to create pipeline cache schema table: {}", sqlite3_errmsg(g_pipelineCacheDb));
-        schemaFailed = true;
-      }
+  if constexpr (std::is_same_v<PipelineConfig, gx::PipelineConfig>) {
+    // RL-NX: Old/incomplete cached texgens can name GX_MAX_TEXGENSRC (21). Live draws rebuild valid configs.
+    if (!gx::cached_pipeline_config_valid(config)) {
+      return false;
     }
-
-    bool schemaMatch = false;
-    if (!schemaFailed) {
-      const auto schemaQuery = fmt::format("SELECT 1 FROM aurora_schema WHERE value = {}", PipelineCacheSchema);
-      ret = sqlite::exec(g_pipelineCacheDb, schemaQuery.c_str(),
-                         [&schemaMatch](int, char**, char**) { schemaMatch = true; });
-      if (ret != SQLITE_OK) {
-        Log.error("Failed to read pipeline cache schema version: {}", sqlite3_errmsg(g_pipelineCacheDb));
-        schemaFailed = true;
-      }
+    // rows stored before normalization: the same shaders under the keys draws now use
+    gx::normalize_pipeline_config(config);
+    // ubershaders off (AuroraSetUberShaders(0) before initializing): the uber pipelines stored
+    // while they were on are not built either - each is derived again from the cached configs
+    // below once they are back on, so the rows are only skipped, not lost
+    if (gx::g_uberMode == gx::UberMode::Off && gx::is_uber_config(config)) {
+      return false;
     }
-
-    if (!schemaFailed && !schemaMatch) {
-      const auto schemaSql = fmt::format(
-          R"(DROP TABLE IF EXISTS pipeline_cache;
-CREATE TABLE pipeline_cache (
-  type INTEGER NOT NULL,
-  hash INTEGER NOT NULL,
-  config_version INTEGER NOT NULL,
-  config_size INTEGER NOT NULL,
-  config BLOB NOT NULL,
-  first_frame_used INTEGER NOT NULL,
-  PRIMARY KEY (type, hash)
-);
-CREATE INDEX pipeline_cache_load_order_idx
-  ON pipeline_cache(type, config_version, first_frame_used);
-DELETE FROM aurora_schema;
-INSERT INTO aurora_schema VALUES ({});)",
-          PipelineCacheSchema);
-      ret = sqlite::exec(g_pipelineCacheDb, schemaSql.c_str());
-      if (ret != SQLITE_OK) {
-        Log.error("Failed to initialize pipeline cache schema: {}", sqlite3_errmsg(g_pipelineCacheDb));
-        schemaFailed = true;
-      }
-    }
-
-    if (!schemaFailed) {
-      tx.commit();
+    // and each one's uber pipeline (its fixed-function state), built with the rest at startup
+    if (gx::g_uberMode != gx::UberMode::Off && !gx::is_uber_config(config)) {
+      remember_pipeline_config(type, gx::uber_pipeline_config(config), firstFrameUsed, false);
     }
   }
-
-  if (schemaFailed) {
-    pipeline_cache_abort();
-    return false;
-  }
-
-  ret = sqlite3_prepare_v3(g_pipelineCacheDb,
-                           "SELECT config, first_frame_used FROM pipeline_cache "
-                           "WHERE type = ? AND config_version = ? "
-                           "ORDER BY first_frame_used ASC, rowid ASC",
-                           -1, SQLITE_PREPARE_PERSISTENT, &g_pipelineCacheLoadStmt, nullptr);
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prepare pipeline cache load statement: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return false;
-  }
-
-  ret = sqlite3_prepare_v3(
-      g_pipelineCacheDb,
-      "INSERT INTO pipeline_cache (type, hash, config_version, config_size, config, first_frame_used) "
-      "VALUES (?, ?, ?, ?, ?, ?) "
-      "ON CONFLICT(type, hash) DO UPDATE SET "
-      "config_version = excluded.config_version, "
-      "config_size = excluded.config_size, "
-      "config = excluded.config, "
-      "first_frame_used = MIN(pipeline_cache.first_frame_used, excluded.first_frame_used)",
-      -1, SQLITE_PREPARE_PERSISTENT, &g_pipelineCacheUpsertStmt, nullptr);
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prepare pipeline cache upsert statement: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return false;
-  }
-
-  seed_pipeline_cache();
-  if (g_pipelineCacheBroken) {
-    return false;
-  }
-
+  remember_pipeline_config(type, config, firstFrameUsed, false);
   return true;
 }
 
-static void prune_old_pipeline_cache_versions() {
-  if (!prepare_pipeline_cache_db()) {
-    return;
+static bool accept_stored(uint32_t type, uint32_t version, const uint8_t* blob, size_t size, uint32_t firstFrameUsed) {
+  if (type == underlying(ShaderType::GX) && version == gx::GXPipelineConfigVersion) {
+    return accept_stored_config<gx::PipelineConfig>(ShaderType::GX, version, blob, size, firstFrameUsed);
   }
-
-  const auto clearDelete = fmt::format("DELETE FROM pipeline_cache WHERE type = {} AND config_version < {}",
-                                       underlying(ShaderType::Clear), clear::ClearPipelineConfigVersion);
-  auto ret = sqlite::exec(g_pipelineCacheDb, clearDelete.c_str());
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prune clear pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return;
+  if (type == underlying(ShaderType::Clear) && version == clear::ClearPipelineConfigVersion) {
+    return accept_stored_config<clear::PipelineConfig>(ShaderType::Clear, version, blob, size, firstFrameUsed);
   }
-
-  const auto gxDelete = fmt::format("DELETE FROM pipeline_cache WHERE type = {} AND config_version < {}",
-                                    underlying(ShaderType::GX), gx::GXPipelineConfigVersion);
-  ret = sqlite::exec(g_pipelineCacheDb, gxDelete.c_str());
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prune GX pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return;
-  }
-
 #ifdef AURORA_ENABLE_RMLUI
-  const auto rmlDelete = fmt::format("DELETE FROM pipeline_cache WHERE type = {} AND config_version < {}",
-                                     underlying(ShaderType::Rml), rmlui::RmlPipelineConfigVersion);
-  ret = sqlite::exec(g_pipelineCacheDb, rmlDelete.c_str());
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to prune RmlUi pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
+  if (type == underlying(ShaderType::Rml) && version == rmlui::RmlPipelineConfigVersion) {
+    return accept_stored_config<rmlui::PipelineConfig>(ShaderType::Rml, version, blob, size, firstFrameUsed);
   }
 #endif
+  return false;
 }
 
-static bool write_pipeline_cache_record(const PipelineCacheWrite& write) {
-  const auto fail = [&]() {
-    sqlite3_reset(g_pipelineCacheUpsertStmt);
-    sqlite3_clear_bindings(g_pipelineCacheUpsertStmt);
-    return false;
-  };
-
-  auto ret = sqlite3_bind_int(g_pipelineCacheUpsertStmt, 1, underlying(write.type));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache type: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
+// The bundled list, straight from its file in memory. Returns how many pipelines this build can use.
+static size_t load_bundled_pipelines() {
+  const auto seedPath = pipeline_cache_seed_path();
+  sqlite3* seedDb = open_pipeline_cache_seed_db(seedPath);
+  if (seedDb == nullptr) {
+    return 0;
   }
-  ret = sqlite3_bind_int64(g_pipelineCacheUpsertStmt, 2, static_cast<sqlite3_int64>(write.hash));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache hash: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
+  sqlite3_stmt* stmt = nullptr;
+  size_t accepted = 0, skipped = 0;
+  auto ret = sqlite3_prepare_v3(seedDb, "SELECT type, config_version, config, first_frame_used FROM pipeline_cache", -1, 0,
+                                &stmt, nullptr);
+  if (ret == SQLITE_OK) {
+    while ((ret = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const auto firstFrame = sqlite3_column_int64(stmt, 3);
+      const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(stmt, 2));
+      const bool usable = firstFrame >= 0 && firstFrame <= std::numeric_limits<uint32_t>::max() &&
+                          accept_stored(static_cast<uint32_t>(sqlite3_column_int(stmt, 0)),
+                                        static_cast<uint32_t>(sqlite3_column_int(stmt, 1)), blob,
+                                        static_cast<size_t>(sqlite3_column_bytes(stmt, 2)), static_cast<uint32_t>(firstFrame));
+      ++(usable ? accepted : skipped);
+#ifdef __SWITCH__
+      if (((accepted + skipped) & 511) == 0) {
+        rlBootProgress(0.80f + 0.10f * std::min(1.0f, static_cast<float>(accepted + skipped) / 7000.0f), "PREPARING GRAPHICS");
+      }
+#endif
+    }
   }
-  ret = sqlite3_bind_int(g_pipelineCacheUpsertStmt, 3, static_cast<int>(write.configVersion));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache config version: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
-  }
-  ret = sqlite3_bind_int(g_pipelineCacheUpsertStmt, 4, static_cast<int>(write.config.size()));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache config size: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
-  }
-  ret = sqlite3_bind_blob64(g_pipelineCacheUpsertStmt, 5, write.config.data(), write.config.size(), SQLITE_TRANSIENT);
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache config blob: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
-  }
-  ret = sqlite3_bind_int64(g_pipelineCacheUpsertStmt, 6, static_cast<sqlite3_int64>(write.firstFrameUsed));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache first-frame-used: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
-  }
-
-  ret = sqlite3_step(g_pipelineCacheUpsertStmt);
   if (ret != SQLITE_DONE) {
-    Log.error("Failed to upsert pipeline cache row: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    return fail();
+    Log.warn("Failed to read the bundled pipeline list '{}': {}", seedPath, sqlite3_errmsg(seedDb));
   }
+  sqlite3_finalize(stmt);
+  sqlite3_close(seedDb);
+  Log.info("Bundled pipeline list '{}': {} pipelines, {} not usable by this build", seedPath, accepted, skipped);
+  return accepted;
+}
 
-  sqlite3_reset(g_pipelineCacheUpsertStmt);
-  sqlite3_clear_bindings(g_pipelineCacheUpsertStmt);
+// The pipelines this machine met itself. Opens the file for appending, after its last complete record.
+static size_t load_local_pipelines() {
+  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipelines_local.bin");
+  std::vector<uint8_t> data;
+  size_t good = 0, accepted = 0, records = 0;
+  if (read_file(path.c_str(), data)) {
+    while (data.size() - good >= sizeof(LocalRecord)) {
+      LocalRecord r;
+      std::memcpy(&r, data.data() + good, sizeof(r));
+      if (r.magic != kLocalMagic || r.configSize > data.size() - good - sizeof(r)) {
+        break;
+      }
+      const uint8_t* blob = data.data() + good + sizeof(r);
+      if (xxh3_hash_s(blob, r.configSize, r.type) != r.check) {
+        break;
+      }
+      ++records;
+      accepted += accept_stored(r.type, r.configVersion, blob, r.configSize, r.firstFrameUsed);
+      good += sizeof(r) + r.configSize;
+    }
+  }
+  if (good == data.size()) {
+    g_localFile = std::fopen(path.c_str(), "ab");
+  } else {
+    // a damaged tail: write the good part again and go on after it
+    Log.warn("Pipeline list '{}': {} of {} bytes readable, the rest is dropped", path, good, data.size());
+    g_localFile = std::fopen(path.c_str(), "wb");
+    if (g_localFile != nullptr && good != 0 && std::fwrite(data.data(), 1, good, g_localFile) != good) {
+      std::fclose(g_localFile);
+      g_localFile = nullptr;
+    }
+  }
+  g_localBytes = good;
+  if (g_localFile == nullptr) {
+    Log.warn("Cannot write the pipeline list '{}'; new pipelines are not remembered", path);
+  }
+  Log.info("Local pipeline list '{}': {} records, {} usable", path, records, accepted);
+  return accepted;
+}
+
+static bool append_local_pipeline(const PipelineCacheWrite& write) {
+  const LocalRecord r{kLocalMagic,          static_cast<uint32_t>(underlying(write.type)),
+                      write.configVersion,  static_cast<uint32_t>(write.config.size()),
+                      write.firstFrameUsed, 0,
+                      xxh3_hash_s(write.config.data(), write.config.size(), static_cast<HashType>(write.type))};
+  if (g_localBytes + sizeof(r) + write.config.size() > kLocalLimit) {
+    return true; // full: keep what is there
+  }
+  if (std::fwrite(&r, 1, sizeof(r), g_localFile) != sizeof(r) ||
+      std::fwrite(write.config.data(), 1, write.config.size(), g_localFile) != write.config.size()) {
+    return false;
+  }
+  g_localBytes += sizeof(r) + write.config.size();
   return true;
 }
 
@@ -1020,30 +867,28 @@ static void pipeline_cache_writer() {
       batch.swap(g_pipelineCacheWriteQueue);
     }
 
-    bool writeFailed = false;
-    {
-      sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
-      if (!tx) {
-        Log.error("Failed to begin pipeline cache write transaction");
-        writeFailed = true;
-      } else {
-        for (const auto& write : batch) {
-          if (!write_pipeline_cache_record(write)) {
-            writeFailed = true;
-            break;
-          }
-        }
-
-        if (!writeFailed) {
-          tx.commit();
-        }
-      }
+    // RL-NX (Stage174): one append and one flush per batch
+    bool ok = true;
+    for (const auto& write : batch) {
+      ok = ok && append_local_pipeline(write);
     }
-
-    if (writeFailed) {
-      pipeline_cache_abort();
+    if (!ok || std::fflush(g_localFile) != 0) {
+      Log.warn("Writing the local pipeline list failed; new pipelines are not remembered any more");
+      // the file stays open (the queueing side tests the pointer); drain and ignore from here on
+      std::unique_lock lock{g_pipelineCacheWriterMutex};
+      while (!g_pipelineCacheWriterStop) {
+        g_pipelineCacheWriteQueue.clear();
+        g_pipelineCacheWriterCv.wait(lock);
+      }
       return;
     }
+#ifdef __SWITCH__
+#ifdef _WIN32
+    _commit(_fileno(g_localFile)); // the PC test program
+#else
+    fsync(fileno(g_localFile));
+#endif
+#endif
   }
 }
 
@@ -1085,98 +930,13 @@ static void pipeline_worker() {
   }
 }
 
-template <typename PipelineConfig>
-static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersion) {
-  if (!prepare_pipeline_cache_db()) {
-    return 0;
-  }
-
-  auto ret = sqlite3_bind_int(g_pipelineCacheLoadStmt, 1, underlying(type));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache load type: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return 0;
-  }
-  ret = sqlite3_bind_int(g_pipelineCacheLoadStmt, 2, static_cast<int>(configVersion));
-  if (ret != SQLITE_OK) {
-    Log.error("Failed to bind pipeline cache load config version: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-    return 0;
-  }
-
-  size_t acceptedRows = 0;
-  size_t rejectedRows = 0; // RL-NX: invalid cache hints must never latch a background fatal.
-  while ((ret = sqlite3_step(g_pipelineCacheLoadStmt)) == SQLITE_ROW) {
-    const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(g_pipelineCacheLoadStmt, 0));
-    const auto configSize = sqlite3_column_bytes(g_pipelineCacheLoadStmt, 0);
-    const auto firstFrameUsed = static_cast<uint32_t>(sqlite3_column_int64(g_pipelineCacheLoadStmt, 1));
-    if (configSize != static_cast<int>(sizeof(PipelineConfig)) || (configSize != 0 && configBlob == nullptr)) {
-      continue;
-    }
-
-    PipelineConfig config;
-    std::memcpy(&config, configBlob, sizeof(config));
-    if (config.version != configVersion) {
-      continue;
-    }
-    if constexpr (std::is_same_v<PipelineConfig, gx::PipelineConfig>) {
-      // RL-NX: Old/incomplete cached texgens can name GX_MAX_TEXGENSRC (21). Live draws rebuild valid configs.
-      if (!gx::cached_pipeline_config_valid(config)) {
-        ++rejectedRows;
-        if (rejectedRows <= 8) Log.warn("Ignored unusable cached GX pipeline at first frame {}", firstFrameUsed);
-        continue;
-      }
-      // rows stored before normalization: the same shaders under the keys draws now use
-      gx::normalize_pipeline_config(config);
-      // ubershaders off (AuroraSetUberShaders(0) before initializing): the uber pipelines stored
-      // while they were on are not built either - each is derived again from the cached configs
-      // below once they are back on, so the rows are only skipped, not lost
-      if (gx::g_uberMode == gx::UberMode::Off && gx::is_uber_config(config)) {
-        continue;
-      }
-      // and each one's uber pipeline (its fixed-function state), built with the rest at startup
-      if (gx::g_uberMode != gx::UberMode::Off && !gx::is_uber_config(config)) {
-        remember_pipeline_config(type, gx::uber_pipeline_config(config), firstFrameUsed, false);
-      }
-    }
-
-    remember_pipeline_config(type, config, firstFrameUsed, false);
-    ++acceptedRows;
-  }
-
-  if (ret != SQLITE_DONE) {
-    Log.error("Failed to read pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    pipeline_cache_abort();
-  }
-
-  // RL-NX: Keep existing cache records intact; report how many optional warmup hints were rejected.
-  if (rejectedRows) Log.warn("Ignored {} unusable cached pipeline records; live draw compilation remains enabled", rejectedRows);
-  sqlite3_reset(g_pipelineCacheLoadStmt);
-  sqlite3_clear_bindings(g_pipelineCacheLoadStmt);
-  return acceptedRows;
-}
-
 static size_t load_pipeline_cache() {
-  if (!prepare_pipeline_cache_db()) {
-    return 0;
-  }
-  prune_old_pipeline_cache_versions();
-  if (g_pipelineCacheBroken) {
-    return 0;
-  }
-
-  size_t acceptedRows = 0;
-#ifdef AURORA_ENABLE_RMLUI
-  acceptedRows += load_pipeline_cache_entries<rmlui::PipelineConfig>(ShaderType::Rml, rmlui::RmlPipelineConfigVersion);
-#endif
-  acceptedRows +=
-      load_pipeline_cache_entries<clear::PipelineConfig>(ShaderType::Clear, clear::ClearPipelineConfigVersion);
-  acceptedRows += load_pipeline_cache_entries<gx::PipelineConfig>(ShaderType::GX, gx::GXPipelineConfigVersion);
-  return acceptedRows;
+  const size_t bundled = load_bundled_pipelines();
+  return bundled + load_local_pipelines();
 }
 
 static void start_pipeline_cache_writer() {
-  if (!prepare_pipeline_cache_db()) {
+  if (g_localFile == nullptr) {
     return;
   }
 
@@ -1253,7 +1013,6 @@ void rebuild_pipeline_cache() {
 }
 
 void initialize_pipeline_cache() {
-  g_pipelineCacheBroken = false;
   g_pipelineCacheWriterStop = false;
   g_pipelineThreadEnd = false;
   g_gpuCachePrunePending = false;
@@ -1271,13 +1030,14 @@ void initialize_pipeline_cache() {
 
   const size_t loadedCount = load_pipeline_cache();
   rebuild_pipeline_cache();
-  if (!g_pipelineCacheBroken && loadedCount > 0) {
+  if (loadedCount > 0) {
     g_gpuCachePrunePending = true;
   }
 
-  if (!g_pipelineCacheBroken) {
-    start_pipeline_cache_writer();
-  }
+  start_pipeline_cache_writer();
+#ifdef __SWITCH__
+  rlBootProgress(0.95f, "STARTING THE GAME"); // RL-NX (Stage174)
+#endif
 }
 
 void shutdown_pipeline_cache() {
@@ -1293,8 +1053,10 @@ void shutdown_pipeline_cache() {
   g_hasPipelineThread = false;
 
   stop_pipeline_cache_writer();
-  pipeline_cache_abort();
-  g_pipelineCacheBroken = false;
+  if (g_localFile != nullptr) { // RL-NX (Stage174)
+    std::fclose(g_localFile);
+    g_localFile = nullptr;
+  }
   g_pipelinesPerFrame = 0;
   g_gpuCachePrunePending = false;
   g_pipelines.clear();
@@ -1325,6 +1087,8 @@ void end_pipeline_frame() {
 }
 
 // RL-NX (Stage124/165): Shares 4 KB s_tlsPipeReady with resolve_pipeline_hashed() (L1D hit on Core 0).
+uint32_t pipeline_epoch() noexcept { return g_pipelineClearEpoch.load(std::memory_order_acquire); } // RL-NX (Stage175)
+
 bool pipeline_ready(PipelineRef ref) {
   const uint32_t ep = g_pipelineClearEpoch.load(std::memory_order_acquire);
   const size_t idx = (ref ^ (ref >> 13) ^ (ref >> 27)) & (kTlsPipeReadySize - 1);

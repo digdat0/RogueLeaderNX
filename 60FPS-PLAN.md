@@ -1,8 +1,126 @@
 # Sustained 60 FPS on stock Switch hardware
 
-Current build: Stage 167 (4938, v0.2.6). Last measured on hardware: `4929` and `4931`. [AGENTS.md](AGENTS.md) covers build inputs, rollback and release procedures.
+Newest: Stage 178 (4977, menu stick and shaders only; installed, not flown). **Next target, after 1.0.0 is released (user): Revenge on Yavin**, 40.7 FPS average, 23-30 at 13,000-19,000 draws (4976, `LOGS 12232026-193849`); Kothlis 56.2, Strike at the Core 55.6, all other missions 58.9-59.9. Stage 177 (4976, fixes only: flashing ground, two crashes; flown, both confirmed). Stage 176 (4974) was played through all levels on 2026-12-23 (`LOGS 12232026-180026`): about 58-60 FPS in most levels, 38-46 in Kothlis and 47-51 in Revenge on Yavin with the terrain fault present, so measure those two again. Stage 175 (4973), flown 2026-12-23 (`LOGS 12232026-143804`, Hoth 58.8 FPS average, 51.0 at 14k+ draws in heavier fights). Best comparison flight: Stage 174 (4964, `LOGS 12232026-112112`, 59.4 average, 56.7 at 14k+). Tables in AGENTS.md. Stage 176 (version 1.0.0) adds options and the wide default, no performance work. Older releases were removed from GitHub by the user. Last measured on hardware: `4973`. [AGENTS.md](AGENTS.md) covers build inputs, rollback and release procedures.
 
-## Stage 167 build 4938 (v0.2.6, not yet flown)
+**Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working.
+
+## Paused (user, 2026-12-23): what to do when performance work resumes
+
+Build `4973` is flown and installed: Hoth 58.8 FPS average, solid to 12k draws, 51.0 at 14k+ (table in AGENTS.md). Core 2 is now the first limit in the heaviest fights (about 20 ms per frame; the budget is 16.7), Core 1 second (18.5), Core 0 has room.
+
+1. Find out whether 14k+ got slower or the fights were just heavier: fly `4964` and `4973` in the same kind of scene.
+2. Take work off Core 2 (translator and render worker share it with sound): move render recording or part of the translation to Core 0, which now has about 2-4 ms free. This also shortens the `dr_cpread` waits.
+3. Fewer unmerged draws in big fights (up to 3,000 of 17,000), then retained models and materials (plan B in docs/ARCHITECTURE-60FPS.md).
+4. Mission 1, never measured properly in wide + HD. Single stops of 60-110 ms remain in Hoth (cause unknown, not regular any more).
+5. Checks left: Restart from the menu, emulator run of Hoth and Death Star with the new build (ask the user first), oracle gate for Stages 169-175, regression test for the packet head texture, position matrices at rows 9/11, profile into `switch/profiles/175/`.
+
+## Stage 175 (flown 2026-12-23)
+
+Build `4973`: about 1.5 ms less Core 0 and 2 ms less Core 2 per heavy Hoth frame expected from PC runs, the 30 s SD-write stop removed, terrain picture faults fixed (AGENTS.md). Next flight: compare with `4964` (59.4 FPS average, 56.7 at 14k+ draws), read `[pm-175]`. If 14k+ draws stay under 60: move work to Core 2, then retained models and materials (plan B in docs/ARCHITECTURE-60FPS.md).
+
+## Stage 174 (flown 2026-12-23)
+
+Heavy Hoth on `4962` (profile part 7, 19.6 ms per frame with the profiler on): the game thread lost about 2.3 ms to terrain rows it should not build (1.4) and to sleeping for them (0.9). Fixed, together with 2 MiB pages for program and game memory (gain unknown until a flight) and the slow start. Details: AGENTS.md, Stage 174. Next targets after the flight: mission 1 (Core 1 and Core 0 render recording), then retained models and materials (plan B in docs/ARCHITECTURE-60FPS.md).
+
+## Stage 173 architecture work (started 2026-12-22)
+
+Plan, numbers and expected savings: [docs/ARCHITECTURE-60FPS.md](docs/ARCHITECTURE-60FPS.md). Developed on the PC only (`switch/pctest`: the console's own code paths on Windows, never shipped); console numbers are estimates until a flight.
+
+## Stage 171 build 4955 flight (2026-12-22, `LOGS 12222026-214233`)
+
+Menu X-wing and HUD confirmed fixed by the user. Images steady at 315 MiB, 0 fallback binds in the mission. **Two crashes in Hoth (about 447 s and 380 s), both a GPU page fault, not memory.**
+
+- Fault addresses `0x60A4F0000` and `0x60A3DC000`. Minus the shared storage buffer (`0x50C4F0000`) = `0xFE000000` and `0xFDEEC000` = word index `0x3F800000` (float 1.0) and about `0x3F7BB000` (0.98). A shader used a float as a word index into `abuf`. The matrix pool (`pool_mtx`, Stages 148/156) is the main suspect; `fog_range_base` also indexes by word. The same kind of fault was seen with 4898 and 4900.
+- **Who wrote the float is not known.** Read and found sound: batch flush before every merge path, uniform layout keys, binding cache, shader cache invalidation after copies.
+- `Buffer::prepare_map` reuses staging memory after a 2 ms wait even if the GPU still reads it. A real hazard, but not supported as the cause: frame fence waits were at most 0.02 ms in both sessions.
+- Proposed fix: bound the index in the shader (needs a new shader bundle), log the bad draw, never reuse busy staging memory.
+
+Unprofiled, 1280x720 wide + HD: 8-10k draws 56.6 FPS, 10-12k 51.7 (C0/C1/C2 17.0/18.6/14.2 ms), 12k+ 46.4 (18.6/19.0/16.3). Same as 4949. The game thread's drains for a CP register read (`dr_cpread`) cost 1.05 ms a frame above 10k draws (4.28 with the profiler on), about 7.5 ms each time.
+
+## Stage 171 build 4955 (flown 2026-12-22)
+
+**Crash of 4949** (title screen, cycling resolutions, 115 s): `dkMemBlockCreate` had no room for another 32 MiB image block. Image heap 3 to 24 blocks between 37 and 73 s. Three holders, found with a list of live images:
+
+1. `s_genPinnedRefs` kept every new texture, so every video frame, until the bind generation changed.
+2. Passes with a custom draw fall back to WebGPU. Their bind groups went into the shared cache for 240-360 frames and own their textures. The wide menus have such passes (up to about 50 fallback binds a frame).
+3. The menu seam blend (wide modes only) took a full-screen copy each time, about 20 a frame in two pools, never released: 157 MiB at 1280x720.
+
+Ryujinx, 1280x720 wide, HD on, intro to SELECT GAME: 111 MiB of images alive with 4954, 256-372 MiB with the first two or fewer fixed. Also: if a 32 MiB block does not fit, a smaller one is used and the texture cache is emptied. `test_stage171.py` covers the pin rule, the block sizes and the three regressions.
+
+**Wide fixes.** The fast draw paths skipped the call that ends Aurora's 2D mode, so after the reticle the HUD frames stayed stretched (hardware check needed). They also skipped the matrix copy that the X-wing mirroring reads.
+
+**Not explained by a measurement:** none of this is expected to change mission FPS.
+
+**Next targets for 1280x720 wide + HD:** Hoth at 10k+ draws, where Core 1 (18-20 ms) and Core 0 (17-20 ms) both exceed 16.7 ms; then GPU peaks (18.7 ms at 2,600+ Aurora draws).
+
+## Stage 170 build 4949 (flown 2026-12-22, `LOGS 12222026-152725`)
+
+| Hoth, HD on, stock handheld | FPS | Seconds under 50 | Core 0 / 1 / 2 ms |
+|---|---|---|---|
+| 1280x720 wide, 4k-8k draws | 59.0 | 2 of 99 | |
+| 1280x720 wide, 8k-10k | 55.5 | 5 of 94 | 14.5 / 17.3 / 12.8 |
+| 1280x720 wide, 10k-12k | 51.9 | 32 of 90 | 16.8 / 18.0 / 14.4 |
+| 1280x720 wide, 12k+ | 44.8 | 66 of 74 | 19.6 / 20.3 / 17.0 |
+| 960x720, 8k-10k | 57.6 | 1 of 37 | 13.8 / 16.4 / 13.3 |
+| 960x720, 10k-12k | 55.8 | 0 of 19 | 15.6 / 17.6 / 14.9 |
+
+GPU span at 1280x720: mean 12.2, highest 15.7 ms at 1,800-2,600 Aurora draws; mean 14.3, highest 18.7 ms at 2,600+ (960x720: 11.9 and 12.7). Fence waits about 0, so the CPU is the limit. One crash (above). The notes below were written before the flight.
+
+
+- **Video memory (fix not proven).** Each new video frame went into the 128 MiB content cache (`s_contentCache`) as if it were a normal texture. In Ryujinx with the old caching (probe 4944) the title movie took the image heap from 4 to 9 blocks of 32 MiB in about 10 s. That explains part of the hardware growth, not all of it. Now a texture whose contents just changed goes into its own 24 MiB cache and leaves after 4 idle frames. `R2_VIDEO_CACHE=0` gives the old caching. The A/B on 4948 did not run: the PC was compiling another project.
+- **Every flight now logs who holds texture memory**, every 1,800 frames: `texture memory MiB: content, video, copies, objects, HD`. Read it with `heap never used` and the image heap line after a long briefing and a second mission load.
+- **HUD textures:** the three pack files whose size is not a multiple of 4 (listed under Stage 169) are accepted on the Switch. Not seen on screen yet.
+- **RESOLUTION row:** options in AGENTS.md. Expected cost, not measured: 1280x720 has 1.33 times the pixels of 960x720 (about 19.8 ms if the 14.9 ms worst GPU sample scaled fully, against 16.7), and the wider view adds CPU work, which already limits Hoth.
+- **Flight wanted:** a long briefing video, a second mission load, Hoth at 960x720 and at 1280x720 wide.
+
+## Stage 169 build 4945 (flown 2026-12-22)
+
+Changes: (1) the FASTMEM fault path returns to the game in user mode through x18, with no system call once the thread's registers are loaded (`-ffixed-x18` on game, runtime and rl_entry; proof: `switch/tools/check_x18_169.py`, simulation: `test_fault168.py`). (2) HD texture cache: budget 192 MiB, hard cap 288 MiB, textures in use are never unloaded (`test_hdcache169.py`). (3) Render size 960x720 (`R2_RENDER_HEIGHT=480` in settings.cfg gives 640x480 back). (4) PERF LOG alone samples whole GPU passes, one frame in 120.
+
+**Hardware (`LOGS 12222026-124820`, stock handheld, HD on, profiler off, 821 s):** Death Star, all of Hoth, start of mission 1. No crash; 16,146 faults, no `VECTOR LOST`.
+
+| Matched seconds, 4942 to 4945 | Frame ms | Core 0 | Core 1 | Core 2 | record |
+|---|---|---|---|---|---|
+| Hoth, all | +0.21 (+0.12..+0.29) | +0.07 | +0.51 (+0.23..+0.82) | +0.25 | +0.69 |
+| Hoth, 10k+ draws | +0.52 (+0.16..+0.89) | +0.19 | +0.46 (-0.21..+1.17) | +0.50 | +1.46 |
+| Death Star | -0.02 (-0.08..+0.03) | -0.07 | +0.23 | +0.27 | +0.14 |
+
+- **FPS:** Death Star 59.77. Hoth 57.74, 5.2% of seconds under 50. Hoth at 12k+ draws 48.70 (18 s) against 51.02 on 4942 HD.
+- **The GPU fits at 960x720.** Span from first pass to present in action: mean 10.5 ms at 1,800-2,600 Aurora draws, 11.6 ms at 2,600+, highest of 220 samples 14.9 ms; frame fence wait 0.00 ms. The slow seconds are CPU time (Core 0 and Core 1 about 19 ms at 12k+ draws).
+- **The CPU cost of about 0.2-0.5 ms in Hoth is not explained.** Candidates: the GPU taking more memory bandwidth from the CPU, or the lost register. One flight of the same NRO with `R2_RENDER_HEIGHT=480` separates them.
+- **Memory nearly ran out.** `heap never used` fell to 33 MiB after the first briefing and 1 MiB at the last level load (4942: 399 MiB). Free memory inside the heap was still 314 MiB, but image blocks need 32 MiB in one piece. The jumps coincide with full-screen video: 1,260 MiB of video textures uploaded in 23 s, image heap up to 598 MiB at the end. An earlier version of this note blamed `ObjectCacheIdleFrames`; that was wrong. See Stage 170.
+- **HD cache:** reached the 192 MiB budget (Death Star, then Hoth), 19 textures unloaded, 0 refused. Switching HD off and on frees and reloads it.
+- **Pack:** three DXT files are not a multiple of 4 pixels, so Aurora refuses them and the original shows: HUD `tex1_36x36_af379e2763e1423a_6` (90x90), `tex1_42x42_e89c7614c3220a6f_1` (105x105), `tex1_369x369_c0b2e0c653499479_0` (738x738).
+
+## Stage 168 build 4942 (flown 2026-12-22)
+
+**Hardware (`LOGS 12222026-112121`, profiler and GPU timing off, stock handheld):** Death Star, Death Star HD, Hoth, Hoth HD in one 789 s session. No crash. Action seconds, matched by 750 GX x 250 Aurora draws, 95% bootstrap range of one-second samples (live routes, so the ranges are optimistic):
+
+| Change | Frame ms | Core 0 | Core 1 | gx_bridge | render |
+|---|---|---|---|---|---|
+| Hoth 4938 to 4942, all | +0.05 (-0.05..+0.16) | -0.15 (-0.25..-0.04) | +0.29 (-0.07..+0.65) | +0.29 (+0.19..+0.38) | -0.20 (-0.25..-0.16) |
+| Hoth 4938 to 4942 (both runs), 10k+ draws | +0.04 (-0.22..+0.36) | -0.34 (-0.49..-0.16) | +0.38 (-0.30..+1.11) | +0.34 (+0.23..+0.47) | -0.29 (-0.35..-0.23) |
+| Hoth regular to HD | -0.01 (-0.13..+0.11) | -0.07 | +0.06 | -0.03 | +0.02 |
+| Death Star regular to HD | +0.03 (-0.06..+0.11) | +0.03 | -0.14 | 0.00 | +0.03 |
+
+- **Stage 168 speed: no measurable frame gain.** Core 0 fell about as much as expected at the low end. The bridge took on about the same amount (Core 2). The Core 1 prefetches show no gain. Whole Hoth flights: 57.97 FPS regular, 57.76 HD, 58.58 on 4938 (lighter mix of scenes). 12k+ draws: 51.76, 51.02 and 50.83.
+- **HD textures cost no measurable FPS.** `mods/hd` registers 1,175 textures; Hoth HD ended with 398 loads, 233 MiB. The dk image heap rose from about 170 to 280-309 MB. Turning HD on in the menu stalls for about 0.5 s in total. The replacement cache limit is 4 GiB (`kReplacementCacheBudgetBytes`), so in practice nothing is evicted; a long HD session through many missions is untested.
+- **The picture is rendered at 640x480** (`Using framebuffer size 640x480 scale 1`) and resampled to 1280x720, which limits what HD textures can show. Aurora has `set_frame_buffer_scale`; the Switch build never calls it. GPU spans at 640x480 without HD averaged 8.8 ms at 2,600+ draws (Stage 134). Frame fence waits are 0.00-0.08 ms. 960x720 has 2.25 times the pixels: measure the GPU before promising it.
+- **Crash evidence: `VECTOR LOST` fired once in 21,764 faults** (36.7 s, `f_7FC23A9C`, a one-byte store). q0-q7, q16 and q17 differed after the return into the trampoline. The saved q0/q1 hold the function's own guest r18-r21 in both byte orders, so the saved copy was right and the repair kept it. The values seen instead look like another thread's. Only caller-saved registers differed, and the crash register s2 is one of them. Likely cause, not proven: `svcReturnFromException` is an SVC, and a thread switch inside an SVC does not keep caller-saved vector registers.
+- **Remaining hole:** the last return to the game is the same SVC and cannot be checked, so a similar loss there (order of 1 in 20,000 faults) would go unseen. The two reads at the known crash site no longer fault. Fix candidate: reserve x18 (`-ffixed-x18`) in all code that can fault, and leave the trampoline in user mode with `br x18`, without a second exception.
+
+- **Crash fix (`lr=80019280`, level start):** the two macro reads in `f_80017CC0` that fault just before the crash (`80017F94`, `80017FA0`) are now checked reads and cannot fault. The fault path saves q0-q31 inside the exception, compares them on both sides of the slow handler, restores a lost value and logs `VECTOR LOST`. What overwrote the register is still not proven; a loss after the last return would not be seen.
+- **Core 0, z-freeze reference:** the bridge marks a draw or grid whose reference triangle a later triangle draw replaces before a BP 0 write with bit 19. Core 0 skips the copy. Ryujinx attract demo, console settings: 1,110,419 of 1,434,238 skipped (77%).
+- **Core 0, NBT:** the raw bytes are kept and converted only for a shader that reads them (0 of 254,396 in the demo).
+- **Core 1:** prefetches for the next live object and its handle tables, the object behind a handle, the next bone and the next terrain tile. The tile sort moves 8-byte keys instead of 32-byte records.
+- **Flags:** Aurora and the deko backend at `-O3 -fno-semantic-interposition`. Safe while no function there is defined twice: `switch/tools/check_duplicates168.py`.
+- **New counter `[pm-168]`:** in the demo 50% of BP writes, 60% of XF registers and 72% of CP writes reach Core 0 without changing anything. Candidate for the next stage: drop them on the bridge, keeping BP masks, BP 0x66 and invalidation side effects.
+- **Not done:** the stalls inside the generated main loop `7FC0099C` and the other generated functions; they need recompiler support.
+- **Checks:** host tests 145, 167, 168, tiles168, fault168, collision167 and perf report pass. Ryujinx oracle 4940 with console settings: 390 comparisons of the hot natives, 0 mismatches (against the interpreter and against the translated originals, hot natives enabled=1); sweep 300 passed, 0 failed, 21 skipped; scripted mission flight 55 passed, 5 mismatches, all in 7FCA8114 (Stage 165, unchanged in Stage 168): r3 agrees, only volatile registers and one 64 KiB chunk that holds the stack differ, consistent with its early miss exit skipping scratch writes, and test_collision167 passes (3,000,000 calls, 0 differ, 0 stray bytes). Never reached in Ryujinx: 7FCB34EC, 7FC836DC, 7FCBED90, 7FCC068C; [pm-156] stayed 0, so the terrain tile change is covered by test_tiles168 and the hardware flight only. Host tests 138, 139 (bridge, grid, tile), 140, 142, 143, 144 and 146 fail, and fail the same way on commit `28fa098`. The fault path itself is covered by the host simulation only.
+- **Expected, not measured:** Core 0 0.3-0.6 ms, Core 1 up to 0.4-0.8 ms less what 4938 already took. 60 FPS at 12k+ draws is not expected from this build.
+- **Test:** one normal Hoth session, profiler off, PERF LOG on. Compare with `4938` (`LOGS 12222026-084642`) by draw band; read `[pm-168]` and search for `VECTOR LOST`.
+
+## Stage 167 build 4938 (v0.2.6, flown 2026-12-22)
 
 - **Removed from Stage 166:** the 25 us Core 2 worker spin (about 0.9 ms/frame on Core 2) and the Core 2 reverb split (+0.166 ms on Core 2 for -0.024 ms on Core 1).
 - **Game thread:** prefetches in the model, submesh and live-object walks; array base and stride sent as one append; the interpreter reads its two mode flags once per run. Terrain tiles are offloaded only from 24,576 bytes and shadow rows only from 1,024 output bytes, with Core 1 keeping 60%.
@@ -11,8 +129,18 @@ Current build: Stage 167 (4938, v0.2.6). Last measured on hardware: `4929` and `
 - **Build trap:** `RL_NX_THINLTO=1` was missing from the generated build command, so a build could silently lose ThinLTO (game code 9.7 to 7.9 MB, NRO 26.6 to 24.8 MB). `switch/build.sh` now passes it on. Ninja does not rebuild when it changes: delete the game objects and check that `build-switch/libgame_thinlto.o` is new.
 - **Not done:** a native version of the interpreted routine at `806AE784`. These are separate PowerPC programs, one per animation clip.
 - **Checks:** Host tests 145, 167, collision167 and perf report pass. Ryujinx oracle (4934, 4939): sweep 299 passed, 1 failed (`8000538C`, CA flag, known before), 22 skipped; the fault run is caught every time. The natives of Stages 160-166 that the attract demo reaches: 125 comparisons with the translated original match and 3 differ, all `7FCAC880`, since fixed (the interpreter as reference gave 97 and 22). In a scripted Death Star flight the fixed `7FCAC880` matches the interpreter 8 of 8; against the translated original 3 of 8 differ, only in the rounding of f2, a dead scratch register. Box collision `7FCA8114` differed there 7 of 7, only in r4, f1, f2 and the LR save word, all dead on return in its eight callers; `test_collision167.py` compares it with the original on 3,000,000 random calls, 1,302,132 of them hits: 0 differences. NOT verified by the oracle, because no emulator run reaches them: terrain height `7FCB34EC`, billboard `7FC836DC`, terrain and shadow `7FCBED90` and `7FCC068C`; inflate `7FD5D6B0` is skipped (it needs the pager). Probe build 4937 ran 240 s in Ryujinx without a fatal line. The oracle-only probe changes made after 4938 compile to nothing in release builds. Two emulator runs ended in the disc error screen; both times another compile had starved the emulator to 0.5-7 FPS and the game's 10 s disc timeout ran out. Four runs on a quiet PC, up to 688 s, did not.
-- **Expectation:** unmeasured. The savings are well below the 4 ms of time these functions take in total.
-- **Next flight:** profiler off, PERF LOG on, Hoth and Death Star, 30 minutes or longer if possible. No session since the 161c FIFO crash fixes ran past 669 s. Compare with the unprofiled `4929` log (`LOGS 12212026-181730`).
+- **Hardware (`LOGS 12222026-084642`, profiler off):** two sessions. The first crashed at 138.6 s on a Hoth start (below); the second ran 662 s through Hoth and mission 1 with 0 audio drops and no errors. Hoth, compared with unprofiled `4929` (`LOGS 12212026-181730`) by GX draws:
+
+| Draws | FPS 4929 | FPS 4938 | Core 0 ms | Core 1 ms | Core 2 ms |
+|---|---|---|---|---|---|
+| under 8k | 59.00 | 59.71 | 11.2 to 9.6 | 15.2 to 12.9 | 10.1 to 8.9 |
+| 8k-10k | 56.53 | 58.93 | 14.7 to 13.5 | 17.3 to 15.5 | 12.2 to 11.8 |
+| 10k-12k | 50.99 | 56.59 | 16.4 to 15.4 | 19.0 to 17.0 | 14.2 to 13.5 |
+| 12k+ | 44.90 | 50.26 | 19.8 to 18.1 | 21.4 to 18.2 | 17.6 to 16.1 |
+
+  Whole Hoth session: 55.1 to 58.5 FPS average, seconds under 50 FPS 19% to 4%. The flights are not identical, so the rows by draw count are the fair comparison. Mission 1 averages 59.7 FPS.
+- **Open crash, level start (also in `4723`, `LOGS 12072026-1243`; not new in 4938):** `indirect call to 00000000 ... lr=80019280`, about half a second after `shared data loaded`. The MusyX macro interpreter `80017CC0` reads its jump table (`800625B8`, guest r18) at ELF `0x1af658`; the address used was `1C82DEC3`. The table base is held in host register s2 and was garbage: the address is not a multiple of 4, which no command value can cause. Saved r4/r5 show no safepoint ran in the loop. The macro command read just before it (guest `80017F94`, ELF `0x1af5fc`) reads paged memory and faults regularly (26 and 37 times in these two sessions), so s2 has to survive a fault round trip there. **What overwrites it is not proven:** `rl_fm_tramp` saves and restores q0-q31, and the current Mesosphere source keeps them too. Proposed: put the interpreter's macro reads in `config/GSWE64/fmchecked.txt` so they no longer fault, and check q0-q31 across the fault path so another case is logged.
+- **Next flight:** profiler off, PERF LOG on, several level starts (the crash above), Hoth and Death Star. No session since the 161c FIFO crash fixes ran past 669 s.
 
 ## Stages 160-166 (builds 4913-4931)
 

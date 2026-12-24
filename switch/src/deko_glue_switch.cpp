@@ -20,7 +20,11 @@ int sfa_log_extra_on = 0;
 // gpu_timing.cpp: the GPU timing sampler. RL-NX: switched by the - menu's GPU TIMING row (perfmon_switch.cpp);
 // it was hard-wired off.
 int rlnxGpuTimingEnabled(void);
-int sfaProfEnabled(void) { return rlnxGpuTimingEnabled(); }
+// RL-NX (Stage169): PERF LOG alone also samples whole passes, one frame in 120. The per-draw probe frames, which slow
+// the game, still need GPU TIMING (sfaProfDraws).
+int rlPmEnabled(void);
+int sfaProfEnabled(void) { return rlnxGpuTimingEnabled() || rlPmEnabled(); }
+int sfaProfDraws(void) { return rlnxGpuTimingEnabled(); }
 
 // host/deko_host_switch.cpp and perf_switch.cpp: one formatted line into the buffered log.
 void pc_log_line(const char* fmt, ...) {

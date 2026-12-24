@@ -98,6 +98,10 @@ target_compile_definitions(aurora_core PUBLIC AURORA_GFX_DEKO3D=1)
 target_include_directories(aurora_core PRIVATE "${_dk}")
 target_include_directories(aurora_gx PRIVATE "${_dk}")
 target_link_libraries(aurora_core PUBLIC melee_deko)
+# RL-NX (Stage168): the backend was the last hot library at -O2; the flag as in Graphics.cmake.
+target_compile_options(melee_deko PRIVATE -O3 -fno-semantic-interposition)
+# RL-NX (Stage173): GCC, or Clang with the exact profile when RL_NX_INSTR_PGO is set
+set_target_properties(melee_deko PROPERTIES CXX_COMPILER_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/clang-aurora-cxx.sh")
 
 # Dawn's component archives (Tint's GLSL writer and reader among them) and deko3d, for the link group
 # in switch/CMakeLists.txt. The monolithic archive is the imported dawn::webgpu_dawn.

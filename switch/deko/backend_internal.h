@@ -211,10 +211,10 @@ struct Buffer {
       // RL-NX (Stage152): Frame-serial bounded wait (never block on current unsubmitted frame R.frame + 1).
       const uint64_t f = oldest->usedFrame.load(std::memory_order_acquire);
       if (f != 0 && !oldest->ready()) {
-        const bool waited = (f <= R.frame) && frame_wait(f, 2000000ull);
+        const bool waited = (f <= R.frame) && frame_wait(f, 250000000ull); // RL-NX (Stage172): was 2 ms, then written while the GPU read it
         if (!waited) {
           static std::atomic<unsigned> s_reuse {0};
-          if (++s_reuse == 1 || s_reuse % 240 == 0)
+          if (++s_reuse <= 20 || s_reuse % 240 == 0) // RL-NX (Stage172): the first 20, not only the first
             dklog("staging: reusing a generation whose frame %llu has not completed (%u times); the GPU is "
                   "not keeping up with this buffer's writes", (unsigned long long)f, s_reuse.load());
         }
@@ -328,7 +328,7 @@ struct State {
   Pipeline *fastPipeline = nullptr;
   std::array<Group *, 4> fastGroups{};
   Buffer *fastIndex = nullptr;
-  const direct::DirectTexSet *fastTexSets = nullptr;
+  const std::unique_ptr<direct::DirectTexSet[]> *fastTexSets = nullptr;
   ResolvedTexSet *fastResolvedTexSets = nullptr;
   uint32_t fastTexSetCount = 0;
   uint32_t fastTexSetId = 0;

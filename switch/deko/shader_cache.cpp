@@ -50,6 +50,7 @@ bool read_whole(const char* path, std::vector<uint8_t>* out) {
 }  // namespace
 
 // Loads the shipped shader seed into code memory at startup (see the top of the file).
+extern "C" void rlBootProgress(float fraction, const char* detail);  // RL-NX (Stage174): device.cpp
 void shader_cache_init(uint32_t gxConfigVersion) {
     const uint64_t t0 = now_ns();
     std::vector<uint8_t> data;
@@ -91,7 +92,10 @@ void shader_cache_init(uint32_t gxConfigVersion) {
     }
     size_t loaded = 0, refused = 0;
     const uint32_t codeBefore = code_used();
+    size_t seen = 0;
     for (const DkshShaderRecord& r : file.shaders) {
+        if ((++seen & 255) == 0)  // RL-NX (Stage174)
+            rlBootProgress(0.66f + 0.10f * float(seen) / float(file.shaders.size()), "LOADING SHADERS");
         if (r.dksh.empty()) continue;
         ShaderEntry* e = shader_entry(r.stage, r.glslHash);
         if (e->state.load() != ShaderState::Ready &&

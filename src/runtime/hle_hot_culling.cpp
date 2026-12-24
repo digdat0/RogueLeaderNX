@@ -8,11 +8,13 @@
 #include "runtime.h"
 #include "native_span.h"
 #include "hw/gx_fifo.h"
+#include "../../extern/aurora/lib/gx/tile_packet.hpp" // RL-NX (Stage173)
 #include <array>
 #include <atomic>
 #include <cmath> // RL-NX: Stage 43 finite guards and absolute projections.
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PCTEST)
 #include <arm_neon.h>
+#include "terrain_vertex.h" // RL-NX (Stage173)
 #endif
 namespace rt {
 extern std::atomic<bool> g_hotMaster;
@@ -25,7 +27,7 @@ std::atomic<bool> groupOn{true};
 // RL-NX (Stage110): NEON 4-wide big-endian exponent mask check (48 floats in 12 vector ops vs 48 scalar branches).
 inline bool finiteWords(const u8* p,unsigned count) {
     unsigned i=0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     const uint32x4_t expMask = vdupq_n_u32(0x7F800000u);
     uint32x4_t bad = vdupq_n_u32(0u);
     for(; i + 4 <= count; i += 4) {
@@ -156,7 +158,7 @@ bool objectCull(Ctx& c) {
     }
     std::array<std::array<float,3>,5> vectors;
     constexpr unsigned offsets[]={0,16,28,40,52};
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     // RL-NX (Stage130): Transform sphere center (i=0) first; only transform OBB center+axes (i=1..4) if sphere is accepted (non-oracle).
     // Stage137: transpose three big-endian model rows in registers. Retain
     // original paired-single arithmetic and all exceptional-input fallbacks.
@@ -217,7 +219,7 @@ bool objectCull(Ctx& c) {
         for(unsigned i=14;i<=18;++i) c.ps1[i]=s2d(d2s(c.ps1[i]));
         // RL-NX (Stage134): Load the 4 frustum planes once (NEON byte-swap on AArch64) and reuse for sphere + OBB tests.
         alignas(16) float pl[4][4];
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
         for(unsigned i=0;i<4;++i) {
             const uint8x16_t raw = vld1q_u8(view + 32 + 16*i);
             vst1q_f32(pl[i], vreinterpretq_f32_u8(vrev32q_u8(raw)));
@@ -233,7 +235,7 @@ bool objectCull(Ctx& c) {
         bool sphereAccepted=!(sz<nearZ);
         if(sphereAccepted) {
             bool outside[4];
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
             if(s136::on(s136::Stage138)) {
                 // Preserve the two additions and separate multiplications (-ffp-contract=off).
                 const auto planes=vld4q_f32(&pl[0][0]);
@@ -265,7 +267,7 @@ bool objectCull(Ctx& c) {
             bool boxAccepted=!(bz<nearZ);
             unsigned planeIndex=0;
             if(boxAccepted) {
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
                 // RL-NX (Stage163): NEON 4-plane OBB test in parallel (preserves exact planeIndex/ps1 on reject).
                 const auto planes = vld4q_f32(&pl[0][0]);
                 const auto pa = planes.val[0], pb = planes.val[1], pc = planes.val[2], pd = planes.val[3];
@@ -469,7 +471,7 @@ void hle_MemmoveHot(Ctx& c) {
 }
 
 // 0x7FCC20A4: 8x18 triangle-strip grid index emitter (304 wrP -> single 1,176-byte gxNativeFifoAppend).
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
 extern "C" bool rlnxNativeCore2(void(*workerRun)(void*), void* workerCtx, void(*callerRun)(void*), void* callerCtx); // RL-NX (Stage160)
 template<unsigned Rows, unsigned Pairs, bool Advance=true>
 static inline void writeGrid140Raw(u8* out, u32 first, u32 step) noexcept { // RL-NX (Stage160)
@@ -523,7 +525,7 @@ void hle_GridStrip8x18Hot(Ctx& c) {
     oracleProbe(0x7FCC20A4u, c);
 #endif
     if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
         if (!g_oracleIo && s136::on(s136::Stage138)) return gridPacket138<8,9>(c);
 #endif
         u32 r3 = (c.r[3] << 16) | (c.r[3] & 0xFFFFu);
@@ -713,7 +715,7 @@ void hle_MatrixCachePushHot(Ctx& c) {
             // RL-NX (Stage164): Load f7 in BE directly (eliminates double bswap) and use direct double cast.
             u32 f7be;
             std::memcpy(&f7be, arenaPtr(0x8009AAC0u), 4);
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
             const uint8x16_t raw0 = vld1q_u8(lc + 0);
             const uint8x16_t raw1 = vld1q_u8(lc + 16);
             const uint8x16_t raw2 = vld1q_u8(lc + 32);
@@ -951,7 +953,7 @@ void hle_GridStrip4x10Hot(Ctx& c) {
     oracleProbe(0x7FCC21B4u, c);
 #endif
     if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
         if (!g_oracleIo && s136::on(s136::Stage138)) return gridPacket138<4,5>(c);
 #endif
         emitGridStripHot<4, 5, true>(c);
@@ -965,7 +967,7 @@ void hle_GridStrip2x6Hot(Ctx& c) {
     oracleProbe(0x7FCC2264u, c);
 #endif
     if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
         if (!g_oracleIo && s136::on(s136::Stage138)) return gridPacket138<2,3>(c);
 #endif
         emitGridStripHot<2, 3, true>(c);
@@ -979,7 +981,7 @@ void hle_GridStrip1x4Hot(Ctx& c) {
     oracleProbe(0x7FCC22E4u, c);
 #endif
     if (gxNativeFifoReady() && !RT_WATCHING()) [[likely]] {
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST))
         if (!g_oracleIo && s136::on(s136::Stage138)) return gridPacket138<1,2,false>(c);
 #endif
         emitGridStripHot<1, 2, false>(c);
@@ -989,14 +991,10 @@ void hle_GridStrip1x4Hot(Ctx& c) {
 }
 
 // RL-NX (Stage113): Shared quantize/emit helpers for QPS terrain strip emitters 0x7FCC3494 and 0x7FCC37DC.
-static inline void st16beLeaf(u8* p, u16 v) {
-    const u16 be = __builtin_bswap16(v);
-    memcpy(p, &be, 2);
-}
 // RL-NX (Stage139/154): fast 7FCC068C path for plain tiles. Hoist chain-invariant
 // spans (stack, data, callback, constants, cache, width, matrix) once per 32-tile
 // chain, defer the 68B stack mirror to tile 0 only, and write directly into halted MEM1.
-#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST)) && !defined(RL_NX_ORACLE)
 struct TileEnv154 {
     static constexpr u32 state=0x7FDF5E60, table=0x7FDCB5A8;
     u32 sp=0;
@@ -1156,6 +1154,10 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
             u16 x, y, first, step, material;
         };
         PendingTile156 batch[64];
+        // RL-NX (Stage168): the sort moves one 8-byte key instead of the 32-byte record (0.06 ms/frame of stalls in 4931).
+        // Key: matBucket (17 bits) | y (16) | x (16) | list position (6), so equal tiles now keep their list order.
+        u64 keys[64];
+        u8 order[64];
         unsigned count = 0;
         u32 curNode = c.r[18];
         auto read=[&](u32 a,u32 n) -> const u8* {
@@ -1175,8 +1177,10 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
             if (!next || next==curNode) break;
             auto* tile=read(next,12);
             if (!tile || nativeOverlap(e.cache,4,tile,12)) break;
+            __builtin_prefetch(memBase()+tileArrBase+12*half(tile+2),0,3); // RL-NX (Stage168): the tile after this one
             const u32 x=half(tile+4), y=half(tile+6);
             if ((x|y)&0x8000) break;
+            __builtin_prefetch(memBase()+e.texBase+4*(x+y*e.width),0,3); // RL-NX (Stage168): read after the mask test
             auto* mask=read(e.maskBase+4*((x>>5)+y*e.maskStride),4);
             if (!mask || (ld32be(mask)&(1u<<(x&31)))) break;
             const u32 entry=TileEnv154::table+4*tile[0];
@@ -1194,23 +1198,30 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
             batch[count++] = {(matBucket << 32) | (u64(y) << 16) | u64(x),
                               target, entry, bp,
                               u16(x), u16(y), u16(half(tile+8)), u16(half(tile+10)), u16(material)};
+            order[count - 1] = u8(count - 1);
             curNode = next;
         }
         if (count > 0) {
             const u32 tailNode = curNode;
             if (count > 1) {
+                static_assert(sizeof(keys) / sizeof(keys[0]) == 64); // the position needs 6 bits
+                for (unsigned i = 0; i < count; ++i) {
+                    const u64 k = batch[i].sortKey;
+                    keys[i] = (k << 6) | i; // k uses 49 bits
+                }
                 static constexpr unsigned gaps[3] = {17, 5, 1};
                 for (unsigned gap : gaps) {
                     for (unsigned i = gap; i < count; ++i) {
-                        const PendingTile156 key = batch[i];
+                        const u64 key = keys[i];
                         unsigned j = i;
-                        while (j >= gap && batch[j - gap].sortKey > key.sortKey) {
-                            batch[j] = batch[j - gap];
+                        while (j >= gap && keys[j - gap] > key) {
+                            keys[j] = keys[j - gap];
                             j -= gap;
                         }
-                        batch[j] = key;
+                        keys[j] = key;
                     }
                 }
+                for (unsigned i = 0; i < count; ++i) order[i] = u8(keys[i] & 63u);
             }
             // RL-NX (Stage160/162): Terrain Strip Direct Offload (Core 1 -> Core 2 via 0x2A preemptive worker).
             // Lower threshold to count >= 4 (byte-balanced split, direct gxCommitSpace zero-copy when halted).
@@ -1223,7 +1234,7 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
                 TileJob160 jobs[64];
                 u32 totalBytes = 0;
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto& t = batch[i];
+                    const auto& t = batch[order[i]];
                     const unsigned gridBytes = t.target==0x7FCC20A4 ? 8*(3+9*16) :
                                                t.target==0x7FCC21B4 ? 4*(3+5*16) :
                                                t.target==0x7FCC2264 ? 2*(3+3*16) : 3+2*16;
@@ -1331,7 +1342,7 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
             } else {
             u8 scratch[42+8*(3+9*16)];
             for (unsigned i = 0; i < count; ++i) {
-                const auto& t = batch[i];
+                const auto& t = batch[order[i]];
                 const unsigned gridBytes = t.target==0x7FCC20A4 ? 8*(3+9*16) :
                                            t.target==0x7FCC21B4 ? 4*(3+5*16) :
                                            t.target==0x7FCC2264 ? 2*(3+3*16) : 3+2*16;
@@ -1385,7 +1396,7 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
                 c.f[ri] = s2d(d2s(c.f[ri]));
                 c.ps1[ri] = s2d(d2s(c.ps1[ri]));
             }
-            const auto& lastT = batch[count - 1];
+            const auto& lastT = batch[order[count - 1]];
             c.ca = 0; c.cr[0] = 2; c.r[0] = TileEnv154::table;
             c.r[5] = lastT.entry; c.r[6] = TileEnv154::state + 0x374; c.r[12] = lastT.target;
             c.r[18] = tailNode;
@@ -1414,100 +1425,193 @@ static void continueTiles141(Ctx& c, const TileEnv154& e) {
         s136::note138(s136::ChainTiles);
     }
 }
+// RL-NX (Stage173): the whole material list as one tile packet (gx/tile_packet.hpp): the first tile the guest passed and the
+// chain after it. Replaces about 150 bytes of strips and matrix commands per tile with a 16-byte record. Guest-visible
+// results (stack, cache words, registers) are those of emitPlainTile154 + continueTiles141 for the same tiles.
+static bool tileList173(Ctx& c, const TileEnv154& e) {
+    namespace tp=rlnx::tiles;
+    if (c.lr!=0x7FCC0ED4 || c.r[27]!=0x7FDF5F20) return false;
+    auto read=[&](u32 a,u32 n) -> const u8* {
+        const auto* p=nativeSpan(a,n,false);
+        return p && !nativeOverlap(p,n,e.stack,168) && !nativeOverlap(p,n,e.cache,4) ? p : nullptr;
+    };
+    auto half=[](const u8* p){return (u32(p[0])<<8)|p[1];};
+    auto* base=read(c.r[27],4);
+    auto* flags=read(c.r[28]+4,2);
+    if (!base || !flags || (half(flags)&3)<2) return false;
+    const u32 tileArrBase=ld32be(base);
+    struct Pending { u32 target,entry,bp; u16 x,y,first,step,material; u8 kind; };
+    constexpr unsigned kMax=255; // groups fit in a byte
+    static Pending list[kMax];   // guest thread only
+    static u32 keys[kMax];       // material bucket << 8 | list position
+    // RL-NX (Stage175): when the list's material needed a new shader setup, 7FCC5688 has just loaded the first tile's texture,
+    // while the cache word still names the last tile's of the list before. So only the first tile's texture may go first (and
+    // unsent only if the cache names it too, as in the game's loop): the tiles of the cached one, put first and unsent, showed
+    // the first tile's texture: square patches of the wrong rock or snow.
+    const u32 cached=half(e.cache);
+    u32 curMat=~0u;
+    unsigned count=0;
+    bool sorted=true;
+    u32 node=c.r[3], tail=node;
+    while (count<kMax) {
+        auto* tile=read(node,12);
+        if (!tile) break;
+        const u32 x=half(tile+4), y=half(tile+6);
+        if ((x|y)&0x8000) break;
+        __builtin_prefetch(memBase()+tileArrBase+12*half(tile+2),0,3);
+        __builtin_prefetch(memBase()+e.texBase+4*(x+y*e.width),0,3);
+        auto* mask=read(e.maskBase+4*((x>>5)+y*e.maskStride),4);
+        if (!mask || (ld32be(mask)&(1u<<(x&31)))) break;
+        const u32 entry=TileEnv154::table+4*tile[0];
+        auto* fn=read(entry,4);
+        if (!fn) break;
+        const u32 target=ld32be(fn);
+        const int kind=target==0x7FCC22E4 ? 0 : target==0x7FCC2264 ? 1 : target==0x7FCC21B4 ? 2 : target==0x7FCC20A4 ? 3 : -1;
+        if (kind<0) break;
+        const u32 first=half(tile+8), step=half(tile+10);
+        if (first+(step+1u)*tp::side(kind)>0xFFFFu) break; // the guest's 16-bit sums would wrap
+        auto* tex=read(e.texBase+4*(x+y*e.width),4);
+        if (!tex) break;
+        const u32 material=half(tex);
+        if (!count) curMat=material;
+        auto* image=read(e.imageBase+32*material+12,4);
+        if (!image) break;
+        list[count]={target,entry,0x94000000u|(ld32be(image)&0xFFFFFFu),u16(x),u16(y),u16(first),u16(step),u16(material),u8(kind)};
+        const u32 key=((material==curMat ? 0u : 1u+material)<<8)|count;
+        if (count && key<keys[count-1]) sorted=false;
+        keys[count++]=key;
+        tail=node;
+        const u32 index=half(tile+2), next=tileArrBase+12*index;
+        if (g_irqPending || !index || !next || next==node) break;
+        node=next;
+    }
+    if (!count) return false;
+    if (!sorted) {
+        for (unsigned gap : {57u,23u,10u,4u,1u}) for (unsigned i=gap;i<count;++i) {
+            const u32 k=keys[i];
+            unsigned j=i;
+            for (;j>=gap && keys[j-gap]>k;j-=gap) keys[j]=keys[j-gap];
+            keys[j]=k;
+        }
+    }
+    unsigned groups=0;
+    for (unsigned i=0;i<count;++i) groups+=!i || (keys[i]>>8)!=(keys[i-1]>>8);
+    // nothing below can fail
+    static u8 scratch[tp::bytes(kMax,kMax)];
+    const u32 size=tp::bytes(groups,count);
+    bool haltedDirect=false;
+    u8* const out=gxCommitSpace(scratch,size,haltedDirect);
+    const tp::Header h{tp::kOpcode,u8(groups),u16(count),e.xfReg,d2s(e.one),d2s(e.zero)};
+    memcpy(out,&h,sizeof h);
+    u8* g=out+sizeof h;
+    u8* t=g+groups*sizeof(tp::Group);
+    const auto along=[&](u32 v){ return rsingle(rsingle(e.add+rsingle(e.mul*double(v*128u)))*e.scale); };
+    u32 lastY=~0u, tyBits=0, prevY=half(e.cache+2);
+    for (unsigned i=0;i<count;) {
+        const u32 bucket=keys[i]>>8;
+        tp::Group group{bucket || curMat!=cached ? list[keys[i]&255u].bp : 0u,0};
+        for (;i<count && (keys[i]>>8)==bucket;++i,++group.count,t+=sizeof(tp::Tile)) {
+            const auto& p=list[keys[i]&255u];
+            if (p.y!=lastY) { lastY=p.y; tyBits=d2s(along(p.y)); }
+            const tp::Tile rec{d2s(along(p.x)),tyBits,p.first,p.step,p.kind};
+            memcpy(t,&rec,sizeof rec);
+            if (i+1u<count) prevY=p.y;
+        }
+        memcpy(g,&group,sizeof group);
+        g+=sizeof group;
+    }
+    gxCommitFinish(out,scratch,size,haltedDirect);
+    const auto& last=list[keys[count-1]&255u];
+    st32be(e.stack,c.r[1]); st32be(e.stack+164,c.lr);
+    for (unsigned i=0;i<10;++i) st32be(e.stack+104+4*i,c.r[22+i]);
+    wr64S(memBase(),e.sp+144,dbits(c.f[30]));
+    wr64S(memBase(),e.sp+152,dbits(c.f[31]));
+    auto reg=[&](unsigned i,double v){c.f[i]=c.ps1[i]=v;};
+    const double tx=rsingle(e.add+rsingle(e.mul*double(u32(last.x)*128u)));
+    st32be(e.stack+0x48,0x43300000); st32be(e.stack+0x4C,(u32(last.x)*128u)^0x80000000u);
+    if (last.y!=prevY) {
+        st32be(e.stack+0x50,0x43300000); st32be(e.stack+0x54,(u32(last.y)*128u)^0x80000000u);
+        reg(0,along(last.y)); reg(1,rsingle(tx*e.scale)); reg(2,e.scale);
+        c.f[3]=bdbl(0x4330000080000000ull);
+        reg(4,e.mul); reg(5,e.add); reg(6,e.zero); reg(7,e.one);
+    } else {
+        reg(0,rsingle(tx*e.scale)); reg(1,tx); reg(2,e.mul); reg(3,e.add); reg(4,e.zero); reg(5,e.one);
+    }
+    for (unsigned i=5;i<=7;++i) { c.f[i]=s2d(d2s(c.f[i])); c.ps1[i]=s2d(d2s(c.ps1[i])); }
+    st16beLeaf(e.cache,last.material);
+    st16beLeaf(e.cache+2,last.y);
+    const u32 step=u32(last.step)*65537u;
+    c.r[3]=u32(last.first)*65537u+(last.kind ? tp::side(last.kind)*step : 0u);
+    c.r[4]=step; c.r[5]=last.entry; c.r[6]=TileEnv154::state+0x374; c.r[12]=last.target;
+    c.ca=0; c.cr[0]=2; c.r[0]=TileEnv154::table;
+    c.r[18]=tail;
+    s136::note138(s136::Tile,count);
+    s136::note138(s136::ChainTiles,count-1);
+    s136::note138(s136::Grid,count);
+    return true;
+}
 #endif
 
+#if defined(RL_NX_PCTEST)
+// RL-NX (Stage175): R2_TILE_CHECK=1 with R2_TILE_NATIVE=0: what each tile must be drawn with, compared by the bridge and Aurora
+// right after its strips (gx_bridge.cpp, BP 7F marker; command_processor.cpp debug kind 99).
+struct TileExpect175 { u32 image3, tx, ty, xy, first; };
+TileExpect175 g_tileExpect175[65536];
+static void tileCheck175(Ctx& c, u32 tileAddr, u32 flagsArg, u32 lvl) {
+    static u32 seq=0;
+    if ((flagsArg&3)<2) return;
+    auto half=[](const u8* p){return (u32(p[0])<<8)|p[1];};
+    const u8* tile=nativeSpan(tileAddr,12,false);
+    const u8* st=nativeSpan(TileEnv154::state+0xA8,0x40,false); // +A8 word table, +E4 texture objects
+    const u8* w=nativeSpan(lvl+0x34,2,false);
+    if (!tile || !st || !w) return;
+    const u32 x=half(tile+4), y=half(tile+6);
+    const u8* tex=nativeSpan(ld32be(st)+4*(x+y*half(w)),4,false);
+    if (!tex) return;
+    const u8* image=nativeSpan(ld32be(st+0x3C)+32*half(tex)+12,4,false);
+    const u8* k=nativeSpan(0x80099170,80,false);
+    if (!image || !k) return;
+    const double mul=s2d(ld32be(k+0x48)), add=s2d(ld32be(k+0x3C)), scale=s2d(ld32be(k+0x4C));
+    const auto along=[&](u32 v){ return d2s(rsingle(rsingle(add+rsingle(mul*double(v*128u)))*scale)); };
+    const u32 n=seq++&0xFFFF;
+    g_tileExpect175[n]={ld32be(image)&0xFFFFFFu,along(x),along(y),x|(y<<16),u32(c.r[3])};
+    u8 m[5]={0x61,0x7F,0x17,u8(n>>8),u8(n)};
+    gxNativeFifoAppend(m,5);
+}
+#endif
 void hle_TerrainTile139(Ctx& c) {
-#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RL_NX_ORACLE)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PCTEST)) && !defined(RL_NX_ORACLE)
     if (s136::on(s136::Stage138)) {
         const bool caller=c.r[3]==c.r[18] && c.r[5]==c.r[30] && c.r[6]==c.r[1]+24;
         const auto start145=s145::start<s145::Tiles>();
         TileEnv154 env;
-        if (initTileEnv154(c,env) && emitPlainTile154(c,env,true)) {
+#if defined(RL_NX_PCTEST)
+        static const bool original=[]{ const char* v=getenv("R2_TILE_NATIVE"); return v && *v=='0'; }(); // RL-NX (Stage175): the game's own tile code
+        const bool ready=!original && initTileEnv154(c,env);
+#else
+        const bool ready=initTileEnv154(c,env);
+#endif
+        if (ready && caller && env.textured && gxTilePacketsOk() && tileList173(c,env)) { // RL-NX (Stage173)
+            s145::finish(start145,s145::Tiles,s145::TileTicks);
+            return;
+        }
+        if (ready && emitPlainTile154(c,env,true)) {
             if (caller) continueTiles141(c,env);
             s145::finish(start145,s145::Tiles,s145::TileTicks);
             return;
         }
     }
 #endif
-    f_7FCC068C_orig(c);
-}
-
-static inline u16 qS16Leaf(float v, float scale) {
-    float f = v * scale;
-    if (!(f >= -32768.0f)) f = -32768.0f;
-    if (f > 32767.0f) f = 32767.0f;
-    return u16(s16(s32(f)));
-}
-static inline u8 qU8Leaf(float v, float scale) {
-    float f = v * scale;
-    if (!(f >= 0.0f)) f = 0.0f;
-    if (f > 255.0f) f = 255.0f;
-    return u8(s32(f));
-}
-static inline u8 qS8Leaf(float v, float scale) {
-    float f = v * scale;
-    if (!(f >= -128.0f)) f = -128.0f;
-    if (f > 127.0f) f = 127.0f;
-    return u8(s8(s32(f)));
-}
-static inline u8* emitTerrainVertRaw(u8* out, u32 x, u32 z, const u8* v4, const u8* c1, u8 blend) {
-    st16beLeaf(out + 0, u16(x));
-    st16beLeaf(out + 2, u16(s16(s32(s8(v4[0])) << 7)));
-    st16beLeaf(out + 4, u16(z));
-    out[6] = c1[0];
-    out[7] = blend;
-    out[8] = v4[1];
-    out[9] = v4[2];
-    out[10] = v4[3];
-    return out + 11;
-}
-static inline u8* emitTerrainVertFull(u8* out, u32 x, u32 z,
-                                      float a0, float a1, float b0, float b1, float c0, float blend) {
-    st16beLeaf(out + 0, u16(x));
-    st16beLeaf(out + 2, qS16Leaf(a0, 128.0f));
-    st16beLeaf(out + 4, u16(z));
-    out[6] = qU8Leaf(c0, 1.0f);
-    out[7] = qU8Leaf(blend, 256.0f);
-    out[8] = qS8Leaf(a1, 1.0f);
-    out[9] = qS8Leaf(b0, 1.0f);
-    out[10] = qS8Leaf(b1, 1.0f);
-    return out + 11;
-}
-
-// Stage 142. The four signed channels are bounded by [-128,127].
-// Doubled endpoints (including half-step seams) times a Q16 weight give
-// Q17 numerators in [-2^24,2^24], exactly representable by the guest FMA.
-// The unsigned color can exceed that bound, so keep its single rounding.
-static inline u8* mixStrip142(u8* out, u32 x, u32 z, const u8* lo, const u8* a, const u8* b,
-                             u32 weight, float color, float blend, bool fast) {
-    if (!fast) {
-        const float t = float(weight) / 65536.0f;
-        auto mix = [&](int k) {
-            const float m = (s8(a[k]) + s8(b[k])) * 0.5f;
-            return fmaF(m - s8(lo[k]), t, float(s8(lo[k])));
-        };
-        return emitTerrainVertFull(out,x,z,mix(0),mix(1),mix(2),mix(3),color,blend);
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175)
+    static const bool check=[]{ const char* v=getenv("R2_TILE_CHECK"); return v && *v=='1'; }();
+    if (check) {
+        const u32 tile=c.r[3], flagsArg=c.r[4], lvl=c.r[5];
+        f_7FCC068C_orig(c);
+        tileCheck175(c,tile,flagsArg,lvl);
+        return;
     }
-    using Bytes = s8 __attribute__((vector_size(4)));
-    using Vec = s32 __attribute__((vector_size(16)));
-    auto load = [](const u8* src) {
-        Bytes v;
-        memcpy(&v,src,4);
-        return __builtin_convertvector(v,Vec);
-    };
-    const Vec base = load(lo);
-    const Vec q = base * 131072 + (load(a) + load(b) - base * 2) * s32(weight);
-    // Signed division by a power of two truncates toward zero like QPS.
-    const Bytes normals = __builtin_convertvector(q / 131072,Bytes);
-    st16beLeaf(out,u16(x));
-    st16beLeaf(out+2,u16(q[0] / 1024));
-    st16beLeaf(out+4,u16(z));
-    out[6] = qU8Leaf(color,1.0f);
-    out[7] = qU8Leaf(blend,256.0f);
-    out[8] = u8(normals[1]);
-    out[9] = u8(normals[2]);
-    out[10] = u8(normals[3]);
-    return out+11;
+#endif
+    f_7FCC068C_orig(c);
 }
 
 // RL-NX (Stage113): 0x7FCC3494 — QPS terrain strip emitter (#1 active Core 1 function: 0.871 ms/f + 7.1% gxGatherBurst).
@@ -2426,7 +2530,7 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                                                     const u8* b = s.ringMem + offB;
                                                     const u8* d = s.ringMem + offD;
                                                     u8* dst = s.outMem + offO;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
                                                     if (done + 8u <= n && 7u * done + 51u <= bytes) {
                                                         static constexpr u8 kIdx7[16] = {
                                                             0, 7, 14, 21, 28, 35, 42, 62,
@@ -2648,7 +2752,7 @@ void hle_TerrainShadowFilterHot(Ctx& c) {
                                     // RL-NX (Stage160/162): 8-pixel AArch64 NEON vqtbl4q_u8 flat-run binomial filter.
                                     // Load 4th vector at +35 (bytes 35..50 -> lanes 62,63) so bound is exact 51B (not 64B),
                                     // and keep `carry` in a NEON register across iterations (zero stack store/reload).
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
                                     if (done + 8u <= n && 7u * done + 51u <= bytes) {
                                         static constexpr u8 kIdx7[16] = {
                                             0, 7, 14, 21, 28, 35, 42, 62,

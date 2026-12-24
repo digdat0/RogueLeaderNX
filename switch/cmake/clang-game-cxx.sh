@@ -44,6 +44,14 @@ if [ "${RL_NX_THINLTO:-0}" = "1" ]; then
     esac
   done
 fi
+# RL-NX (Stage173): exact counts recorded by the PC test program (switch/tools/pc_profile.py) instead of the sampled profile.
+if [ -n "${RL_NX_INSTR_PGO:-}" ]; then
+  [ -f "$RL_NX_INSTR_PGO" ] || { echo "clang-game-cxx: missing $RL_NX_INSTR_PGO" >&2; exit 1; }
+  exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything $LTO_FLAG \
+    -fprofile-instr-use="$(cygpath -m "$RL_NX_INSTR_PGO")" \
+    -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
+    "$@"
+fi
 if [ -n "${RL_NX_SAMPLE_PGO:-}" ] && [ -f "$RL_NX_SAMPLE_PGO" ]; then
   PGO_WIN="$(cygpath -m "$RL_NX_SAMPLE_PGO")"
   exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything $LTO_FLAG \

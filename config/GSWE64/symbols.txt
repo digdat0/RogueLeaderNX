@@ -200,3 +200,6 @@
 # RL-NX (Stage166): Native GXLoadTexObj (152 call sites) and animated billboard/particle quad renderer
 80035284 GXLoadTexObjHot
 7FC836DC BillboardQuadDrawHot
+7FCC163C HeightTerrainFrame173   # RL-NX (Stage173): (view r3) per terrain: moves the detail rings (7FCC8E10), spans, walk, vertices (7FCC0284), arrays, tiles (7FCC0A00)
+7FCC0284 HeightTerrainBuild173   # RL-NX (Stage173): (terrain r3) redirects the gather pipe to the vertex buffer [state+0x10] and builds every row record's vertices (11 bytes each)
+7FCBF5B4 HeightTerrainRow173     # RL-NX (Stage173): (vertex fn, strip fn, strip fn, level, step, spans, f1, f2; r9 row, r10 span count) one 128-unit row of one detail level

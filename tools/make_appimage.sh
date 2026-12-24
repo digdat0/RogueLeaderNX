@@ -60,6 +60,8 @@ for f in /usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf /usr/share/fon
     fi
 done
 cp "$root/LICENSE" "$app/usr/share/red-two/LICENSE"
+# RL-NX (Stage178): LICENSE is the port's GPL-3.0; Red Two's MIT notice travels with it
+cp "$root/LICENSE.RedTwo" "$app/usr/share/red-two/LICENSE.RedTwo"
 # the starter shader list (tools/make_shader_seed.py): Aurora reads it next to the program
 if [ -f "$root/build/initial_pipeline_cache.db" ]; then
     cp "$root/build/initial_pipeline_cache.db" "$app/usr/bin/initial_pipeline_cache.db"

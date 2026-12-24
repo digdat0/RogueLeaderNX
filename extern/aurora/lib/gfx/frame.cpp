@@ -59,7 +59,7 @@ uint32_t g_frameIndex = UINT32_MAX;
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
 render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
-render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount};
+render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount, true}; // RL-NX (Stage172): in turn, so upload memory rests longest before reuse
 
 struct RuntimeDrawType {
   std::string label;

@@ -122,7 +122,7 @@ void setAudioSpeed(double speed, bool mute) {
 void setDvdBoost(double boost) { s_dvdBoost = boost < 1.0 ? 1.0 : boost; }
 
 void viSetRate(int fps) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) || defined(RL_NX_PCTEST)  // RL-NX (Stage176): the PC test program skips cutscenes at the console's speed
     // RL-NX (Stage125): Lock Switch ceiling at 60 Hz (NTSC 59.94 Hz); game never exceeds 60 FPS on hardware.
     if (fps > 60) fps = 60;
 #endif

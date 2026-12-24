@@ -15,6 +15,8 @@ PadState& padState(int port);
 // RL-NX: Native packets preserve every 32-byte gather burst and command order.
 bool gxNativeFifoReady();
 void gxNativeFifoAppend(const u8* bytes,u32 length);
+void gxGuardMemory(u32 phys, u32 len); // RL-NX (Stage173): waits until the queue no longer refers to these MEM1 bytes
+bool gxTilePacketsOk(); // RL-NX (Stage173): the worker parses raw FIFO bytes, so a tile packet (gx/tile_packet.hpp) may be written
 // Stage137: same-thread leaf only. No FIFO operations between reserve and commit.
 u8* gxPacketSpace(u8* scratch, u32 bytes);
 void gxPacketFinish(u8* packet, u8* scratch, u32 bytes);
@@ -63,7 +65,7 @@ void gxGpSetAsync(bool on);       // game thread, with the worker drained
 bool gxGpAsync();
 // RL-NX (Stage 6): raw mode - the worker splits the CP bytes itself (no walker on the game thread); CP register reads
 // wait for the worker through the drain hook. gxGpSetRaw: game thread, with the worker drained.
-void gxSetGpDrain(void (*drain)());
+void gxSetGpDrain(void (*drain)(), void (*waitPos)(u64) = nullptr);  // RL-NX (Stage172): waitPos: only up to a ring position
 void gxGpSetRaw(bool on);
 bool gxGpRaw();
 // RL-NX (Stage 11): CP LAG - with GP RAW on, CP register reads report the worker's progress instead of waiting for it

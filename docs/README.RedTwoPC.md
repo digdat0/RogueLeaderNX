@@ -180,7 +180,7 @@ in `config/GSWE64/symbols.txt`.
 
 ## Legal
 
-Red Two is released under the [MIT License](LICENSE). It covers this repository's own code
+Red Two is released under the [MIT License](../LICENSE.RedTwo). It covers this repository's own code
 only, not the game's code that a build (and the prebuilt downloads) contain in recompiled form.
 
 This repository contains no code or assets from the game. Star Wars and Rogue Leader are

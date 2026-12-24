@@ -28,7 +28,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
 #include <arm_neon.h>
 #endif
 #include <new>
@@ -187,6 +187,14 @@ std::array<PassSnapshotPool, FrameSlotCount> g_passSnapshotPools;
 PassSnapshotEntry& acquire_pass_snapshot(uint32_t width, uint32_t height, bool wantColor, bool wantDepth,
                                          bool wantNormal) {
   auto& pool = g_passSnapshotPools[g_recorder.frameSlot];
+#ifdef AURORA_GFX_DEKO3D
+  // RL-NX (Stage171): one colour snapshot per frame slot. The only user (gx_bridge.cpp seamBlend, wide menus) samples it
+  // in the very next draw, and the copies are ordered with full barriers on both sides, so the next snapshot may
+  // overwrite it. A menu frame takes about 20: at 1280x720 the pool held 157 MiB until the game closed.
+  if (wantColor && !wantDepth && !wantNormal) {
+    pool.used = 0;
+  }
+#endif
   if (pool.used == pool.entries.size()) {
     pool.entries.emplace_back();
   }
@@ -270,6 +278,9 @@ StagingHighWater current_high_water(const FramePacket& frame) noexcept {
   };
 }
 
+// RL-NX (Stage173): how much of the frame's storage buffer the operations recorded so far copy to the GPU. A byte below this is
+// final: writing it later would not reach the GPU.
+static struct { uint64_t frame = UINT64_MAX; uint32_t end = 0; } sStorageCaptured;
 FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
   FrameOp op{
       .type = type,
@@ -287,6 +298,7 @@ FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
           type == FrameOpType::Resample && index < frame.resampleTasks.size() ? &frame.resampleTasks[index] : nullptr,
       .highWater = current_high_water(frame),
   };
+  sStorageCaptured = {frame.frameId, op.highWater.storage}; // RL-NX (Stage173)
   op.textureUploads.reserve(op.highWater.textureUploadCount);
   for (size_t i = 0; i < op.highWater.textureUploadCount; ++i) {
     op.textureUploads.push_back(&frame.textureUploads[i]);
@@ -305,6 +317,47 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
   pass.sealed = true;
 }
 
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PC_NEON))
+// RL-NX (Stage172): uploads over 256 B (model arrays, about 2.4 MB a frame in Hoth) read memory the core has not cached and
+// write uncached staging memory. Reading a few lines ahead hides the misses that a short array gives the hardware
+// prefetcher no time to learn. With PERF LOG on, memcpy and this copy take turns by frame and are timed ([pm-172]).
+static uint64_t sCopies172[2][3]{}; // [memcpy, prefetching][calls, bytes, ticks]
+static void prefetching_copy(uint8_t* dst, const uint8_t* src, size_t n) noexcept { // n >= 64
+  constexpr size_t kAhead = 384;
+  for (size_t p = 0; p < kAhead && p < n; p += 64) __builtin_prefetch(src + p, 0, 0);
+  size_t off = 0;
+  for (; off + 64 <= n; off += 64) {
+    if (off + kAhead < n) __builtin_prefetch(src + off + kAhead, 0, 0);
+    const uint8x16_t a = vld1q_u8(src + off), b = vld1q_u8(src + off + 16), c = vld1q_u8(src + off + 32),
+                     d = vld1q_u8(src + off + 48);
+    vst1q_u8(dst + off, a);
+    vst1q_u8(dst + off + 16, b);
+    vst1q_u8(dst + off + 32, c);
+    vst1q_u8(dst + off + 48, d);
+  }
+  if (off < n) {
+    const size_t t = n - 64;
+    const uint8x16_t a = vld1q_u8(src + t), b = vld1q_u8(src + t + 16), c = vld1q_u8(src + t + 32), d = vld1q_u8(src + t + 48);
+    vst1q_u8(dst + t, a);
+    vst1q_u8(dst + t + 16, b);
+    vst1q_u8(dst + t + 32, c);
+    vst1q_u8(dst + t + 48, d);
+  }
+}
+static void upload_copy(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+  if (!s145::enabled.load(std::memory_order_relaxed)) [[likely]] {
+    prefetching_copy(dst, src, n);
+    return;
+  }
+  const unsigned which = current_frame() & 1u;
+  const uint64_t t0 = s136::tick();
+  if (which) prefetching_copy(dst, src, n);
+  else memcpy(dst, src, n);
+  sCopies172[which][0]++;
+  sCopies172[which][1] += n;
+  sCopies172[which][2] += s136::tick() - t0;
+}
+#endif
 Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
   // RL-NX (Stage124/126): Single-check fast path for non-owned mapped GPU frame buffers (reverted push_copy_fast; libc memcpy is faster on A57).
   if (!target.owned()) [[likely]] {
@@ -320,7 +373,7 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
       // RL-NX (Stage158/162): Inline copies up to 256B with AArch64 NEON to bypass PLT memmove
       // (covers header224, pool_index rows, and small vertex/uniform pushes).
       uint8_t* dst = target.data() + alignedBegin;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
       if (length <= 256) {
         if (length >= 64) {
           size_t off = 0;
@@ -372,7 +425,7 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
           if (length == 3) dst[2] = data[2];
         }
       } else {
-        memcpy(dst, data, length);
+        upload_copy(dst, data, length); // RL-NX (Stage172)
       }
 #else
       if (length <= 64) {
@@ -724,8 +777,34 @@ struct PresentPool {
 std::array<PresentPool, FrameSlotCount> g_presentPools;
 
 webgpu::TextureWithSampler g_xfb;
+// RL-NX (Stage173): the finished picture without a copy. A display copy of (nearly) the whole frame that also clears it hands
+// the frame's image over as the XFB, and drawing goes on in the other image of a pair. With one sample per pixel the
+// "resolved" image is unused and has the same size and format, so it is the second one. g_xfbRect: the picture inside g_xfb.
+struct EfbSwap {
+  WGPUTexture first = nullptr; // the frame buffer the pair was made for; another one (new resolution) starts over
+  bool swapped = false;        // drawing goes to the resolved image
+};
+EfbSwap g_efbSwap;
+ClipRect g_xfbRect{};
+bool g_xfbIsEfb = false;
+webgpu::TextureWithSampler g_xfbCopy; // the image acquire_xfb copies into, kept while g_xfb is an EFB image
+
+bool efb_swap_enabled() {
+#ifdef AURORA_GFX_DEKO3D
+  static const bool on = [] { const char* e = getenv("R2_EFB_SWAP"); return !(e && *e == '0'); }();
+  return on;
+#else
+  return false; // the desktop presents resample the whole image
+#endif
+}
 
 const webgpu::TextureWithSampler& acquire_xfb(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+  if (g_xfbIsEfb) { // RL-NX (Stage173)
+    g_xfb = std::move(g_xfbCopy);
+    g_xfbCopy = {};
+    g_xfbIsEfb = false;
+  }
+  g_xfbRect = {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
   if (!g_xfb.texture || g_xfb.size.width != width || g_xfb.size.height != height || g_xfb.format != format) {
     const wgpu::Extent3D size{width, height, 1};
     const wgpu::TextureDescriptor desc{
@@ -816,6 +895,12 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
     prepare_recording();
     packet.efb = efb::capture_state();
   }
+  // RL-NX (Stage173): the packet was given the frame buffer pair in its original order
+  if (packet.efb.color.texture.Get() != g_efbSwap.first) {
+    g_efbSwap = {.first = packet.efb.color.texture.Get()};
+  } else if (g_efbSwap.swapped) {
+    std::swap(packet.efb.color, packet.efb.resolvedColor);
+  }
   g_recorder.packet = &packet;
   g_recorder.frameSlot = frameSlot;
   g_passSnapshotPools[frameSlot].used = 0;
@@ -839,6 +924,15 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
 
 webgpu::TextureWithSampler xfb_present_source() {
   return g_xfb.view ? g_xfb : current_frame_packet().efb.present_source();
+}
+
+// RL-NX (Stage173): the part of xfb_present_source() that holds the picture
+ClipRect xfb_present_rect() {
+  if (g_xfb.view) {
+    return g_xfbRect;
+  }
+  const auto& size = current_frame_packet().efb.present_source().size;
+  return {0, 0, static_cast<int32_t>(size.width), static_cast<int32_t>(size.height)};
 }
 
 void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay) {
@@ -926,6 +1020,9 @@ void shutdown_recording() {
     pool = {};
   }
   g_xfb = {};
+  g_xfbCopy = {}; // RL-NX (Stage173)
+  g_xfbIsEfb = false;
+  g_efbSwap = {};
   g_recorder.currentRenderPass = UINT32_MAX;
   g_offscreenCache.clear();
   g_recorder.offscreenColor = {};
@@ -988,10 +1085,7 @@ void increment_merged_draw_count(unsigned count) noexcept {
 uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureView, 8>& views,
                                  const std::array<WGPUSampler, 8>& samplers) noexcept {
   auto& frame = g_recorder.frame();
-  if (frame.directTexSets.capacity() < 512) {
-    frame.directTexSets.reserve(512);
-    frame.retainedTexViews.reserve(256);
-  }
+  if (frame.retainedTexViews.capacity() < 256) frame.retainedTexViews.reserve(256);
   struct ViewPinSlot {
     WGPUTextureView view = nullptr;
     uint64_t frameId = UINT64_MAX;
@@ -1025,7 +1119,8 @@ uint32_t register_direct_tex_set(uint8_t usedMask, const std::array<WGPUTextureV
       frame.retainedTexViews.push_back(wgpu::TextureView::Acquire(v));
     }
   }
-  frame.directTexSets.push_back(kd::direct::DirectTexSet{usedMask, views, samplers});
+  if (!frame.directTexSets.push_back(kd::direct::DirectTexSet{usedMask, views, samplers})) // RL-NX (Stage173)
+    FATAL("more than {} texture sets in a frame", frame.directTexSets.size());
   return static_cast<uint32_t>(frame.directTexSets.size()); // 1-based ID
 }
 #endif
@@ -1196,6 +1291,7 @@ gx::DrawData* get_last_draw_command() {
     return nullptr;
   }
   auto* draw = &inline_payload<gx::DrawData>(last.data.draw.payload.data());
+  if (draw->immediateData.tileRecords) return nullptr; // RL-NX (Stage173): nothing may be appended to a tile draw
   // RL-NX (Stage148): every merge appends right after the draw's vertex (and index) range, which the
   // merge sites CHECK. A draw replaying a mesh range pushed earlier in the frame does not end at the
   // buffer tail, so it is never offered for merging.
@@ -1205,6 +1301,24 @@ gx::DrawData* get_last_draw_command() {
     return nullptr;
   }
   return draw;
+}
+
+// RL-NX (Stage173): adds a texture and index range to the tile draw just recorded. False: there is none.
+bool append_tile_part(uint32_t tileRecords, BindGroupRef group, uint32_t texSet, uint32_t first, uint32_t count) {
+  if (g_recorder.currentRenderPass >= current_render_passes().size()) return false;
+  auto& commands = current_render_passes()[g_recorder.currentRenderPass].commands;
+  if (commands.empty() || commands.back().type != CommandType::Draw ||
+      commands.back().data.draw.encoder != encode_draw<gx::render, gx::DrawData>) return false;
+  auto& draw = inline_payload<gx::DrawData>(commands.back().data.draw.payload.data());
+  if (!tileRecords || draw.immediateData.tileRecords != tileRecords) return false;
+  if ((uint64_t(first) + count) * 2u > draw.idxRange.size) return false; // RL-NX (Stage175): outside the draw's indices
+  auto& parts = current_frame_packet().drawParts;
+  const uint32_t at = parts.size();
+  if (draw.vertRange.size && draw.vertRange.offset + draw.vertRange.size != at) return false;
+  if (!parts.push_back({group, texSet, first, count})) return false;
+  if (!draw.vertRange.size) draw.vertRange.offset = at;
+  ++draw.vertRange.size;
+  return true;
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
@@ -1381,6 +1495,38 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
     bottom = std::min<int32_t>(bottom, top + static_cast<int32_t>(xfbHeight) - dstY);
   } else {
     dstY = 0;
+  }
+  // RL-NX (Stage173): see EfbSwap. Only when the copy makes the whole picture and clears color and depth behind it; what it
+  // leaves out (the few overscan lines above and below) is never shown, and is cleared with the rest.
+  {
+    auto& efb = current_frame_packet().efb;
+    const auto w = static_cast<int32_t>(color.size.width), h = static_cast<int32_t>(color.size.height);
+    if (efb_swap_enabled() && !g_recorder.inOffscreen && clearColor && clearDepth && left == 0 && right == w && dstY == 0 &&
+        bottom - top >= h - h / 8 && (xfbHeight == 0 || bottom - top == static_cast<int32_t>(xfbHeight)) &&
+        prevPass.msaaSamples == 1 && prevPass.colorAttachmentCount == 1 && !color.resolveView && efb.layout.sampleCount == 1 &&
+        prevPass.copySourceTexture.Get() == efb.color.texture.Get() && efb.resolvedColor.texture &&
+        efb.resolvedColor.size.width == color.size.width && efb.resolvedColor.size.height == color.size.height &&
+        efb.resolvedColor.format == color.format) {
+      if (!g_xfbIsEfb) {
+        g_xfbCopy = std::move(g_xfb);
+      }
+      g_xfb = efb.color;
+      g_xfbRect = {left, top, right - left, bottom - top};
+      g_xfbIsEfb = true;
+      prevPass.presentConsumer = true;
+      prevPass.discardable = false;
+      enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+      std::swap(efb.color, efb.resolvedColor);
+      g_efbSwap.swapped = !g_efbSwap.swapped;
+      resume_pass_after_copy(prevPass, {0, 0, w, h}, true, true, true, clearColorValue, clearDepthValue,
+                             xfbHeight != 0 ? dstY : -1);
+      auto& next = current_render_passes()[g_recorder.currentRenderPass];
+      auto& nextColor = next.colorAttachments[SceneColorAttachmentIndex];
+      nextColor.view = efb.color.view;
+      next.copySourceTexture = efb.color.texture;
+      next.copySourceView = efb.color.view;
+      return;
+    }
   }
   if (right > left && bottom > top) {
     const auto height = xfbHeight != 0 ? xfbHeight : static_cast<uint32_t>(bottom - top);
@@ -1848,6 +1994,12 @@ void finish() {
     auto& frame = current_frame_packet();
     gx::scene::native_scene_frame_end(); // RL-NX: Finish component writes before uniform tail/pass seal.
     frame.uniforms.append_zeroes(gx::MaxUniformSize);
+    // RL-NX (Stage173): after the display copy only a clear is left, and the next frame's first pass clears everything again
+    // (begin_recording), so this pass would draw nothing that is ever seen.
+    auto& last = current_render_passes()[g_recorder.currentRenderPass];
+    if (g_xfbIsEfb && !last.hasDraws && !last.has_consumer()) {
+      last.discardable = true;
+    }
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
   }
@@ -2017,6 +2169,21 @@ Range push_storage(const uint8_t* data, size_t length) {
   return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
 }
 
+// RL-NX (Stage173): room in the storage buffer that the caller fills now and, while storage_open(), later. Null: no room.
+uint8_t* reserve_storage(size_t length, Range& out) {
+  out = {};
+  if (!check_recording("reserve_storage")) return nullptr;
+  auto& target = current_frame_packet().storage;
+  const size_t begin = target.size(), aligned = AURORA_ALIGN(begin, 16);
+  if (target.owned() || aligned + length + 1024u * 1024u > target.capacity()) return nullptr;
+  target.commit_written((aligned - begin) + length);
+  out = {static_cast<uint32_t>(aligned), static_cast<uint32_t>(length)};
+  return target.data() + aligned;
+}
+bool storage_open(uint32_t offset) noexcept {
+  return sStorageCaptured.frame != current_frame_packet().frameId || offset >= sStorageCaptured.end;
+}
+
 // RL-NX (Stage148): the matrix pool appends 48-byte rows; the device storage offset alignment
 // would waste most of each slot. Shaders address these rows by word, so 16 bytes is enough.
 Range push_storage_packed(const uint8_t* data, size_t length) {
@@ -2085,3 +2252,10 @@ void pop_debug_group() {
   aurora::gfx::g_recorder.debugGroupStack.pop_back();
 #endif
 }
+#ifdef __SWITCH__
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the counted copies are ARM code
+extern "C" void rlnxCopies172(uint64_t* out) { std::memset(out, 0, 6 * sizeof(uint64_t)); }
+#else
+extern "C" void rlnxCopies172(uint64_t* out) { std::memcpy(out, aurora::gfx::sCopies172, sizeof(aurora::gfx::sCopies172)); }
+#endif
+#endif

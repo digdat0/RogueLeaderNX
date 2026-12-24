@@ -130,8 +130,13 @@ void dispatchSlow(Ctx& c, u32 addr) { // RL-NX (Stage160): out-of-line fallback 
     }
     // No recompiled function: code built at runtime (the game's heap modules) or an entry the
     // analysis missed. Interpret it; calls out of it reach recompiled code again.
-    if (!isMem1(addr) && !isVm(addr))
+    if (!isMem1(addr) && !isVm(addr)) {
+#if defined(RL_NX_FASTMEM)
+        extern void fmVecStatus(bool);
+        fmVecStatus(true);  // RL-NX (Stage168): was this register lost across a fault?
+#endif
         fatal("indirect call to %08X, outside memory (from %s, lr=%08X)", addr, describeAddr(c.curFn).c_str(), c.lr);
+    }
     interpret(c, addr);
 }
 

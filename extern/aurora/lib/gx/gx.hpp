@@ -81,7 +81,7 @@ struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  u32 tileRecords = 0; // RL-NX (Stage173): word offset of the draw's tile records | texture matrix slot << 24
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
@@ -585,7 +585,8 @@ struct ShaderConfig {
   u8 fogRangeEnabled : 1 = false;
   u8 zFreeze : 1 = false; // depth from the zfreeze reference plane (GenMode bit 19)
   u8 sceneConstants : 1 = false; // RL-NX (Stage79): Versioned five-block native binding schema.
-  u8 pad1 : 3 = 0;
+  u8 tiles : 1 = false; // RL-NX (Stage173): vertices come from tile records (tile_packet.hpp), not vertex data
+  u8 pad1 : 2 = 0;
   u8 pad2 = 0;
   std::array<AttrConfig, MaxVtxAttr> attrs;
   std::array<TevSwap, MaxTevSwap> tevSwapTable;

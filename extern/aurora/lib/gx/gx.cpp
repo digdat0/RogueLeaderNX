@@ -24,6 +24,7 @@
 #include <cfloat>
 #include <cmath>
 #include <mutex>
+#include <xxhash.h> // RL-NX (Stage171)
 #include <utility>
 #ifdef AURORA_GFX_DEKO3D
 #include "direct.h" // RL-NX (Stage133): aurora_direct_renderer() for BindGroup bypass
@@ -771,7 +772,11 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
   auto& fast = sBindMru[evictIdx];
   auto storeMru = [&](const GXBindGroups& groups) {
     updateLast(groups);
+#ifdef AURORA_GFX_DEKO3D
     sBindTag[evictIdx] = {keyHash, curFrame, groups.directTexSetId};
+#else
+    sBindTag[evictIdx] = {keyHash, curFrame, 0}; // RL-NX (Stage173): other backends have no direct texture sets
+#endif
     fast.keyHash = keyHash;
     fast.generation = curGen;
     fast.layout = curLayout;
@@ -856,9 +861,33 @@ GXBindGroups build_bind_groups(const ShaderInfo& info, u8 dirtyMask) noexcept { 
 
 #ifdef AURORA_GFX_DEKO3D
 // RL-NX (Stage133): Fallback WebGPU BindGroup builder if a mixed pass falls back from render_native_gx().
+// RL-NX (Stage171): its groups live a few frames here, not 240-360 in the shared cache: a group owns its textures, and
+// a playing video makes new ones every frame. Render worker only. The full set is compared, the hash only finds it.
+struct FallbackGroup {
+  ::kd::direct::DirectTexSet set;
+  wgpu::BindGroup group;
+  uint32_t frame = 0;
+};
+static absl::flat_hash_map<uint64_t, FallbackGroup> s_fallbackGroups;
+static std::atomic<uint32_t> s_fallbackGroupUses{0};
+uint32_t take_fallback_group_uses() noexcept { return s_fallbackGroupUses.exchange(0, std::memory_order_relaxed); }
 wgpu::BindGroup fallback_bind_group_for_direct(uint32_t id) noexcept {
   const auto* ts = gfx::fallback_direct_tex_set(id);
   if (!ts) return g_emptyTextureBindGroup;
+  s_fallbackGroupUses.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t frame = gfx::current_frame();
+  static uint32_t s_sweptFrame = 0;
+  if (s_sweptFrame != frame) {
+    s_sweptFrame = frame;
+    absl::erase_if(s_fallbackGroups, [frame](const auto& e) { return frame - e.second.frame > 4u; });
+  }
+  const uint64_t hash = XXH3_64bits(ts->views.data(), sizeof(ts->views)) ^
+                        (XXH3_64bits(ts->samplers.data(), sizeof(ts->samplers)) * 0x9E3779B97F4A7C15ull);
+  if (const auto it = s_fallbackGroups.find(hash); it != s_fallbackGroups.end() && it->second.set.views == ts->views &&
+                                                   it->second.set.samplers == ts->samplers) {
+    it->second.frame = frame;
+    return it->second.group;
+  }
   std::array<WGPUBindGroupEntry, MaxTextures * 2> entries{};
   for (u32 i = 0; i < MaxTextures; ++i) {
     entries[i * 2].binding = i * 2;
@@ -872,12 +901,17 @@ wgpu::BindGroup fallback_bind_group_for_direct(uint32_t id) noexcept {
       .entryCount = entries.size(),
       .entries = entries.data(),
   };
-  return gfx::find_bind_group(gfx::bind_group_ref(desc));
+  auto group = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(webgpu::g_device.Get(), &desc));
+  s_fallbackGroups[hash] = FallbackGroup{*ts, group, frame};
+  return group;
 }
 #endif
 
 void initialize() noexcept {
   clear_prepared_resources(); // RL-NX: Stage69.
+#ifdef AURORA_GFX_DEKO3D
+  s_fallbackGroups.clear(); // RL-NX (Stage171)
+#endif
   {
     std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2> textureEntries;
     for (u32 i = 0; i < MaxTextures; ++i) {
@@ -963,6 +997,9 @@ void initialize() noexcept {
 
 void shutdown() noexcept {
   clear_prepared_resources(); // RL-NX: Stage69.
+#ifdef AURORA_GFX_DEKO3D
+  s_fallbackGroups.clear(); // RL-NX (Stage171)
+#endif
   // TODO we should probably store this all in g_state.gx instead
   sScenePipelineLayout = {}; // RL-NX: Drop native layout during device shutdown.
   sPipelineLayout = {};

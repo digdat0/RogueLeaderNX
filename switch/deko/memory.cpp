@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <malloc.h>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -139,8 +141,37 @@ struct Chunk {
 std::mutex g_heapMutex;
 std::vector<Chunk> g_chunks;
 
-// Adds an image heap chunk (64 MiB, or bigger for one oversized image), reusing an empty table slot.
-void add_chunk(uint32_t size) {
+// RL-NX (Stage171): set when a whole chunk did not fit; Aurora then empties its texture cache (rlnxTakeLowImageMemory).
+std::atomic<int> g_lowImageMemory{0};
+constexpr size_t kHeapKeep = 48u << 20; // RL-NX (Stage177)
+
+// RL-NX (Stage171): deko3d ends the process when an allocation fails, so ask the heap first. The heap is fragmented
+// long before it is full: down to a chunk that just holds the image, smaller ones are as good.
+uint32_t chunk_size_that_fits(uint32_t size, uint32_t need) {
+    for (;;) {
+        if (void* p = memalign(DK_MEMBLOCK_ALIGNMENT, size)) {
+            // RL-NX (Stage177): a chunk that takes the last of the heap leaves nothing for the next small allocation
+            // (LOGS 12232026-180026). Short of the reserve: only what this image needs, and the texture caches go.
+            void* rest = malloc(kHeapKeep);
+            asm volatile("" : "+r"(rest), "+r"(p)); // a compiler may drop an unused malloc and call it a success
+            free(rest);
+            free(p);
+            if (rest) return size;
+            g_lowImageMemory.store(1, std::memory_order_relaxed);
+            dklog("image heap: under %zu MiB left after a chunk of %u KiB; taking %u KiB", kHeapKeep >> 20, size >> 10,
+                  std::min(size, std::max(need, 4u << 20)) >> 10);
+            return std::min(size, std::max(need, 4u << 20));
+        }
+        g_lowImageMemory.store(1, std::memory_order_relaxed);
+        if (size <= need) return need;  // (deko3d reports the failure)
+        dklog("image heap: no room for a chunk of %u KiB, trying a smaller one", size >> 10);
+        size = std::max(need, align_up(size / 2, DK_MEMBLOCK_ALIGNMENT));
+    }
+}
+
+// Adds an image heap chunk (32 MiB, or bigger for one oversized image), reusing an empty table slot.
+void add_chunk(uint32_t size, uint32_t need) {
+    size = chunk_size_that_fits(size, need);
     // ImageAlloc retains the chunk index until its GPU retirement fence.
     // Reuse holes; never erase/move entries while any allocation can refer to
     // them. A hole is created only after every range is fence-retired.
@@ -257,7 +288,7 @@ void memory_init() {
     g_descriptors = make_block(align_up((kImageDescriptors + kSamplerDescriptors) * 32, DK_MEMBLOCK_ALIGNMENT),
                                DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, what);
     std::lock_guard<std::mutex> lock(g_heapMutex);
-    add_chunk(kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
+    add_chunk(kImageChunkSize, kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
 }
 
 // (dk.h) Waits for the slot's previous frame, frees the memory retired in it, and resets the slot's stream
@@ -468,9 +499,26 @@ ImageAlloc image_alloc(uint32_t size, uint32_t alignment) {
                 return {c.block, at, size, int(ci)};
             }
         }
-        add_chunk(std::max(kImageChunkSize, align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT)));
+        const uint32_t need = align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT);
+        add_chunk(std::max(kImageChunkSize, need), need);
     }
     fatal("image heap: cannot place %u bytes", size);
+}
+
+// RL-NX (Stage171): FIFO thread, once a frame: 1 if a whole chunk did not fit since the last call.
+extern "C" int rl_heap_reserve_arm(void) __attribute__((weak));   // RL-NX (Stage177): malloc_switch_new.cpp
+extern "C" int rl_heap_reserve_taken(void) __attribute__((weak));
+extern "C" int rlnxTakeLowImageMemory() {
+    if (rl_heap_reserve_arm) { // RL-NX (Stage177)
+        static unsigned wait = 0; // frames until the next try to take the reserve (again)
+        if (rl_heap_reserve_taken()) {
+            dklog("heap full: the memory kept back was used; dropping cached textures");
+            g_lowImageMemory.store(1, std::memory_order_relaxed);
+            wait = 300;
+        } else if (wait) --wait;
+        else { rl_heap_reserve_arm(); wait = 60; }
+    }
+    return g_lowImageMemory.load(std::memory_order_relaxed) ? g_lowImageMemory.exchange(0) : 0;
 }
 
 // Render worker: frees image memory once the current frame's slot comes round again (its GPU work done).

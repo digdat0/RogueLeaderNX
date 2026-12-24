@@ -38,7 +38,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program has no libjpeg
 #include <jpeglib.h>
 #endif
 
@@ -49,7 +49,7 @@ namespace rt {
 namespace {
 std::atomic<bool> s_nativeMovie{true};
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program has no libjpeg
 constexpr u32 kMaxJpeg = 1u << 20;  // a frame is ~15-40 KiB; reading past this feeds EOI (libjpeg then warns)
 constexpr u32 kMaxDim = 1024;
 
@@ -320,26 +320,57 @@ void frame(Ctx& c, u32 wantW) {
 void setNativeMovie(bool on) { s_nativeMovie.store(on, std::memory_order_relaxed); }
 bool nativeMovieOn() { return s_nativeMovie.load(std::memory_order_relaxed); }
 
+#ifdef RL_NX_PCTEST
+// RL-NX (Stage176): the PC test program used to skip the decoding, so film panels (the title screen) showed whatever
+// the plane memory held: green noise or black. It now runs the game's own decoder and marks the planes for BP 0x66 as
+// the console's native decoder does. R2_PC_FILMS=0 leaves the frames undecoded (quicker, panels are garbage).
+template <void (*Orig)(Ctx&)>
+static void pcFrame(Ctx& c) {
+    static const bool films = [] { const char* e = getenv("R2_PC_FILMS"); return !(e && *e == '0'); }();
+    if (!films) {
+        c.gqr[5] = 0x00070007u; c.gqr[6] = 0x3D043D04u;
+        return;
+    }
+    const u32 planes[3] = {c.r[4], c.r[5], c.r[6]};
+    Orig(c);
+    for (u32 ga : planes) {
+        u8* hp = inArena(ga) ? arenaPtr(ga) : isVm(ga) ? g_vmRead[(ga - kVmStart) >> 12] : nullptr;
+        if (!hp) continue;
+        if (!inArena(ga)) hp += ga & 0xFFF;
+        const ptrdiff_t off = hp - g_ram;
+        if (off >= 0 && off < ptrdiff_t(kGuestRamSize)) rlnxMarkMovieTexAddr(u32(off));
+    }
+    static u32 frames = 0;
+    if (frames++ == 0) logf("movie", "game decoder frames (PC test program)");
+}
+#endif
+
 // (ctx r3, Y r4, Cb r5, Cr r6): a 512-wide frame.
 void hle_MovieFrame512(Ctx& c) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program has no libjpeg
     frame<f_80055DA0_orig>(c, 512);
+#elif defined(RL_NX_PCTEST)
+    pcFrame<f_80055DA0_orig>(c); // RL-NX (Stage176): the films play here too
 #else
     f_80055DA0_orig(c);
 #endif
 }
 // (ctx r3, Y r4, Cb r5, Cr r6): a 640-wide frame.
 void hle_MovieFrame640(Ctx& c) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program has no libjpeg
     frame<f_80055E30_orig>(c, 640);
+#elif defined(RL_NX_PCTEST)
+    pcFrame<f_80055E30_orig>(c); // RL-NX (Stage176): the films play here too
 #else
     f_80055E30_orig(c);
 #endif
 }
 // (ctx r3, Y r4, Cb r5, Cr r6, width r7): any other width.
 void hle_MovieFrameAny(Ctx& c) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program has no libjpeg
     frame<f_80055EC0_orig>(c, c.r[7]);
+#elif defined(RL_NX_PCTEST)
+    pcFrame<f_80055EC0_orig>(c); // RL-NX (Stage176): the films play here too
 #else
     f_80055EC0_orig(c);
 #endif

@@ -1708,6 +1708,9 @@ void bind_2d_state(bool blend) {
 
 using namespace swdk;
 
+extern "C" void rlBootUnpackShaders(void);                              // RL-NX (Stage174): switch/src/main_switch.cpp
+extern "C" void rlBootProgress(float fraction, const char* detail);  // RL-NX (Stage174): below
+
 // Called once by Aurora when the GPU backend starts: creates the device and queue, the swapchain, the
 // shader caches and the shader worker, then shows the boot screen.
 extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
@@ -1776,15 +1779,16 @@ extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
     dklog("present: %s", g_testPattern ? "the TEST PATTERN (COS_DK_TEST_PATTERN=1) instead of the game"
                                        : "the game's picture (the EFB resampled, fitted); "
                                          "COS_DK_TEST_PATTERN=1 shows the test pattern instead");
+    // RL-NX (Stage174): the loading screen comes up here, before anything slow. It needs only the embedded shaders. Then the
+    // shader bundle is unpacked (first start after an install; main_switch.cpp) and the shaders are loaded, all with the bar.
+    aurora_switch_dk_boot_screen("ROGUELEADER-NX LOADING", 0.0f, "STARTING", nullptr);
+    dklog("boot screen submitted using embedded native shaders, %.0f ms after the set-up began", double(now_ns() - t0) / 1e6);
+    rlBootUnpackShaders();
+    rlBootProgress(0.60f, "LOADING SHADERS");
     shader_cache_init(gxConfigVersion);
+    rlBootProgress(0.76f, "LOADING SHADERS");
     shaders_init(gxConfigVersion);
-    // The boot screen from the first frame on; Aurora's shader preload fills its bar. It uses the
-    // embedded DKSH only, no Dawn, Tint or uam.
-    // The title names the game (upper case: the boot font has no lower-case glyphs). 20 characters at
-    // scale 6 is about 485 px wide, inside the 720p window.
-    // RL-NX: was "STARFOX ADVENTURES LOADING", left over from the SFA-NX layer this came from.
-    aurora_switch_dk_boot_screen("ROGUELEADER-NX LOADING", -1.0f, nullptr, nullptr);
-    dklog("boot screen submitted using embedded native shaders");
+    rlBootProgress(0.80f, "PREPARING GRAPHICS");
     g_heapAfterSetup = heap_never_used_mib();
     dklog("set-up cost: %zu MiB of heap (never used: %zu MiB before, %zu MiB after), %.0f ms",
           heapBefore > g_heapAfterSetup ? heapBefore - g_heapAfterSetup : 0, heapBefore, g_heapAfterSetup,
@@ -1837,6 +1841,17 @@ void draw_boot_screen(void* user, int stage) {
 extern "C" void aurora_switch_dk_boot_screen(const char* title, float fraction, const char* detail, const char* hint) {
     BootScreen s{title, fraction, detail, hint};
     frame_present(draw_boot_screen, &s);
+}
+
+// RL-NX (Stage174): the bar while the game starts. At most one picture per 50 ms, so waiting for the screen costs little.
+extern "C" void rlBootProgress(float fraction, const char* detail) {
+    static uint64_t s_last = 0;
+    const uint64_t now = now_ns();
+    if (s_last != 0 && now - s_last < 50000000ull) return;
+    s_last = now;
+    // The title names the game (upper case: the boot font has no lower-case glyphs). 20 characters at
+    // scale 6 is about 485 px wide, inside the 720p window.
+    aurora_switch_dk_boot_screen("ROGUELEADER-NX LOADING", fraction, detail, nullptr);
 }
 
 // Lets uam compile at higher priority while nothing else needs the CPU (the boot preload).

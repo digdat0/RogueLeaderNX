@@ -37,6 +37,7 @@ __attribute__((visibility("hidden"))) unsigned char g_rlFmMap[1u << 20];  // RL-
 
 namespace {
 constexpr unsigned long long kWindow = 1ull << 32;
+constexpr unsigned long long kBlock = 0x200000ull;  // RL-NX (Stage174): the kernel's large page
 constexpr unsigned long long kStoreWin = 1ull << 32;  // RL-NX (Stage 16d): the store window, after the read window
 constexpr unsigned long long kVmBase = 0x7E000000ull, kVmPages = 0x02000000ull >> 12;
 constexpr unsigned long long kUncached = 0xC0000000ull, kUncachedLen = 0x08000000ull;  // up to the IO window
@@ -94,7 +95,9 @@ void markPages(unsigned long long guest, size_t size, unsigned char v) {
 
 bool mapPiece(Piece& p, void* dst, size_t size) {
     p.size = (size + 0xFFF) & ~size_t(0xFFF);
-    p.src = aligned_alloc(0x1000, p.size);
+    // RL-NX (Stage174): a big piece starts on a 2 MiB boundary, in the heap as in the window, so the kernel can map it with
+    // 2 MiB blocks. With 4 KiB alignment every 4 KiB of game memory needed an address translation of its own.
+    p.src = aligned_alloc(p.size >= kBlock ? kBlock : 0x1000, p.size);
     if (!p.src) {
         snprintf(s_err, sizeof s_err, "no memory for %zu bytes", p.size);
         return false;
@@ -117,6 +120,38 @@ bool mapPiece(Piece& p, void* dst, size_t size) {
     p.dst = dst;
     return true;
 }
+// RL-NX (Stage174): what the page size is worth on this machine. The same 16 MiB of the arena are read one line per 4 KiB in
+// a shuffled order (4,096 lines, so the data itself fits the L2 cache), once through the window and once through a second
+// mapping that is one 4 KiB page off and therefore cannot use larger pages. About 5 ms, once, before the game starts.
+constexpr unsigned kProbePages = 4096;
+double s_nsLarge = 0, s_nsSmall = 0;
+double chase(const char* at) {
+    unsigned p = 0;
+    u64 best = ~0ull;
+    for (int round = 0; round < 4; round++) {  // the first round also warms the cache
+        const u64 t0 = armGetSystemTick();
+        for (unsigned i = 0; i < kProbePages * 2; i++) p = *reinterpret_cast<const volatile unsigned*>(at + p);
+        const u64 t = armGetSystemTick() - t0;
+        if (round && t < best) best = t;
+    }
+    return p == ~0u ? 0 : armTicksToNs(best) / double(kProbePages * 2);
+}
+void measurePages(char* w) {
+    constexpr size_t len = size_t(kProbePages) << 12;
+    char* const ram = static_cast<char*>(s_ram.dst);
+    if (s_ram.size < len) return;
+    const auto line = [](unsigned page) { return (page << 12) + ((page * 37u & 63u) << 6); };
+    for (unsigned i = 0, page = 0; i < kProbePages; i++) {
+        const unsigned next = (page * 1229u + 3307u) & (kProbePages - 1);  // visits every page once
+        *reinterpret_cast<unsigned*>(ram + line(page)) = line(next);
+        page = next;
+    }
+    s_nsLarge = chase(ram);
+    char* const off = w + 0x10001000ull;  // guest 0x10001000: never mapped by the window
+    if (R_FAILED(svcMapProcessMemory(off, self(), reinterpret_cast<u64>(ram), len))) return;
+    s_nsSmall = chase(off);
+    svcUnmapProcessMemory(off, self(), reinterpret_cast<u64>(ram), len);
+}
 void unmapPiece(Piece& p) {
     if (p.dst) svcUnmapProcessCodeMemory(self(), reinterpret_cast<u64>(p.dst), reinterpret_cast<u64>(p.src), p.size);
     if (p.src) free(p.src);
@@ -128,7 +163,8 @@ void unmapPiece(Piece& p) {
 // (the caller stops: a fastmem gen cannot run without the window).
 extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned char** lc, size_t lcSize, const char** why) {
     virtmemLock();
-    void* w = virtmemFindAslr(kWindow + kStoreWin, 0x10000);  // RL-NX (Stage 16d): read window + store window
+    void* w = virtmemFindAslr(kWindow + kStoreWin + kBlock, 0x10000);  // RL-NX (Stage 16d): read window + store window
+    w = reinterpret_cast<void*>((reinterpret_cast<unsigned long long>(w) + kBlock - 1) & ~(kBlock - 1));  // RL-NX (Stage174): 2 MiB aligned
     if (!w) {
         virtmemUnlock();
         *why = "no free 8 GiB of address space";
@@ -162,6 +198,7 @@ extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned c
         rc = svcMapProcessMemory(sw + kUncached, self(), reinterpret_cast<u64>(s_ram.dst), s_uncachedLen);
         if (R_SUCCEEDED(rc)) s_wUncached = sw + kUncached; else wrc = rc;
     }
+    measurePages(static_cast<char*>(w));  // RL-NX (Stage174): before the arena is cleared
     virtmemUnlock();
     std::memset(s_ram.dst, 0, s_ram.size);
     std::memset(s_lc.dst, 0, s_lc.size);
@@ -281,6 +318,9 @@ extern "C" unsigned rlnx_fm_vm_ro_pending(unsigned* first) {
         }
     return count;
 }
+
+// RL-NX (Stage174): nanoseconds per read in the measurement above (0 = not measured)
+extern "C" void rlnx_fm_page_speed(double* window, double* small) { *window = s_nsLarge; *small = s_nsSmall; }
 
 // Relaunch (kartpad_exit_to_loader): give the heap pages back before hbloader loads the next NRO.
 extern "C" void rlnx_fastmem_teardown(void) {

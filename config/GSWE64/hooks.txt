@@ -308,3 +308,10 @@ hle GXLoadTexObjHot
 abi GXLoadTexObjHot
 hle BillboardQuadDrawHot
 abi BillboardQuadDrawHot
+# RL-NX (Stage173): height terrain vertices as jobs (hle_terrain_build.cpp)
+hle HeightTerrainFrame173
+abi HeightTerrainFrame173
+hle HeightTerrainBuild173
+abi HeightTerrainBuild173
+hle HeightTerrainRow173
+abi HeightTerrainRow173

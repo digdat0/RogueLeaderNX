@@ -366,7 +366,11 @@ void worker_main(std::stop_token token) noexcept {
 #ifdef __SWITCH__
     const uint64_t spinDeadline = armGetSystemTick() + 1536ull; // ~80 us at 19.2 MHz
     while (armGetSystemTick() < spinDeadline) {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+      for (int i = 0; i < 32; ++i) __builtin_ia32_pause();
+#else
       for (int i = 0; i < 32; ++i) asm volatile("yield" ::: "memory");
+#endif
       if (sPublished.load(std::memory_order_acquire) != processed || boundaries_pending()) {
         gotWork = true;
         break;

@@ -82,7 +82,7 @@ bool nextLiveObject(Ctx& c) {
     const u32 index=hotHalf(cursor);
     if (index==0xffffu) { c.r[3]=~0u;return true; }
     constexpr u32 state=0x7fde984cu;
-    const u8* globals=fastVmReadSpan(state+616,16);
+    const u8* globals=fastVmReadSpan(state+616,20); // RL-NX (Stage168): 20, the serial table pointer is the fifth word
     if (!globals) return false;
     const u32 links=ld32be(globals+12),objects=ld32be(globals);
     // RL-NX (Stage115/164): Hoist contiguous MEM1 table base checks + memBase() out of the linked-list loop.
@@ -115,8 +115,17 @@ bool nextLiveObject(Ctx& c) {
                     // (that flag load stalled 0.144 ms/frame). Both table reads are bounds-proven above.
                     if (nextLink != 0xffffu) {
                         const u32 nh = ld32be(linksBase + 8u * nextLink + 4u);
-                        if (nh != 0xffffffffu)
-                            __builtin_prefetch(M + ld32be(objectsBase + 4u * (nh & 0x3fffu)) + 122u, 0, 3);
+                        if (nh != 0xffffffffu) {
+                            const u32 object = ld32be(objectsBase + 4u * (nh & 0x3fffu));
+                            __builtin_prefetch(M + object + 122u, 0, 3);
+                            // RL-NX (Stage168): hints only, what the caller reads next: objectHandle's two tables
+                            // (serial by index, generation by id), then the object's flags (+0) and its vtable and
+                            // position (+0x80, +0xA8). A hint to an unmapped address is ignored.
+                            __builtin_prefetch(M + object, 0, 3);
+                            __builtin_prefetch(M + object + 0x80u, 0, 3);
+                            __builtin_prefetch(M + ld32be(globals + 16) + 2u * (nh & 0xffffu), 0, 3);
+                            __builtin_prefetch(M + ld32be(globals + 8) + 2u * (nh & 0x3fffu), 0, 3);
+                        }
                     }
                     break;
                 }

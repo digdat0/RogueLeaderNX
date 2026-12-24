@@ -8,7 +8,8 @@
 // so its pipeline needs no compile (backend_pipelines.cpp).
 bool kartpad_deko_wgsl_cached(const std::string &wgsl);
 // Native presentation of a completed KartPad frame (including its UI snapshot).
-void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height);
+// RL-NX (Stage173): x, y, width, height: the picture inside the texture
+void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height, unsigned x = 0, unsigned y = 0);
 struct KartPadDepthParams {
   unsigned dstWidth, dstHeight, srcWidth, srcHeight;
   float offsetX, offsetY, scaleX, scaleY;

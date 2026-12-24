@@ -66,6 +66,9 @@ void waitGuest(u32 ms) { WaitForSingleObject(s_guestEv, ms); }
 void cpuRelax() { YieldProcessor(); }
 
 void sleepUs(u64 us, bool wakeable) {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the test clock may run faster than real time
+    us /= rlPcRate();
+#endif
     LARGE_INTEGER due;
     due.QuadPart = -LONGLONG(us * 10);  // relative, 100 ns units
     SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE);
@@ -104,12 +107,19 @@ void wakeTimer() { s_wakeEv.signal(); }
 void signalGuest() { s_guestEv.signal(); }
 void waitGuest(u32 ms) { s_guestEv.wait(u64(ms) * 1000); }
 #if defined(__aarch64__)
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+void cpuRelax() { __builtin_ia32_pause(); }
+#else
 void cpuRelax() { asm volatile("yield"); }
+#endif
 #else
 void cpuRelax() { __builtin_ia32_pause(); }
 #endif
 
 void sleepUs(u64 us, bool wakeable) {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the test clock may run faster than real time
+    us /= rlPcRate();
+#endif
     if (wakeable) {
         s_wakeEv.wait(us);
         return;
@@ -206,6 +216,11 @@ void detAdvanceFrame() {
 #ifdef _WIN32
 u64 tbNow() {
     if (s_det) return s_detTb;  // RL-NX: R2_DETERMINISTIC (phase 0b)
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the test clock, which can run faster (19.2 MHz)
+    static const u64 pcStart = rlPcTick();
+    static_assert(kTbClock % 300000u == 0);
+    return (rlPcTick() - pcStart) * (kTbClock / 300000u) / 64u;
+#endif
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     const u64 d = u64(t.QuadPart - s_qpcStart.QuadPart);

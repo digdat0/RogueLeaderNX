@@ -19,6 +19,7 @@
 #include <cstring> // SFA-NX: strncmp (always-listed passes in report())
 
 extern "C" int sfaProfEnabled(void);
+extern "C" int sfaProfDraws(void); // RL-NX (Stage169): per-draw probe frames allowed
 
 namespace kd {
 namespace {
@@ -210,7 +211,7 @@ Mark *next_mark(Kind kind) {
     g_sampleFrame = swdk::R.frame;
     g_count = 0;
     // SFA-NX: every kDrawEvery-th sample is a draw probe frame (its stamp block made on first use)
-    g_drawMode = ++g_started % kDrawEvery == 0;
+    g_drawMode = ++g_started % kDrawEvery == 0 && sfaProfDraws();
     g_drawCount = 0;
     g_drawOpen = false;
     if (g_drawMode && !g_drawBlock) {

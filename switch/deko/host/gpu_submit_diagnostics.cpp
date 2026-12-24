@@ -5,8 +5,11 @@
 #include <switch/result.h>
 extern "C" {
 #include <switch/nvidia/gpu_channel.h>
+#include <switch/kernel/svc.h>  // RL-NX (Stage177)
+#include <switch/arm/counter.h>
 }
 #include <cstdio>
+#include "submit_retry.h"
 
 extern "C" Result __real_nvGpuChannelAppendEntry(NvGpuChannel*, iova_t, size_t, u32, u32);
 extern "C" Result __real_nvGpuChannelKickoff(NvGpuChannel*);
@@ -61,19 +64,38 @@ extern "C" u32 kartpad_gpu_max_kickoff_entries(void) {
     return v;
 }
 
-// The wrappers call libnx's real functions unchanged; they only remember the channel, track the largest
+// RL-NX (Stage177): waits out a submission timeout (submit_retry.h); any other result comes back as it was.
+static Result wait_out_timeout(NvGpuChannel* channel, Result result) {
+    if (result != rlnx::submit::kTimeout) return result;
+    std::fprintf(stderr, "[gpu-submit] kickoff timed out with %u entries; the GPU is behind, trying again\n", channel->num_entries);
+    const auto now = [] { return armTicksToNs(armGetSystemTick()); };
+    const u64 start = now();
+    unsigned tries = 0;
+    result = rlnx::submit::retry(
+        result, [&] { return __real_nvGpuChannelKickoff(channel); },
+        [&] { NvError error{}; return R_SUCCEEDED(nvGpuChannelGetErrorInfo(channel, &error)) && error.type != 0; }, now,
+        [](u64 ns) { svcSleepThread(s64(ns)); }, tries);
+    std::fprintf(stderr, "[gpu-submit] kickoff %s after %u more tries, %llu ms\n", R_SUCCEEDED(result) ? "taken" : "given up",
+                 tries, static_cast<unsigned long long>((now() - start) / 1000000u));
+    return result;
+}
+
+// The wrappers call libnx's real functions unchanged (RL-NX, Stage177: again after a timeout); they only remember the channel, track the largest
 // kickoff, and report failures.
 extern "C" Result __wrap_nvGpuChannelAppendEntry(NvGpuChannel* channel, iova_t address,
                                                   size_t words, u32 flags, u32 threshold) {
     g_channel = channel;
-    const Result result = __real_nvGpuChannelAppendEntry(channel, address, words, flags, threshold);
+    Result result = __real_nvGpuChannelAppendEntry(channel, address, words, flags, threshold);
+    // RL-NX (Stage177): a full channel is kicked off inside the append; the entry itself was not added when that failed
+    if (result == rlnx::submit::kTimeout && R_SUCCEEDED(result = wait_out_timeout(channel, result)))
+        result = __real_nvGpuChannelAppendEntry(channel, address, words, flags, threshold);
     if (R_FAILED(result)) report_failure("append", channel, result, address, words, flags, threshold);
     return result;
 }
 
 extern "C" Result __wrap_nvGpuChannelKickoff(NvGpuChannel* channel) {
     if (channel->num_entries > g_maxKickoffEntries) g_maxKickoffEntries = channel->num_entries;
-    const Result result = __real_nvGpuChannelKickoff(channel);
+    const Result result = wait_out_timeout(channel, __real_nvGpuChannelKickoff(channel)); // RL-NX (Stage177)
     if (R_FAILED(result)) report_failure("kickoff", channel, result);
     return result;
 }

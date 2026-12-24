@@ -325,3 +325,8 @@ F 7FD28EEC 1988 0
 7FC6E984 0 66
 7FC6E2AC 18 0
 7FC6E2B4 18 0
+# RL-NX (Stage168): the MusyX macro interpreter 80017CC0 reads its command words from paged memory here. The
+# level-start crash (lr=80019280, builds 4723 and 4938) followed a fault at 80017F94 with the jump-table base
+# destroyed, so these two reads go through the ordinary call and never fault.
+80017F94 1 0
+80017FA0 1 0

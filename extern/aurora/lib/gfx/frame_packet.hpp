@@ -24,6 +24,34 @@ struct Job;
 
 namespace aurora::gfx::detail {
 
+// RL-NX (Stage173): a list whose elements never move. The render worker encodes a pass, and keeps pointers for the replay,
+// while the recorder still appends for later passes of the same frame: a vector that grew then left the replay reading freed
+// memory (texture sets beyond 512 in one frame).
+template <class T, uint32_t ChunkSize = 512, uint32_t Chunks = 128>
+struct StableList {
+  std::array<std::unique_ptr<T[]>, Chunks> chunks{};
+  uint32_t count = 0;
+
+  uint32_t size() const noexcept { return __atomic_load_n(&count, __ATOMIC_ACQUIRE); }
+  const std::unique_ptr<T[]>* table() const noexcept { return chunks.data(); }
+  const T& operator[](uint32_t i) const noexcept { return chunks[i / ChunkSize][i % ChunkSize]; }
+  bool push_back(const T& v) noexcept { // false: full
+    const uint32_t n = count;
+    if (n >= ChunkSize * Chunks) return false;
+    auto& chunk = chunks[n / ChunkSize];
+    if (!chunk) chunk = std::make_unique<T[]>(ChunkSize);
+    chunk[n % ChunkSize] = v;
+    __atomic_store_n(&count, n + 1u, __ATOMIC_RELEASE);
+    return true;
+  }
+  void clear() noexcept { count = 0; } // keeps the memory
+};
+// RL-NX (Stage173): the rest of a terrain tile draw: same state, another texture and index range.
+struct DrawPart {
+  uint64_t bindGroup;
+  uint32_t texSet, first, count;
+};
+
 struct StagingHighWater {
   uint32_t verts = 0;
   uint32_t uniforms = 0;
@@ -245,9 +273,10 @@ struct FramePacket {
   std::vector<std::shared_ptr<const void>> sceneLeases; // RL-NX: Ready records survive queued frame encoding.
 #ifdef AURORA_GFX_DEKO3D
   // RL-NX (Stage133): Frame-owned deduplicated GX texture/sampler sets (bypasses wgpu::BindGroup on direct path).
-  std::vector<kd::direct::DirectTexSet> directTexSets;
+  StableList<kd::direct::DirectTexSet, kd::direct::kTexSetChunk> directTexSets; // RL-NX (Stage173): was a vector
   std::vector<wgpu::TextureView> retainedTexViews;
 #endif
+  StableList<DrawPart> drawParts; // RL-NX (Stage173)
   // RL-NX (Stage134): Recycle RenderPass::commands vector capacities across frames (zero per-frame dlmalloc churn).
   std::vector<decltype(RenderPass::commands)> recycledCommandVecs;
   uint64_t frameId = 0;
@@ -290,6 +319,7 @@ struct FramePacket {
     encoder = {};
     afterSubmitCallbacks.clear();
     sceneLeases.clear();
+    drawParts.clear(); // RL-NX (Stage173)
 #ifdef AURORA_GFX_DEKO3D
     directTexSets.clear();
     retainedTexViews.clear();

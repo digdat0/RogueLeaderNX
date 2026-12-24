@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "present_target.hpp"
 
 #include "efb.hpp"
@@ -354,6 +355,11 @@ void submit(const Request& request) {
     target.dirty = false;
   }
 
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): PC test program: show few frames, showing waits for the monitor
+  static uint32_t shown = 0;
+  static const bool every = getenv("R2_PRESENT_ALL") != nullptr;
+  if (!every && shown++ % 30u != 0) return;
+#endif
   wgpu::SurfaceTexture surfaceTexture;
   {
     ZoneScopedN("Acquire texture");
@@ -448,7 +454,12 @@ void submit(const Request& request) {
     ZoneScopedN("Queue Submit");
     webgpu::g_queue.Submit(1, &buffer);
   }
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the PC test program's Dawn returns the plain enum
+  struct { wgpu::Status s = wgpu::Status::Error; void operator=(wgpu::Status v) { s = v; }
+           explicit operator bool() const { return s == wgpu::Status::Success; } } status;
+#else
   wgpu::ConvertibleStatus status = wgpu::Status::Error;
+#endif
   {
     ZoneScopedN("Present");
     status = target.surface.Present();

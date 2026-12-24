@@ -111,7 +111,7 @@ class TestStage145(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'unconfirmed'):
                         replay.run(args)
                 self.assertEqual([c.args[0][0] for c in controller.hold.call_args_list],
-                                 ['MINUS','DRIGHT','DUP'] + (['A','MINUS'] if selected else []))
+                                 ['MINUS','DLEFT','DUP'] + (['A','MINUS'] if selected else []))
 
     def test_debug_selection(self):
         before = b'old navigation tab=1 replay=1'

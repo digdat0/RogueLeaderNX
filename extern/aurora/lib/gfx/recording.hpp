@@ -21,6 +21,7 @@ struct RecordedFrame {
 void begin_recording(FramePacket& packet, size_t frameSlot);
 void prepare_recording();
 webgpu::TextureWithSampler xfb_present_source();
+ClipRect xfb_present_rect(); // RL-NX (Stage173)
 void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
 RecordedFrame end_recording();
 void shutdown_recording();
@@ -125,6 +126,8 @@ bool try_append_grid(size_t vertBytes, size_t idxBytes, size_t vertNeed, size_t 
 Range push_storage(const uint8_t* data, size_t length);
 // RL-NX (Stage148): storage push at 16-byte alignment (matrix pool rows, read as u32 words).
 Range push_storage_packed(const uint8_t* data, size_t length);
+uint8_t* reserve_storage(size_t length, Range& out); // RL-NX (Stage173)
+bool storage_open(uint32_t offset) noexcept;
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
   return push_storage(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));
@@ -143,6 +146,7 @@ template <typename DrawData>
 void push_draw_command(const DrawData& data); // RL-NX (Stage162): pass by const ref
 template <typename DrawData>
 DrawData* get_last_draw_command();
+bool append_tile_part(uint32_t tileRecords, BindGroupRef group, uint32_t texSet, uint32_t first, uint32_t count); // RL-NX (Stage173)
 template <typename PipelineConfig>
 PipelineRef pipeline_ref(const PipelineConfig& config);
 

@@ -502,7 +502,7 @@ void bind_stage(Stage &s, DkStage stage) {
         if (r.resolvedMask & (1u << idx)) [[likely]] {
           h = r.handles[idx];
         } else {
-          const auto &ts = state.fastTexSets[state.fastTexSetId - 1];
+          const auto &ts = state.fastTexSets[(state.fastTexSetId - 1) / direct::kTexSetChunk][(state.fastTexSetId - 1) % direct::kTexSetChunk]; // RL-NX (Stage173)
           // RL-NX (Stage164): 5 KB L1D-resident cross-frame handle cache (bypasses find_live<View>/view_slot).
           h = fast_texture_handle(ts.views[idx], ts.samplers[idx]);
           r.handles[idx] = h;

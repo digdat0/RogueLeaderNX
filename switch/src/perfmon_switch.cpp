@@ -29,6 +29,9 @@ extern "C" uint64_t rlReplayProgress145();
 // Everything is read from plain counters (src/runtime/perfmon.h); nothing here takes a lock the game
 // thread could wait on, and the lines go through the async log writer.
 #include <switch.h>
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): libnx puts these in the global namespace
+using u64 = uint64_t; using s32 = int32_t; using u32 = uint32_t;
+#endif
 
 #include <atomic>
 #include <chrono>  // RL-NX (Stage 13): the reporter thread
@@ -249,8 +252,18 @@ extern "C" void rlnxIndexPatternsTotals(uint64_t*,uint64_t*,uint64_t*,uint64_t*)
 namespace aurora::gx::texture { void copy_invalidation_counts(uint64_t& invalidated, uint64_t& skipped) noexcept; }
 extern "C" void rlnxMatrixPoolTotals(uint64_t* out); // RL-NX (Stage148): shader_info.cpp
 extern "C" void rlnxBurstTotals(uint64_t* out); // RL-NX (Stage149): gx_fifo.cpp burst-path totals
+extern "C" void rlnxTileTotals(uint64_t* out); // RL-NX (Stage173): command_processor.cpp
+extern "C" void rlnxGrowingTotals(uint64_t* out);
+extern "C" void rlnxTerrainJobTotals(uint64_t* out); // RL-NX (Stage173)
+extern "C" void rlnxTerrainDropped(uint64_t* out); // RL-NX (Stage175): hle_terrain_build.cpp
 extern "C" void rlnxMeshReuseTotals(uint64_t* out);  // RL-NX (Stage148): command_processor.cpp
+extern "C" void rlnxWait172(uint64_t* out);          // RL-NX (Stage172): gx_fifo.cpp
+extern "C" void rlnxCopies172(uint64_t* out);        // RL-NX (Stage172): recording.cpp
+extern "C" void rlnxTables172(uint64_t* out);        // RL-NX (Stage172): command_processor.cpp
 extern "C" void rlnxMtxBatchTotals(uint64_t* out);   // RL-NX (Stage156c): command_processor.cpp
+extern "C" void rlnxTotals168(uint64_t* out);   // RL-NX (Stage168): command_processor.cpp
+extern "C" uint64_t rlnxTileRebased(); // RL-NX (Stage175): command_processor.cpp
+extern "C" void rlnxTotals175(uint64_t* out);   // RL-NX (Stage175): command_processor.cpp
 // RL-NX (Stage150): decline reasons of the GXBegin and SegmentBounds natives (hle_hot_ranks/hle_hot_collision).
 namespace rt { extern "C" void rlnxBeginCleanWhy(uint64_t* out); extern "C" void rlnxSegmentBoundsWhy(uint64_t* out);
 extern "C" void rlnxTerrainWalkTotals(uint64_t* out); }  // RL-NX (Stage150): native HeightTerrainWalk calls/fallbacks
@@ -306,6 +319,31 @@ struct Window138 {
         pc_log_line("[pm-148] t=%.1f pool=%llu pool_appends_total=%llu pool_bytes_total=%llu pool_tables_total=%llu mesh_reuse_total=%llu mesh_copies_total=%llu mesh_reuse_bytes_total=%llu",
             t,(unsigned long long)pool[3],(unsigned long long)pool[0],(unsigned long long)pool[1],(unsigned long long)pool[2],
             (unsigned long long)reuse[0],(unsigned long long)reuse[1],(unsigned long long)reuse[2]);
+        uint64_t w172[9]{}, t172[2]{}, c172[6]{}; // RL-NX (Stage172): cumulative; waits (n, ticks at 19.2 MHz) by reason, table faults
+        rlnxWait172(w172); rlnxTables172(t172); rlnxCopies172(c172);
+        pc_log_line("[pm-172] t=%.1f full=%llu/%llu readoff=%llu/%llu overlap=%llu/%llu regs=%llu/%llu kept=%llu table_size=%llu table_merge=%llu old_copy=%llu/%llu/%llu new_copy=%llu/%llu/%llu",
+            t,(unsigned long long)w172[0],(unsigned long long)w172[1],(unsigned long long)w172[2],(unsigned long long)w172[3],
+            (unsigned long long)w172[4],(unsigned long long)w172[5],(unsigned long long)w172[6],(unsigned long long)w172[7],
+            (unsigned long long)w172[8],(unsigned long long)t172[0],(unsigned long long)t172[1],
+            // uploads over 256 B, alternating frames: count/bytes/ticks with memcpy, then with the prefetching copy
+            (unsigned long long)c172[0],(unsigned long long)c172[1],(unsigned long long)c172[2],
+            (unsigned long long)c172[3],(unsigned long long)c172[4],(unsigned long long)c172[5]);
+        uint64_t t173[3]{}; // RL-NX (Stage173): cumulative; terrain tile draws, tiles in them, tiles that went back to strips
+        rlnxTileTotals(t173);
+        uint64_t g173[5]{}; // large vertex arrays: attributes served, bytes copied, arrays started, changed, copied again after a pass
+        rlnxGrowingTotals(g173);
+        pc_log_line("[pm-173] t=%.1f tile_draws=%llu tiles=%llu as_strips=%llu grow_served=%llu grow_bytes=%llu grow_new=%llu grow_changed=%llu grow_moved=%llu",
+            t,(unsigned long long)t173[0],(unsigned long long)t173[1],(unsigned long long)t173[2],(unsigned long long)g173[0],
+            (unsigned long long)g173[1],(unsigned long long)g173[2],(unsigned long long)g173[3],(unsigned long long)g173[4]);
+        uint64_t j173[6]{}; // terrain vertex jobs: builds, rows, vertices, rows built by the waiting game / graphics thread, refused builds
+        rlnxTerrainJobTotals(j173);
+        uint64_t d175[4]{}; // RL-NX (Stage175): terrain that did not fit the vertex buffer (missing tiles); dropped must stay 0
+        rlnxTerrainDropped(d175);
+        pc_log_line("[pm-175t] t=%.1f builds=%llu with_drops=%llu rows_dropped=%llu most_verts=%llu", t, (unsigned long long)d175[3],
+            (unsigned long long)d175[0], (unsigned long long)d175[1], (unsigned long long)d175[2]);
+        pc_log_line("[pm-173t] t=%.1f builds=%llu rows=%llu verts=%llu by_game=%llu by_gfx=%llu refused=%llu",
+            t,(unsigned long long)j173[0],(unsigned long long)j173[1],(unsigned long long)j173[2],(unsigned long long)j173[3],
+            (unsigned long long)j173[4],(unsigned long long)j173[5]);
         uint64_t mb156[10]{}; // RL-NX (Stage156c)
         rlnxMtxBatchTotals(mb156);
         pc_log_line("[pm-156] t=%.1f hits=%llu flushes=%llu r_dirty=%llu r_tex=%llu r_nopool=%llu r_mask=%llu r_vtx=%llu r_cap=%llu r_prev=%llu r_other=%llu",
@@ -313,6 +351,18 @@ struct Window138 {
             (unsigned long long)mb156[3],(unsigned long long)mb156[4],(unsigned long long)mb156[5],
             (unsigned long long)mb156[6],(unsigned long long)mb156[7],(unsigned long long)mb156[8],
             (unsigned long long)mb156[9]);
+        // RL-NX (Stage168): cumulative; ref = zfreeze reference triangles, *_same = writes Core 0 decoded only to reject.
+        uint64_t t168[10]{};
+        rlnxTotals168(t168);
+        pc_log_line("[pm-168] t=%.1f ref=%llu ref_skipped=%llu bp=%llu bp_same=%llu xf=%llu xf_same=%llu cp=%llu cp_same=%llu nbt=%llu nbt_read=%llu",
+            t,(unsigned long long)t168[0],(unsigned long long)t168[1],(unsigned long long)t168[2],(unsigned long long)t168[3],
+            (unsigned long long)t168[4],(unsigned long long)t168[5],(unsigned long long)t168[6],(unsigned long long)t168[7],
+            (unsigned long long)t168[8],(unsigned long long)t168[9]);
+        uint64_t t175[8]{}; // RL-NX (Stage175)
+        rlnxTotals175(t175);
+        pc_log_line("[pm-175] t=%.1f drop_bp=%llu drop_cp=%llu drop_xf=%llu drop_bad=%llu materials=%llu known=%llu uniforms=%llu mat_bad=%llu tile_rebased=%llu", t,
+                    (unsigned long long)t175[0], (unsigned long long)t175[1], (unsigned long long)t175[2], (unsigned long long)t175[3],
+                    (unsigned long long)t175[4], (unsigned long long)t175[5], (unsigned long long)t175[6], (unsigned long long)t175[7], (unsigned long long)rlnxTileRebased());
         // RL-NX (Stage149): cumulative burst-path totals (gx_fifo.cpp B149 order); difference consecutive lines.
         // Entry: gather_miss/small_miss = inline 32-byte guard failed, loop = append tail loop.
         // Outcome inside burst32: dual (fast), push (raw window full or no sink), walk, halted, cprun, unlinked, lost.

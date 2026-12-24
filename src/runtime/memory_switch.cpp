@@ -226,6 +226,8 @@ bool vmCensusOn() { return g_vmCensus; }
 #if defined(RL_NX_FASTMEM)
 }  // namespace rt
 extern "C" unsigned long long g_rlFmBase;  // fastmem_switch.cpp
+extern "C" void rlnx_pages_status(char* out, unsigned size);        // RL-NX (Stage174): pages_switch.c
+extern "C" void rlnx_fm_page_speed(double* window, double* small);  // RL-NX (Stage174): fastmem_switch.cpp
 extern "C" bool rlnx_fastmem_map(unsigned char** ram, size_t ramSize, unsigned char** lc, size_t lcSize, const char** why);
 extern "C" void rlnx_fm_vm_stats(unsigned* mapped, unsigned* maps, unsigned* unmaps, unsigned* err);  // RL-NX (Stage 14)
 extern "C" void rlnx_fm_vm_ro_stats(unsigned* mapped, unsigned* changed, unsigned* first);  // RL-NX (Stage 16c)
@@ -236,9 +238,11 @@ struct FmRec {
     u64 sp, pc, pstate, far, esr;
     u8 q[32][16];
     u64 fpsr, fpcr;
+    u8 seen[32][16];  // RL-NX (Stage168): q0-q31 as the trampoline found them; q is what the exception saved
 };
 static_assert(offsetof(FmRec, sp) == 0xF8 && offsetof(FmRec, pc) == 0x100 && offsetof(FmRec, esr) == 0x118 &&
-                  offsetof(FmRec, q) == 0x120 && offsetof(FmRec, fpsr) == 0x320,
+                  offsetof(FmRec, q) == 0x120 && offsetof(FmRec, fpsr) == 0x320 &&
+                  offsetof(FmRec, seen) == 0x330 && sizeof(FmRec) <= 0x540,
               "fastmem_entry.S has these offsets");
 struct FmSite {
     uintptr_t pc;
@@ -248,6 +252,7 @@ constexpr u32 kFmSites = 4096;
 FmSite s_fmSite[kFmSites];
 u32 s_fmUsed = 0, s_fmLost = 0;
 u64 s_fmFaults = 0, s_fmBad = 0;
+u64 s_fmVecBad = 0;  // RL-NX (Stage168): faults whose trampoline saw other vector registers than the exception did
 bool s_fmSelfTesting = false;  // RL-NX (Stage 16b): fmSelfTest is running - an undecoded form is skipped, not reported
 void fmCount(uintptr_t pc, bool write) {
     s_fmFaults++;
@@ -323,8 +328,32 @@ void fmElement(FmRec* r, u32 ga, u32 n, u32 rt, bool fp, bool load, bool sext, b
 }
 }  // namespace
 }  // namespace rt
+namespace rt {
+// RL-NX (Stage168): the vector check's totals. Printed every 30 s when something was lost, and before the fatal line
+// of an indirect call out of memory (the level-start crash), with the last faulting pc.
+void fmVecStatus(bool always) {
+    if (!always && !s_fmVecBad) return;
+    logf("fastmem", "vector check: %llu faults, %llu lost and repaired; last fault at %llx, anchor %llx",
+         (unsigned long long)s_fmFaults, (unsigned long long)s_fmVecBad,
+         (unsigned long long)s_fmLastPc, (unsigned long long)reinterpret_cast<uintptr_t>(&rl_nx_prof_anchor));
+}
+}  // namespace rt
 extern "C" int rl_fm_slow(rt::FmRec* r) {
     using namespace rt;
+    // RL-NX (Stage168): r->q was saved inside the exception and is what the thread gets back; say so if the return
+    // into the trampoline changed a register.
+    if (memcmp(r->seen, r->q, sizeof r->q) != 0) [[unlikely]] {
+        if (++s_fmVecBad <= 8)
+            for (u32 i = 0; i < 32; i++)
+                if (memcmp(r->seen[i], r->q[i], 16) != 0) {
+                    u64 a[2], b[2];
+                    memcpy(a, r->q[i], 16);
+                    memcpy(b, r->seen[i], 16);
+                    logf("fastmem", "VECTOR LOST at pc %llx: q%u was %016llx%016llx, trampoline saw %016llx%016llx (repaired)",
+                         (unsigned long long)r->pc, i, (unsigned long long)a[1], (unsigned long long)a[0],
+                         (unsigned long long)b[1], (unsigned long long)b[0]);
+                }
+    }
     const u32 insn = *reinterpret_cast<const u32*>(uintptr_t(r->pc));
     const u64 base = g_rlFmBase;
     const u32 esr = u32(r->esr);
@@ -573,6 +602,7 @@ void fmFrame() {
         else
             logf("fastmem", "read-only VM pages: %u aliased now, none changed while aliased", roMapped);
     }
+    fmVecStatus(false);  // RL-NX (Stage168)
     if (s_fmFaults == lastFaults) return;
     u32 top[8] = {};
     u32 nTop = 0;
@@ -593,6 +623,9 @@ void fmFrame() {
                         s_fmSite[top[i]].rd + s_fmSite[top[i]].wr);
     logf("fastmem", "%s", line);
     lastFaults = s_fmFaults;
+    // RL-NX (Stage175): the full table goes to the SD card only while VM CENSUS is on. Written every 30 s from the game thread
+    // it stopped the game for 50-65 ms each time (LOGS 12232026-112112: all 13 of its writes in play are in the hitch list).
+    if (!g_vmCensus) return;
     if (FILE* f = fopen("sdmc:/switch/RogueLeader-NX/logs/fmcensus.txt", "w")) {
         fprintf(f, "# RL-NX fastmem faults: faulting pc + 4 (as a return address), 0, 0, reads, writes (cumulative)\n");
         fprintf(f, "anchor %llx\nlost %u\n", (unsigned long long)reinterpret_cast<uintptr_t>(&rl_nx_prof_anchor), s_fmLost);
@@ -831,7 +864,11 @@ bool slowLeafOn() { return s_slowLeafWant; }
 
 // aligned_alloc with an aligned size: newlib's is a thin wrapper over memalign.
 static u8* allocAligned(size_t n, size_t align) {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+    void* p = _aligned_malloc((n + align - 1) & ~(align - 1), align);
+#else
     void* p = aligned_alloc(align, (n + align - 1) & ~(align - 1));
+#endif
     return static_cast<u8*>(p);
 }
 
@@ -948,6 +985,26 @@ static void fmSelfTest() {
                      : "v16", "memory");
         check("st.storewin", !memcmp(h + 0xE0, &s0, 4) && !memcmp(h + 0xE8, v + 8, 4));
     }
+    {  // RL-NX (Stage168): a GPR load and a scalar FP load must leave the other vector registers alone
+        alignas(16) u8 in[32 * 16], out[32 * 16];
+        for (u32 i = 0; i < sizeof in; i++) in[i] = u8(i * 13 + 7);
+        u64 g = 0;
+        const u64 lost0 = s_fmVecBad;
+#define RL_Q(op, r) \
+        op " q0, q1, [" r "]\n" op " q2, q3, [" r ", #32]\n" op " q4, q5, [" r ", #64]\n" op " q6, q7, [" r ", #96]\n" \
+        op " q8, q9, [" r ", #128]\n" op " q10, q11, [" r ", #160]\n" op " q12, q13, [" r ", #192]\n" op " q14, q15, [" r ", #224]\n" \
+        op " q16, q17, [" r ", #256]\n" op " q18, q19, [" r ", #288]\n" op " q20, q21, [" r ", #320]\n" op " q22, q23, [" r ", #352]\n" \
+        op " q24, q25, [" r ", #384]\n" op " q26, q27, [" r ", #416]\n" op " q28, q29, [" r ", #448]\n" op " q30, q31, [" r ", #480]\n"
+        asm volatile(RL_Q("ldp", "%[in]") "ldr %w[g], [%[w]]\n ldr s5, [%[w], #4]\n" RL_Q("stp", "%[out]")
+                     : [g] "=&r"(g) : [in] "r"(in), [out] "r"(out), [w] "r"(w + 0x100)
+                     : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+                       "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+                       "v30", "v31");
+#undef RL_Q
+        memset(in + 5 * 16, 0, 16);
+        memcpy(in + 5 * 16, h + 0x104, 4);
+        check("vectors", !memcmp(in, out, sizeof in) && !memcmp(&g, h + 0x100, 4) && s_fmVecBad == lost0);
+    }
     s_fmSelfTesting = false;
     g_vmRead[page] = oldR;
     g_vmWrite[page] = oldW;
@@ -971,6 +1028,13 @@ bool memInit() {
                          : "fault into rdSlow/wrSlow"  // RL-NX: log the effective boot mode.
         );
         if (why[0]) logf("mem", "FASTMEM: %s", why);
+        {  // RL-NX (Stage174): which page size the program and the game memory got, and what it is worth here
+            char where[160]; double window = 0, small = 0;
+            rlnx_pages_status(where, sizeof where);
+            logf("pages", "%s", where);
+            rlnx_fm_page_speed(&window, &small);
+            logf("pages", "game memory: %.1f ns per scattered read in the window, %.1f ns through 4 KiB pages", window, small);
+        }
         if (fmProbeOn()) {  // RL-NX: the probe must also boot without deliberate hardware faults.
             logf("fastmem", "fault self-test: skipped (FM PROBE checks the window map)");
         } else {

@@ -8,7 +8,9 @@
 namespace aurora::gfx::detail {
 
 inline constexpr size_t FrameSlotCount = 2;
-inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
+// RL-NX (Stage177): four, not five. Each holds two 107 MiB generations on the console. A buffer's other generation was last
+// read four frames ago, and the renderer has waited for the frame three back (kFrames) before it submits: never still in use.
+inline constexpr size_t StagingBufferCount = FrameSlotCount + 2;
 inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
                                               StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
 

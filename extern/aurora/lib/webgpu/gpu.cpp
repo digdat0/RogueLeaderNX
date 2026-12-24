@@ -210,6 +210,9 @@ wgpu::PresentMode select_present_mode(std::span<const wgpu::PresentMode> modes, 
       return wgpu::PresentMode::FifoRelaxed;
     }
   } else {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): PC test program: Mailbox still waits for the monitor
+    if (supports(wgpu::PresentMode::Immediate)) return wgpu::PresentMode::Immediate;
+#endif
     // Dawn only disables CAMetalLayer displaySyncEnabled for Immediate on Metal
     if (g_backendType != wgpu::BackendType::Metal && supports(wgpu::PresentMode::Mailbox)) {
       return wgpu::PresentMode::Mailbox;
@@ -727,6 +730,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         .enabledToggleCount = instanceToggles.size(),
         .enabledToggles = instanceToggles.data(),
     }};
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): the DLL exports this class under MSVC names only
+    instanceDescriptor.nextInChain = &instanceTogglesDescriptor;
+#else
     dawn::native::DawnInstanceDescriptor dawnInstanceDescriptor{};
     dawnInstanceDescriptor.nextInChain = &instanceTogglesDescriptor;
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -741,6 +747,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     dawnInstanceDescriptor.platform = tracy_dawn_platform();
 #endif
     instanceDescriptor.nextInChain = &dawnInstanceDescriptor;
+#endif
 #endif
     g_instance = wgpu::CreateInstance(&instanceDescriptor);
     if (!g_instance) {

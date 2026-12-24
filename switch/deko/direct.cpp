@@ -110,7 +110,7 @@ struct DirectPass {
   const std::shared_ptr<kd::Pipeline>* mainPipeline = nullptr;
   const std::shared_ptr<kd::Pipeline>* prePipeline = nullptr;
   const std::shared_ptr<kd::Group>* textureGroup = nullptr;
-  const kd::direct::DirectTexSet* directTexSets = nullptr; // RL-NX (Stage133): Frame-owned DirectTexSet table.
+  const std::unique_ptr<kd::direct::DirectTexSet[]>* directTexSets = nullptr; // RL-NX (Stage133): Frame-owned DirectTexSet table.
   uint32_t directTexSetCount = 0;
   // RL-NX (Stage132): Frame-scoped pipe/tex/buf caches and retained pools persist across all
   // render passes in a frame (cleared once by direct::end_frame() after queue submit replay),
@@ -290,7 +290,7 @@ struct GxCommand {
 
 // RL-NX (Stage91/106/124): Trivially-destructible flat GX draw batch with inline viewport/scissor (no mid-pass flushes).
 struct BatchDraw {
-  uint8_t kind = 0; // 0 = draw, 1 = viewport, 2 = scissor
+  uint8_t kind = 0; // 0 = draw, 1 = viewport, 2 = scissor, 3 = part of the draw before (Stage173)
   GxCommand cmd;
   const std::shared_ptr<Group>* storage;
   const std::shared_ptr<Buffer>* index;
@@ -354,6 +354,11 @@ static void flush_gx_batch() {
         continue;
       }
       const auto& c = e.cmd;
+      if (e.kind == 3) { // RL-NX (Stage173): everything but the texture set is still bound
+        state.fastTexSetId = c.directTexSetId;
+        draw(true, c.idx, 1, c.vtx, 0, 0);
+        continue;
+      }
       state.fastGroups[1] = c.sceneConstants ? sceneUniforms.get() : legacyUniforms.get();
       // RL-NX (Stage94): Transient scene draws bind sceneTransient (0:0, 0:1, 0:2) so fogRange never faults.
       state.fastGroups[0] = e.storage ? e.storage->get()
@@ -460,7 +465,7 @@ void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 // Records one GX draw. Objects are looked up once here, under `mutex`; the recorded closure then
 // replays without any lookup. A draw whose pipeline or textures were released in the meantime is
 // dropped, the same as a draw whose pipeline is still compiling.
-void gx_draw(const GxDraw& d) {
+bool gx_draw(const GxDraw& d) {
   if (d.immediateBytes > kImmediateBytes)
     swdk::fatal("direct: immediate data %u bytes (limit %u)", d.immediateBytes, kImmediateBytes);
   const std::shared_ptr<Pipeline>* mainPtr = nullptr;
@@ -507,17 +512,17 @@ void gx_draw(const GxDraw& d) {
         if (needMain) {
           auto it = pipelines.find(d.main);
           if (it == pipelines.end())
-            return;  // released since Aurora resolved it: skip, as for a pipeline still compiling
+            return false;  // released since Aurora resolved it: skip, as for a pipeline still compiling
           main = it->second;
         }
         if (needPre) {
           auto pit = pipelines.find(d.prepass);
           if (pit == pipelines.end())
-            return;
+            return false;
           pre = pit->second;
         }
         if (needTex && !(tex = group_or_null(d.textures)))
-          return;
+          return false;
       }
       if (needMain) {
         g_frame.dirty = true;
@@ -637,6 +642,17 @@ void gx_draw(const GxDraw& d) {
   cmd.alpha = d.blendAlpha;
   slot.storage = storagePtr;
   slot.index = indexPtr;
+  return true;
+}
+
+// RL-NX (Stage173)
+void gx_part(uint32_t directTexSetId, uint32_t firstIndex, uint32_t indexCount) {
+  auto& slot = g_gxBatch.emplace_back();
+  slot.kind = 3;
+  slot.cmd.directTexSetId = directTexSetId;
+  slot.cmd.vtx = firstIndex;
+  slot.cmd.idx = indexCount;
+  ++g_pass.gxDraws;
 }
 
 // Records a clear draw (see ClearDraw).

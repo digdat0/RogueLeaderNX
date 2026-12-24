@@ -1,4 +1,5 @@
 #include "../gfx/hash.hpp"
+#include "../gfx/resources.hpp" // RL-NX (Stage172): StorageBufferSize
 #include "../gfx/types.hpp"
 
 #include "../internal.hpp"
@@ -680,6 +681,10 @@ std::string imm_array_start(GXAttr attr) noexcept {
 auto attr_address(const AttrConfig& mapping, GXAttr attr, std::string_view vidx, u32 vtxStride, u32 dlExtra, u32 within)
     -> AttrAddress {
   const u32 dlOffset = mapping.offset + dlExtra;
+  // RL-NX (Stage173): the index was computed from the tile record; every attribute uses the same one.
+  if (vidx == "tile_vtx"sv && mapping.attrType == GX_INDEX16) {
+    return {fmt::format("{} + tile_vtx * {}u + {}u", imm_array_start(attr), mapping.stride, within), "abuf"sv, mapping.le};
+  }
   if (mapping.attrType == GX_INDEX8) {
     return {fmt::format("{} + raw_fetch_u8_1(&vbuf, imm.vtx_start + {} * {}u + {}u) * {}u + {}u", imm_array_start(attr),
                         vidx, vtxStride, dlOffset, mapping.stride, within),
@@ -987,6 +992,13 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     vidxAttr = "in_vidx"sv;
   } else if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
     vtxXfrAttrsPre += "\n    let in_pnmtxidx = imm.current_pnmtx;";
+  }
+  // RL-NX (Stage173): vidx = tile << 8 | row << 4 | column (tile_packet.hpp write_indices).
+  if (config.tiles) {
+    vtxXfrAttrsPre +=
+        "\n    let tile_grid = abuf[tile_word(vidx) + 2u];"
+        "\n    let tile_vtx = (tile_grid & 0xffffu) + ((vidx >> 4u) & 15u) * (tile_grid >> 16u) + (vidx & 15u);";
+    vidxAttr = "tile_vtx"sv;
   }
 
   // Load vertex attributes
@@ -1557,7 +1569,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
           fmt::format("\n    // Perspective fog\n    var fogBase = ubuf.fog.a / (ubuf.fog.b - {});", fogDepth);
     }
     if (config.fogRangeEnabled) {
-      fragmentFn += "\n        fogBase *= bitcast<f32>(abuf[imm.fog_range_base + u32(in.pos.x)]);";
+      fragmentFn += "\n        fogBase *= bitcast<f32>(abuf[min(imm.fog_range_base + u32(in.pos.x), 5242879u)]);"; // RL-NX (Stage172): bounded, 20 MiB of words
     }
     fragmentFn += "\n    var fogF = clamp(fogBase - ubuf.fog.c, 0.0, 1.0);";
     switch (config.fogType) {
@@ -1710,7 +1722,7 @@ struct Immediate {{
     vtx_start: u32,
     current_pnmtx: u32,
     fog_range_base: u32,
-    _pad: u32,
+    tile_records: u32,
     array_start0: vec4u,
     array_start1: vec4u,
     array_start2: vec4u,
@@ -1773,18 +1785,49 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     // per-4-vertex abuf[] matrix-offset table ([slot, word0, word1, ...]) for merged multi-tile draws.
     route("ubuf.postex_mtx[", "pool_postex(vidx, ");
     route("ubuf.nrm_mtx[", "pool_nrm(vidx, ");
-    shaderSource +=
-        "\nfn pool_mtx(vidx: u32, e: u32) -> mat3x4f {"
-        "\n    let bb = ubuf.mtx_idx[7u].w;"
+    // RL-NX (Stage172): every index is bounded. Two Hoth crashes read abuf[1.0f as u32] (a GPU page fault that ends
+    // the game). The table's first word is slot | entries << 8, so a vertex past the table takes the last entry,
+    // and no value read from a buffer can leave the storage buffer. A wrong value costs one misplaced draw.
+    constexpr u32 kStorageWords = u32(gfx::StorageBufferSize / sizeof(u32));
+    shaderSource += fmt::format(
+        "\nfn pool_mtx(vidx: u32, e: u32) -> mat3x4f {{"
+        "\n    let bb = min(ubuf.mtx_idx[7u].w, {}u);"
         "\n    var o = ubuf.mtx_idx[e / 4u][e % 4u];"
-        "\n    if (bb != 0u && e == abuf[bb]) {"
-        "\n        o = abuf[bb + 1u + (vidx >> 2u)];"
-        "\n    }"
+        "\n    if (bb != 0u) {{"
+        "\n        let head = abuf[bb];"
+        "\n        if (e == (head & 255u)) {{"
+        "\n            o = abuf[bb + min(min((vidx >> 2u) + 1u, head >> 8u), 32767u)];"
+        "\n        }}"
+        "\n    }}"
+        "\n    o = min(o, {}u);",
+        kStorageWords - 0x8000u, kStorageWords - 12u);
+    if (config.tiles) {
+      // RL-NX (Stage173): a tile replaces the two translations of its texture matrix; the rest is the pool's.
+      shaderSource +=
+          "\n    var m = mat3x4f("
+          "\n        bitcast<vec4f>(vec4u(abuf[o], abuf[o + 1u], abuf[o + 2u], abuf[o + 3u])),"
+          "\n        bitcast<vec4f>(vec4u(abuf[o + 4u], abuf[o + 5u], abuf[o + 6u], abuf[o + 7u])),"
+          "\n        bitcast<vec4f>(vec4u(abuf[o + 8u], abuf[o + 9u], abuf[o + 10u], abuf[o + 11u])));"
+          "\n    if (e == (imm.tile_records >> 24u)) {"
+          "\n        let t = tile_word(vidx);"
+          "\n        m[0].w = bitcast<f32>(abuf[t]);"
+          "\n        m[1].w = bitcast<f32>(abuf[t + 1u]);"
+          "\n    }"
+          "\n    return m;"
+          "\n}";
+      shaderSource += fmt::format(
+          "\nfn tile_word(vidx: u32) -> u32 {{"
+          "\n    return min((imm.tile_records & 0xffffffu) + (vidx >> 8u) * 4u, {}u);"
+          "\n}}",
+          kStorageWords - 4u);
+    } else
+    shaderSource +=
         "\n    return mat3x4f("
         "\n        bitcast<vec4f>(vec4u(abuf[o], abuf[o + 1u], abuf[o + 2u], abuf[o + 3u])),"
         "\n        bitcast<vec4f>(vec4u(abuf[o + 4u], abuf[o + 5u], abuf[o + 6u], abuf[o + 7u])),"
         "\n        bitcast<vec4f>(vec4u(abuf[o + 8u], abuf[o + 9u], abuf[o + 10u], abuf[o + 11u])));"
-        "\n}"
+        "\n}";
+    shaderSource +=
         "\nfn pool_postex(vidx: u32, i: u32) -> mat3x4f {"
         "\n    return pool_mtx(vidx, min(i, 20u));"
         "\n}"

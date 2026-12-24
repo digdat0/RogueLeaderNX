@@ -6,10 +6,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include "heap_reserve.h" // RL-NX (Stage177)
 
 extern "C" void rl_heap_note_alloc(std::uintptr_t caller);  // malloc_switch.c
 extern "C" void* rl_tcache_alloc(std::size_t n);             // RL-NX (Stage135): lock-free per-thread small-block tcache
 extern "C" void rl_heap_track(void* p, std::size_t n, std::uintptr_t caller);  // malloc_switch.c leak finder
+
+static rlnx::HeapReserve s_reserve; // RL-NX (Stage177)
+extern "C" int rl_heap_reserve_arm(void) { return s_reserve.arm(); }
+extern "C" int rl_heap_reserve_taken(void) { return s_reserve.taken.load(std::memory_order_relaxed) && s_reserve.taken.exchange(false); }
 
 namespace {
 // Allocates n bytes for `caller`; nullptr only when the heap is exhausted and no new_handler helps.
@@ -21,6 +26,7 @@ inline void* allocate(std::size_t n, std::uintptr_t caller) noexcept {
       rl_heap_track(p, n, caller);  // offered to the leak finder like malloc's blocks
       return p;
     }
+    if (s_reserve.release()) continue; // RL-NX (Stage177)
     std::new_handler handler = std::get_new_handler();
     if (handler == nullptr) return nullptr;
     handler();

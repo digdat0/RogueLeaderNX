@@ -8,6 +8,8 @@ This repo and NRO do not include any Nintendo assets. You need your own legally 
 
 > NOTE: This is an AI assisted project.
 
+**License:** RogueLeader-NX is free software under the [GNU General Public License v3.0 (GPL-3.0)](switch/licenses/LICENSE.RogueLeader-NX). Parts by other authors keep their own licences, see [Legal](#legal).
+
 ## What you need
 
 - A Nintendo Switch running custom firmware with the Homebrew Menu (hbmenu).
@@ -33,6 +35,9 @@ sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one ima
 
 - **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
 - **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
+- **Picture:** The game draws at 1280x720 widescreen by default.
+
+The game creates these folders itself:
 
 | Folder | What is in it |
 |---|---|
@@ -50,8 +55,8 @@ there as it is.
 Tap **Minus** to open the options panel over the game and tap it again to close it. While it is open the
 game sees no controller input.
 
-- **Up / Down** moves, **A** switches the row.
-- **L / R** (or **Left / Right**) changes the tab when the Debug tab is shown.
+- **Up / Down** on the D-pad or the **left stick** moves, **A** switches the row.
+- **L / R** (or **Left / Right**) changes the tab. On the three stick rows, **Left / Right** changes the value instead.
 
 **Game tab**
 
@@ -60,11 +65,48 @@ game sees no controller input.
 | FRAME RATE | shows the frame counter at the top of the screen |
 | INVERT FLIGHT | flips the stick's up/down while you are flying a craft (off by default) |
 | RUMBLE | controller vibration on or off (on by default) |
-| HD TEXTURES | uses the HD texture pack, if one is installed (below) |
+| HD TEXTURES | uses the HD texture pack, if one is installed (below). Turns itself on the first time the game finds a pack |
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
 | UPDATE | looks for a newer release on GitHub and installs it |
 
+**Extras tab** (everything is off, and the stick is as before, until you change it)
+
+| Row | What it does |
+|---|---|
+| INVINCIBILITY | your ship cannot be destroyed |
+| INFINITE LIVES | losing a ship does not cost a life |
+| INFINITE BOMBS | bombs, torpedoes, missiles and the other secondary weapons do not run out |
+| SKIP LOGOS | runs quickly through the notices and logos at start, from the next launch |
+| SKIP CUTSCENES | press **B** in a cutscene or the opening crawl to run through it to the next gameplay |
+| STICK SENSITIVITY | 50% to 200%: how soon the stick reaches a full turn (100% by default) |
+| STICK DEADZONE | 0% to 50%: raise it if your ship drifts with the stick let go (15% by default) |
+| STICK RESPONSE | SMOOTH (default), LINEAR, or GAMECUBE |
+
 Settings are remembered between runs. Delete `config/settings.cfg` to go back to the defaults.
+
+## Performance
+
+Average frame rate in each mission, played on a Switch in handheld mode at 1280x720 widescreen with HD textures on.
+The game's own maximum is 60 FPS. Pauses and loading are left out.
+
+| Mission | Average FPS |
+|---|---|
+| Tatooine Training | 58.9 |
+| Death Star Attack | 59.8 |
+| Ison Corridor Ambush | 59.9 |
+| Battle of Hoth | 58.9 |
+| Prisons of the Maw | 59.6 |
+| Razor Rendezvous | 59.8 |
+| Vengeance on Kothlis | 56.2 |
+| Imperial Academy Heist | 59.1 |
+| Raid on Bespin | 59.5 |
+| Battle of Endor | 59.8 |
+| Strike at the Core | 55.6 |
+| *Bonus:* Death Star Escape | 59.8 |
+| *Bonus:* Asteroid Field | 59.5 |
+| *Bonus:* Triumph of the Empire | 59.9 |
+| *Bonus:* Revenge on Yavin | 40.7 |
+| *Bonus:* Endurance | 59.8 |
 
 ## HD textures
 
@@ -80,8 +122,8 @@ resolution.
 - Original pack: <https://emulationking.com/nintendo/gamecube/games/starwarsroguesquadroniirogueleader/texturepacks/generalhansolo/>
 - Dolphin Emulator Forum thread: <https://forums.dolphin-emu.org/Thread-star-wars-rogue-leader-rebel-strike-jedi-knight-23rd-march-2026>
 
-To use it, unpack the pack's `GSWE64` folder into `sdmc:/switch/RogueLeader-NX/mods/hd/`, then switch **HD TEXTURES**
-on in the `-` options menu.
+To use it, start the game once (it creates the `mods/hd/` folder), unpack the pack's `GSWE64` folder into `sdmc:/switch/RogueLeader-NX/mods/hd/`, and start the game again. **HD TEXTURES** turns itself on the first time a pack
+is found; you can switch it off in the `-` options menu, and it stays off.
 
 ## Reporting a problem
 
@@ -98,7 +140,7 @@ Open an issue on the [Issues](../../issues/new/choose) page. Please include:
 
 - **Red Two** by [gminustwo](https://github.com/gminustwo/red_two), the static recompilation this port is built on. Many thanks for your great port!
 - **Aurora** by [encounter](https://github.com/encounter/aurora), the GX renderer.
-- **General_Han_Solo**, the HD texture pack ([down-sampled Switch version](https://mega.nz/file/IMdn2JQC#6VKreFPqE9n9Oyxu58Kpo3mcaDSFdwHkkxvephdvlzg), see above).
+- **General_Han_Solo**, the HD texture pack ([down-sampled Switch version](https://mega.nz/file/JdcEgIbD#nBf-RO_Dn6s5dMkl3RvDQnQCSNSsV8avUvvA_zlKT_k), see above).
 - **davy** on SteamGridDB, the [Rogue Leader icon art](https://www.steamgriddb.com/grid/544663).
 - Switch homebrew groundwork from [KartPadNX](https://github.com/KawaiiBunga/KartPadNX), [Melee-NX](https://github.com/KawaiiBunga/Melee-NX) and [SwitchWaker](https://github.com/centollOS/SwitchWaker) (notices in `switch/licenses/`).
 - The Switch Port Zone Discord community, many learnings and information shared! 
@@ -109,8 +151,9 @@ The port was made by digdat0. The previous README for upstream Red Two on PC is 
 
 ## Legal
 
-This repository's own code is under the licences in `LICENSE` and `switch/licenses/`: Red Two and Aurora
-are MIT, deko3d is zlib, Dawn is Apache-2.0, and the Switch layer is GPL-3.0 with MPL-2.0 file-level pieces.
+RogueLeader-NX is licensed under the [GPL-3.0](switch/licenses/LICENSE.RogueLeader-NX). The parts it is built on
+keep their own licences: Red Two ([`LICENSE.RedTwo`](LICENSE.RedTwo)) and Aurora are MIT, deko3d is zlib, Dawn is Apache-2.0,
+and some Switch files are MPL-2.0 (notices in `switch/licenses/`).
 It contains no code or assets from the game. Star Wars and Rogue Leader are trademarks of Lucasfilm Ltd.;
 Nintendo Switch and GameCube are trademarks of Nintendo. This project is not affiliated with or endorsed
 by them.

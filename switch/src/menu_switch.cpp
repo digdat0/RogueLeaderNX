@@ -1,9 +1,11 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../deko/stage136.h"
+#include "../../src/runtime/gfx/resolution.h"  // RL-NX (Stage170)
+#include "../../src/runtime/stick_options.h"  // RL-NX (Stage176)
 #endif
 // RL-NX: the - menu. Tapping Minus on the controller opens a compact options panel over the running game and
-// closes it again; the d-pad moves, A (or right) switches the row under the cursor. It carries the port's
+// closes it again; the d-pad or the left stick (Stage178) moves, A (or right) switches the row under the cursor. It carries the port's
 // run-time switches (the frame rate counter, the [stats] log lines, the 1 kHz profiler) rather than the
 // desktop settings UI, which is not part of this build (gfx/menu.cpp is parked: switch/CMakeLists.txt lists it).
 //
@@ -29,12 +31,14 @@
 
 #include "input_tape.h" // RL-NX: plain API, no ctx.h in GCC menu.
 #include "hotkeys.h"  // RL-NX: the - menu's presses (SDL path)
+#include "settings.h"  // RL-NX (Stage176): cheats, skips and stick settings the game code reads
 #include "gfx/bridge_timing.h"  // RL-NX: the worker timing switch.
 #include "native_jobs.h" // RL-NX: independent native array workers.
 #include "tex_jobs.h"  // RL-NX:
 
 namespace rt {
 void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx.h (Clang only)
+bool cinematicSkip();  // RL-NX (Stage176): a cutscene is being skipped (hle_game.cpp)
 }
 
 // RL-NX: gx_bridge.h pulls in ctx.h, which needs Clang (its atomics use __builtin_rotateleft32) and
@@ -57,6 +61,8 @@ void setCpLag(bool on);  // RL-NX (Stage 11): CP LAG - with GP RAW, CP register 
 bool cpLagOn();
 void setHdTextures(bool on);  // RL-NX (Stage 12): HD TEXTURES - Dolphin-format packs from sdmc:/switch/RogueLeader-NX/mods/hd
 bool hdTexturesOn();
+void setResolution(int index);  // RL-NX (Stage170): RESOLUTION (gx_bridge.cpp, resolution.h)
+int resolutionIndex();
 }
 namespace rt::input {
 bool rumbleOn();  // RL-NX (2026-11-27): RUMBLE / INVERT FLIGHT rows (input.cpp)
@@ -182,10 +188,12 @@ extern "C" void rlnxGxPreparedSet(int); extern "C" int rlnxGxPreparedOn(); // RL
 extern "C" void rlnxGxDecodedSet(int); extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67.
 extern "C" void rlnxFifoLightBlockSet(int); extern "C" int rlnxFifoLightBlockOn(); // RL-NX: Stage 64.
 extern "C" void rlnxLightCacheSet(int); extern "C" int rlnxLightCacheOn();
-enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay, kResolution, kStickSensitivity, kStickDeadzone, kStickCurve }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
 // RL-NX: Stage 146 changes presentation only. Keep row IDs and persisted keys stable.
 constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kGameLog, kUpdate};
-constexpr int kDebugRows[] = {kPerfLog, kProfiler, kUniformSplit, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138,
+// RL-NX (Stage176): cheats, skips and the stick, on a tab of their own. All off (stick: as before) until the player changes them.
+constexpr int kExtraRows[] = {kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kStickSensitivity, kStickDeadzone, kStickCurve};
+constexpr int kDebugRows[] = {kPerfLog, kProfiler, kResolution, /* RL-NX (Stage176): from the Game tab, 1280x720 wide is the default */ kUniformSplit, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138,
                               kS136Detail, kQueueTiming, kStatsLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw,
                               kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast, kDspThread, kFmRoAlias, kFmDirtyFill, kVmCheck,
 #if defined(RL_NX_FASTMEM) && !defined(RL_NX_FASTMEM_PROBE)
@@ -227,13 +235,22 @@ constexpr int kDebugRows[] = {kPerfLog, kProfiler, kUniformSplit, kQueueFast, kQ
                               kInputRecord, kInputReplay, // RL-NX: Up wraps to replay in Debug.
 };
 constexpr int kGameN = int(sizeof kGameRows / sizeof kGameRows[0]), kDebugN = int(sizeof kDebugRows / sizeof kDebugRows[0]);
+constexpr int kExtraN = int(sizeof kExtraRows / sizeof kExtraRows[0]);
+// RL-NX (Stage176): shown as GAME, EXTRAS, DEBUG. The Debug tab keeps number 1 (the replay tool reads it from the log).
+enum Tab { kTabGame = 0, kTabDebug = 1, kTabExtras = 2 };
+constexpr int kTabOrder[] = {kTabGame, kTabExtras, kTabDebug};
+constexpr const int* tabRows(int tab) { return tab == kTabDebug ? kDebugRows : tab == kTabExtras ? kExtraRows : kGameRows; }
+constexpr int tabCount(int tab) { return tab == kTabDebug ? kDebugN : tab == kTabExtras ? kExtraN : kGameN; }
+constexpr bool isStickRow(int row) { return row == kStickSensitivity || row == kStickDeadzone || row == kStickCurve; }
 
 namespace {
 
 // The panel's state: written by the guest thread (menuDraw), read by the render worker (rl_nx_menu_draw).
 std::atomic<bool> s_open{false};
 std::atomic<int> s_sel{0};
-std::atomic<int> s_tab{0};         // RL-NX: 0 Game, 1 Debug
+std::atomic<int> s_tab{0};         // RL-NX: enum Tab
+std::atomic<int> s_stick[3];       // RL-NX (Stage176): what the stick rows show: sensitivity, deadzone, curve
+std::atomic<bool> s_skipping{false};  // RL-NX (Stage176): SKIPPING is shown while a cutscene runs flat out
 std::atomic<bool> s_debug{false};  // RL-NX: the Debug tab is shown (R2_DEBUG_MENU=1)
 std::atomic<bool> s_on[kRowCount];  // what each row shows; read back from the switch it drives (syncRows)
 bool s_synced = false;              // guest thread only
@@ -251,10 +268,33 @@ void setFmProbe(bool on) {
 }
 #endif
 
+// RL-NX (Stage176): the switch a cheat or skip row drives, a setting the game code has always read (settings.h), or nullptr.
+bool* extraSwitch(int row) {
+    rt::settings::Settings& s = rt::settings::get();
+    switch (row) {
+    case kInvincible: return &s.invincible;
+    case kInfiniteLives: return &s.infiniteLives;
+    case kInfiniteBombs: return &s.infiniteAmmo;
+    case kSkipLogos: return &s.skipLogos;
+    case kSkipCutscenes: return &s.skipCutscenes;
+    default: return nullptr;
+    }
+}
+
+// RL-NX (Stage176): what the stick rows show, from the settings input.cpp reads
+void syncStick() {
+    const rt::settings::Settings& s = rt::settings::get();
+    s_stick[0].store(s.stickSensitivity, std::memory_order_relaxed);
+    s_stick[1].store(s.stickDeadzone, std::memory_order_relaxed);
+    s_stick[2].store(int(s.stickCurve), std::memory_order_relaxed);
+}
+
 // Each row starts from the state its switch is really in: the counter from R2_FPS (on unless 0), the stats
 // lines from R2_STATS, the profiler from rlProfEnabled() (settings.ini profiler=1 or R2_PROFILE). The old
 // panel started every row at OFF, so the first A on a card with R2_STATS=1 "turned on" what was already on.
 void syncRows() {
+    for (int row = kInvincible; row <= kSkipCutscenes; ++row) s_on[row].store(*extraSwitch(row), std::memory_order_relaxed);  // RL-NX (Stage176)
+    syncStick();
     s_on[kFrameRate].store(swdk::overlay_fps_enabled(), std::memory_order_relaxed);
     s_on[kStatsLog].store(envOn("R2_STATS"), std::memory_order_relaxed);
     s_on[kProfiler].store(rlProfEnabled() != 0, std::memory_order_relaxed);
@@ -334,7 +374,7 @@ void syncRows() {
 // Delete it to go back to the defaults. PROFILER has no plain form without a time limit
 // (R2_PROFILE=<seconds>), so it is saved as R2_PROFILER and switched on from boot by menuApplyBootPrefs.
 constexpr const char* kPrefKeys[kRowCount] = {"R2_FPS", "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING",
-                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_DSP_THREAD", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_FM_RO_ALIAS", "R2_FM_DIRTY_FILL", "R2_VM_CHECK", "R2_FM_PROBE", "R2_STALL_TRACE", "R2_BRIDGE_TIMING", "R2_FM_VM_ALIAS", "R2_VTX_LAYOUT_CACHE", "R2_TEX_JOBS", "R2_NATIVE_GX", "R2_REGCALL", "R2_NATIVE_CACHE", "R2_VM_FRAME", "R2_NATIVE_REVERB", "R2_NATIVE_JOBS", "R2_NATIVE_FIFO", "R2_NATIVE_VECTORS", "R2_QPS_LOOP", "R2_UNIFORM_DIRECT", "R2_INDEX_PATTERNS", "R2_TERRAIN_TIMING", "R2_NATIVE_TERRAIN", "R2_INPUT_OWNER", "R2_LIGHT_CACHE", "R2_QPS_37DC", "R2_QPS_33C4", "R2_SLOW_LEAF", "R2_HOT_NATIVES", "R2_HOT_LIGHTS", "R2_HOT_COLLISION", "R2_HOT_CULLING", "R2_HOT_OBJECTS", "R2_HOT_DRAWING", "R2_HOT_RANKS", "R2_HOT_TERRAIN", "R2_HOT_LARGE", "R2_BRIDGE_BP_FAST", "R2_FIFO_LIGHT_BLOCK", "R2_GX_DECODED", "R2_GX_PREPARED", "R2_GX_TRANSLATOR", "R2_GX_SCHEDULED", "R2_GX_MESHES", "R2_NATIVE_SCENE", "R2_136_DETAIL", "R2_136_SPLIT", "R2_136_QUEUE", "R2_136_FAST", "R2_136_WAKE", "R2_136_CORE2", "R2_137_PACK", "R2_STAGE138"}; // RL-NX: // RL-NX: REG CALL preference // RL-NX: NATIVE GX preference  // RL-NX (Stage 16c): R2_FM_RO_ALIAS; (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
+                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_DSP_THREAD", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_FM_RO_ALIAS", "R2_FM_DIRTY_FILL", "R2_VM_CHECK", "R2_FM_PROBE", "R2_STALL_TRACE", "R2_BRIDGE_TIMING", "R2_FM_VM_ALIAS", "R2_VTX_LAYOUT_CACHE", "R2_TEX_JOBS", "R2_NATIVE_GX", "R2_REGCALL", "R2_NATIVE_CACHE", "R2_VM_FRAME", "R2_NATIVE_REVERB", "R2_NATIVE_JOBS", "R2_NATIVE_FIFO", "R2_NATIVE_VECTORS", "R2_QPS_LOOP", "R2_UNIFORM_DIRECT", "R2_INDEX_PATTERNS", "R2_TERRAIN_TIMING", "R2_NATIVE_TERRAIN", "R2_INPUT_OWNER", "R2_LIGHT_CACHE", "R2_QPS_37DC", "R2_QPS_33C4", "R2_SLOW_LEAF", "R2_HOT_NATIVES", "R2_HOT_LIGHTS", "R2_HOT_COLLISION", "R2_HOT_CULLING", "R2_HOT_OBJECTS", "R2_HOT_DRAWING", "R2_HOT_RANKS", "R2_HOT_TERRAIN", "R2_HOT_LARGE", "R2_BRIDGE_BP_FAST", "R2_FIFO_LIGHT_BLOCK", "R2_GX_DECODED", "R2_GX_PREPARED", "R2_GX_TRANSLATOR", "R2_GX_SCHEDULED", "R2_GX_MESHES", "R2_NATIVE_SCENE", "R2_136_DETAIL", "R2_136_SPLIT", "R2_136_QUEUE", "R2_136_FAST", "R2_136_WAKE", "R2_136_CORE2", "R2_137_PACK", "R2_STAGE138", "R2_INVINCIBLE", "R2_INFINITE_LIVES", "R2_INFINITE_BOMBS", "R2_SKIP_LOGOS", "R2_SKIP_CUTSCENES"}; // RL-NX: // RL-NX: REG CALL preference // RL-NX: NATIVE GX preference  // RL-NX (Stage 16c): R2_FM_RO_ALIAS; (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
 constexpr const char* kPrefDir = "sdmc:/switch/RogueLeader-NX/config";
 constexpr const char* kPrefPath = "sdmc:/switch/RogueLeader-NX/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
 constexpr const char* kPrefTmp = "sdmc:/switch/RogueLeader-NX/config/settings.cfg.tmp";
@@ -357,6 +397,9 @@ void savePrefs() {
             static constexpr const char* retired[] = {"R2_136_WINDOW", "R2_136_TEX", "R2_136_LAYOUT", "R2_136_INDEX", "R2_136_DRAW"};
             if (eq && !row) for (auto key : retired)
                 if (strlen(key) == size_t(eq - line) && !strncmp(line,key,eq-line)) { row=true; break; }
+            if (eq && !strncmp(line, "R2_RESOLUTION=", 14)) row = true;  // RL-NX (Stage170): written below, by name
+            if (eq) for (const char* key : {"R2_STICK_SENSITIVITY", "R2_STICK_DEADZONE", "R2_STICK_CURVE"})  // RL-NX (Stage176): as above
+                if (strlen(key) == size_t(eq - line) && !strncmp(line, key, eq - line)) row = true;
             if (!row) keep += line;
         }
         fclose(in);
@@ -368,6 +411,12 @@ void savePrefs() {
     }
     fprintf(f, "# RL-NX - settings. The - menu rows are written by the game whenever one is switched; other R2_* lines are kept as written.\n");
     for (int i = 0; i < kRowCount; i++) fprintf(f, "%s=%d\n", kPrefKeys[i], s_on[i].load(std::memory_order_relaxed) ? 1 : 0);
+    fprintf(f, "R2_RESOLUTION=%s\n", rlnx::resolution::kOptions[resolutionIndex()].key);  // RL-NX (Stage170)
+    {  // RL-NX (Stage176)
+        const rt::settings::Settings& s = rt::settings::get();
+        fprintf(f, "R2_STICK_SENSITIVITY=%d\nR2_STICK_DEADZONE=%d\nR2_STICK_CURVE=%s\n", s.stickSensitivity, s.stickDeadzone,
+                rlnx::stick::kCurveKeys[int(s.stickCurve)]);
+    }
     if (!keep.empty()) {
         fputs(keep.c_str(), f);
         if (keep.back() != '\n') fputc('\n', f);
@@ -381,6 +430,9 @@ void savePrefs() {
 
 void apply(int row, bool on) {
     switch (row) {
+    case kInvincible: case kInfiniteLives: case kInfiniteBombs: case kSkipLogos: case kSkipCutscenes:  // RL-NX (Stage176): at once
+        *extraSwitch(row) = on;
+        break;
     case kQps37: rt::setPsq37(on); break; // RL-NX:
     case kQps33: rt::setPsq33(on); break; // RL-NX:
     case kHotRanks: rt::setHotRanks(on); break; // RL-NX: Stage 48.
@@ -465,12 +517,23 @@ void apply(int row, bool on) {
     s_on[row].store(on, std::memory_order_relaxed);
     savePrefs();  // RL-NX: remembered for the next boot (config/settings.cfg)
     static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "dsp thread", "invert flight", "rumble", "game logging", "fm ro alias", "fm dirty fill", "vm check", "fm probe", "stall trace", "bridge timing", "fm vm alias",
-        "vertex layout cache", "tex jobs", "native gx", "reg call", "native cache", "vm frame", "native reverb", "native jobs", "native fifo", "native vectors", "qps loop", "uniform direct", "index patterns", "terrain timing", "native terrain", "input owner", "light cache", "qps 37dc", "qps 33c4", "slow leaf", "hot natives", "hot lights", "hot collision", "hot culling", "hot objects", "hot drawing", "hot ranks", "hot terrain", "hot large", "bridge bp fast", "fifo light block", "gx decoded", "gx prepared", "gx translator", "gx scheduled", "gx meshes", "native scene", "136 detail", "ubo split", "queue timing", "queue fast", "queue wake", "render core2", "optimization pack"}; // RL-NX: // RL-NX: // RL-NX: complete the row log names through NATIVE GX.  // RL-NX (Stage 16c): fm ro alias  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
+        "vertex layout cache", "tex jobs", "native gx", "reg call", "native cache", "vm frame", "native reverb", "native jobs", "native fifo", "native vectors", "qps loop", "uniform direct", "index patterns", "terrain timing", "native terrain", "input owner", "light cache", "qps 37dc", "qps 33c4", "slow leaf", "hot natives", "hot lights", "hot collision", "hot culling", "hot objects", "hot drawing", "hot ranks", "hot terrain", "hot large", "bridge bp fast", "fifo light block", "gx decoded", "gx prepared", "gx translator", "gx scheduled", "gx meshes", "native scene", "136 detail", "ubo split", "queue timing", "queue fast", "queue wake", "render core2", "optimization pack", "stage 142", "invincible", "infinite lives", "infinite bombs", "skip logos", "skip cutscenes"}; // RL-NX: // RL-NX: // RL-NX: complete the row log names through NATIVE GX.  // RL-NX (Stage 16c): fm ro alias  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
     rt::logf("menu", "perf: %s %s", kLogNames[row], on ? "on" : "off");
 }
 
-// One frame of input: a Minus tap toggles the panel, up/down move, A switches the row; left/right or L/R change tab
-// (when the Debug tab is shown) - only while the panel is open, so the controller is the game's again the moment it closes.
+// RL-NX (Stage176): a stick row moved one step (settings input.cpp reads at its next poll)
+void changeStick(int row, int dir, bool wrap) {
+    using namespace rlnx::stick;
+    rt::settings::Settings& s = rt::settings::get();
+    if (row == kStickSensitivity) s.stickSensitivity = step(kSensitivity, s.stickSensitivity, dir, wrap);
+    else if (row == kStickDeadzone) s.stickDeadzone = s.cStickDeadzone = step(kDeadzone, s.stickDeadzone, dir, wrap);
+    else s.stickCurve = rt::settings::StickCurve((int(s.stickCurve) + dir + kCurveCount) % kCurveCount);
+    syncStick();
+    savePrefs();
+    rt::logf("menu", "stick: sensitivity %d deadzone %d curve %s", s.stickSensitivity, s.stickDeadzone, kCurveKeys[int(s.stickCurve)]);
+}
+
+// One frame of input: a Minus tap toggles the panel, up/down move, A switches the row; left/right or L/R change tab - only while the panel is open, so the controller is the game's again the moment it closes.
 void pollPad() {
     if (hotkeys::padEdge(hotkeys::PadMinus)) {
         const bool open = !s_open.load(std::memory_order_relaxed);
@@ -483,18 +546,27 @@ void pollPad() {
     // Presses made while the panel is closed are consumed here too, so none fires on the frame it opens.
     const bool up = hotkeys::padEdge(hotkeys::PadUp), down = hotkeys::padEdge(hotkeys::PadDown);
     const bool sw = hotkeys::padEdge(hotkeys::PadA);
-    const bool flip = hotkeys::padEdge(hotkeys::PadLeft) | hotkeys::padEdge(hotkeys::PadRight) | hotkeys::padEdge(hotkeys::PadL) |
-                      hotkeys::padEdge(hotkeys::PadR);
+    // RL-NX (Stage176): three tabs, so left and right are different directions; on a stick row they change its value
+    const bool left = hotkeys::padEdge(hotkeys::PadLeft), right = hotkeys::padEdge(hotkeys::PadRight);
+    const bool tabL = hotkeys::padEdge(hotkeys::PadL), tabR = hotkeys::padEdge(hotkeys::PadR);
     if (!s_open.load(std::memory_order_relaxed)) return;
     int tab = s_tab.load(std::memory_order_relaxed);
-    if (flip && s_debug.load(std::memory_order_relaxed)) {
-        tab = 1 - tab;
+    const int here = tabRows(tab)[s_sel.load(std::memory_order_relaxed) % tabCount(tab)];
+    if (isStickRow(here) && left != right) {
+        changeStick(here, right ? 1 : -1, false);
+        return;
+    }
+    if (const int dir = int(right || tabR) - int(left || tabL); dir != 0) {
+        const int shown = s_debug.load(std::memory_order_relaxed) ? 3 : 2;
+        int at = 0;
+        while (at < shown - 1 && kTabOrder[at] != tab) ++at;
+        tab = kTabOrder[(at + dir + shown) % shown];
         s_tab.store(tab, std::memory_order_relaxed);
         s_sel.store(0, std::memory_order_relaxed);
         return;
     }
-    const int n = tab == 0 ? kGameN : kDebugN;
-    const int* rows = tab == 0 ? kGameRows : kDebugRows;
+    const int n = tabCount(tab);
+    const int* rows = tabRows(tab);
     int sel = s_sel.load(std::memory_order_relaxed);
     if (sel >= n) sel = 0;
     if (up) sel = (sel + n - 1) % n;
@@ -504,6 +576,12 @@ void pollPad() {
     s_sel.store(sel, std::memory_order_relaxed);
     if (sw) {
         if (rows[sel] == kUpdate) rlUpdaterActivate();  // RL-NX: check / download / install + restart, one step a press
+        else if (rows[sel] == kResolution) {  // RL-NX (Stage170): A steps through the list; saved at once, applied shortly after
+            setResolution((resolutionIndex() + 1) % rlnx::resolution::kCount);
+            savePrefs();
+            rt::logf("menu", "resolution %s", rlnx::resolution::kOptions[resolutionIndex()].key);
+        }
+        else if (isStickRow(rows[sel])) changeStick(rows[sel], 1, true);  // RL-NX (Stage176): A goes round
         else if (rows[sel] == kInputRecord || rows[sel] == kInputReplay)
             rt::input::tapeAction(rows[sel] == kInputReplay); // RL-NX: guest thread, while menu is open.
         else apply(rows[sel], !s_on[rows[sel]].load(std::memory_order_relaxed));
@@ -528,6 +606,7 @@ void menuDraw() {
         }
     }
     pollPad();
+    s_skipping.store(rt::cinematicSkip(), std::memory_order_relaxed);  // RL-NX (Stage176)
 }
 
 // (gx_bridge.h) input.cpp and hotkeys.cpp ask this: while the panel is open the game must not see the pad
@@ -561,6 +640,15 @@ void menuLoadPrefs() {
 // RL-NX: the rows that are switched by a call rather than read from the environment, once their switches exist
 // (main_switch.cpp, after the profiler's init).
 void menuApplyBootPrefs() {
+    {  // RL-NX (Stage176): the Extras tab. Off, and the stick as it always was, unless settings.cfg says otherwise
+        for (int row = kInvincible; row <= kSkipCutscenes; ++row) *extraSwitch(row) = envOn(kPrefKeys[row]);
+        rt::settings::Settings& s = rt::settings::get();
+        s.stickSensitivity = rlnx::stick::parse(rlnx::stick::kSensitivity, getenv("R2_STICK_SENSITIVITY"));
+        s.stickDeadzone = s.cStickDeadzone = rlnx::stick::parse(rlnx::stick::kDeadzone, getenv("R2_STICK_DEADZONE"));
+        s.stickCurve = rt::settings::StickCurve(rlnx::stick::parseCurve(getenv("R2_STICK_CURVE")));
+        rt::logf("opts", "extras: invincible %d lives %d bombs %d skip logos %d cutscenes %d; stick sensitivity %d deadzone %d curve %s", s.invincible,
+                 s.infiniteLives, s.infiniteAmmo, s.skipLogos, s.skipCutscenes, s.stickSensitivity, s.stickDeadzone, rlnx::stick::kCurveKeys[int(s.stickCurve)]);
+    }
     rt::setPsq37(envOn("R2_QPS_37DC")); // RL-NX: Stage 39 default off until an explicit A/B.
     rt::setPsq33(envOn("R2_QPS_33C4")); // RL-NX:
     rt::hotRanksBoot(!getenv("R2_HOT_RANKS") || envOn("R2_HOT_RANKS")); // RL-NX: Stage 48.
@@ -651,7 +739,18 @@ void menuApplyBootPrefs() {
 // text pass's 768-cell budget. The panel's fills are opaque so the layered rectangles do not tint each other.
 extern "C" bool rl_nx_menu_draw() {
     using namespace rt::gfx;
-    if (!s_open.load(std::memory_order_relaxed)) return false;
+    if (!s_open.load(std::memory_order_relaxed)) {
+        // RL-NX (Stage176): nothing else is drawn while a cutscene is skipped, so say what is going on
+        if (!s_skipping.load(std::memory_order_relaxed)) return false;
+        static const float kFg[4] = {1.0f, 0.85f, 0.35f, 1.0f}, kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        int w = 0, h = 0;
+        swdk::surface_size(&w, &h);
+        if (w <= 0 || h <= 0) return false;
+        const int sc = h / 120 < 3 ? 3 : h / 120;
+        const char* text[1] = {"SKIPPING"};
+        swdk::draw_text((w - (8 * 4 + 1) * sc) / 2, (h - 6 * sc) / 2, sc, text, 1, kFg, kBlack);
+        return true;
+    }
     static const float kGold[4] = {1.0f, 0.85f, 0.35f, 1.0f};
     static const float kText[4] = {0.92f, 0.95f, 1.0f, 1.0f};
     static const float kDim[4] = {0.55f, 0.60f, 0.72f, 1.0f};
@@ -659,12 +758,12 @@ extern "C" bool rl_nx_menu_draw() {
     static const float kBg[4] = {0.02f, 0.04f, 0.09f, 1.0f};
     static const float kBgRow[4] = {0.10f, 0.16f, 0.30f, 1.0f};
     static const float kLine[4] = {0.30f, 0.42f, 0.70f, 1.0f};
-    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
+    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142", "INVINCIBILITY", "INFINITE LIVES", "INFINITE BOMBS", "SKIP LOGOS", "SKIP CUTSCENES"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
 
     const bool debug = s_debug.load(std::memory_order_relaxed);
-    const int tab = debug ? s_tab.load(std::memory_order_relaxed) : 0;
-    const int n = tab == 0 ? kGameN : kDebugN;
-    const int* rows = tab == 0 ? kGameRows : kDebugRows;
+    const int tab = s_tab.load(std::memory_order_relaxed);
+    const int n = tabCount(tab);
+    const int* rows = tabRows(tab);
     const int sel = s_sel.load(std::memory_order_relaxed);
 
     int sw = 0, sh = 0;
@@ -683,8 +782,8 @@ extern "C" bool rl_nx_menu_draw() {
     const int inset = border + 2 + frame + 2 + pad;  // panel edge to content
     const int contentW = 30 * cw;
     const int footH = 6 * fs + 7;
-    const int nFoot = (debug ? 2 : 1) + 1;      // the button lines, then the version line
-    const int fixedH = 2 * inset + lineH + (debug ? lineH : 0) + 2 * rule + nFoot * footH;
+    const int nFoot = 3;                        // the button lines, then the version line (RL-NX Stage176: the tabs are always shown)
+    const int fixedH = 2 * inset + 2 * lineH + 2 * rule + nFoot * footH;
     int vis = (sh * 94 / 100 - fixedH) / lineH;
     if (vis > n) vis = n;
     if (vis < 3) vis = 3;
@@ -711,20 +810,24 @@ extern "C" bool rl_nx_menu_draw() {
     };
     centred(debug ? "ROGUELEADER-NX DEBUG OPTIONS" : "ROGUELEADER-NX OPTIONS", scale, y, kGold, kBg);
     y += lineH;
-    if (debug) {
-        const char* g = " GAME ";
-        const char* d = " DEBUG ";
-        const int gw = (int(strlen(g)) * 4 + 1) * scale, dw = (int(strlen(d)) * 4 + 1) * scale, gap = 3 * scale;
-        const int tx = x0 + (W - (gw + gap + dw)) / 2;
-        const char* gl[1] = {g};
-        const char* dl[1] = {d};
-        swdk::draw_text(tx, y, scale, gl, 1, tab == 0 ? kGold : kDim, tab == 0 ? kBgRow : kBg);
-        swdk::draw_text(tx + gw + gap, y, scale, dl, 1, tab == 1 ? kGold : kDim, tab == 1 ? kBgRow : kBg);
+    {  // RL-NX (Stage176): GAME, EXTRAS and (R2_DEBUG_MENU=1) DEBUG. From the left edge when the row range needs the room.
+        static const char* const kTabNames[] = {" GAME ", " DEBUG ", " EXTRAS "};  // by enum Tab
+        const int shown = debug ? 3 : 2, gap = 3 * scale;
+        int total = gap * (shown - 1);
+        for (int i = 0; i < shown; i++) total += (int(strlen(kTabNames[kTabOrder[i]])) * 4 + 1) * scale;
+        int tx = debug ? cx : x0 + (W - total) / 2;
+        for (int i = 0; i < shown; i++) {
+            const int id = kTabOrder[i];
+            const char* t[1] = {kTabNames[id]};
+            swdk::draw_text(tx, y, scale, t, 1, tab == id ? kGold : kDim, tab == id ? kBgRow : kBg);
+            tx += (int(strlen(t[0])) * 4 + 1) * scale + gap;
+        }
         if (vis < n) {  // scrolled: which rows are on show
             char rng[24];
+            const int rs = fs - 1;
             snprintf(rng, sizeof rng, "%d-%d/%d", off + 1, off + vis, n);
             const char* rl[1] = {rng};
-            swdk::draw_text(x0 + W - inset - (int(strlen(rng)) * 4 + 1) * fs, y + (lineH - 6 * fs) / 2, fs, rl, 1, kDim, kBg);
+            swdk::draw_text(x0 + W - inset - (int(strlen(rng)) * 4 + 1) * rs, y + (lineH - 6 * rs) / 2, rs, rl, 1, kDim, kBg);
         }
         y += lineH;
     }
@@ -737,11 +840,24 @@ extern "C" bool rl_nx_menu_draw() {
         const int rowY = y + k * lineH;
         if (here) swdk::draw_rect(cx - pad / 2, rowY - 2, contentW + pad, lineH, kBgRow);
         char buf[40];
-        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : kNames[r]);
+        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : r == kResolution ? "RESOLUTION" : r == kStickSensitivity ? "STICK SENSITIVITY" : r == kStickDeadzone ? "STICK DEADZONE" : r == kStickCurve ? "STICK RESPONSE" : kNames[r]);
         const char* lines[1] = {buf};
         swdk::draw_text(cx, rowY, scale, lines, 1, here ? kGold : kText, here ? kBgRow : kBg);
         if (r == kInputRecord || r == kInputReplay) { // RL-NX: atomic status for the render worker.
             const char* val[1] = {rt::input::tapeStatus(r == kInputReplay)};
+            swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
+            continue;
+        }
+        if (r == kResolution) {  // RL-NX (Stage170)
+            const char* val[1] = {rlnx::resolution::kOptions[resolutionIndex()].label};
+            swdk::draw_text(cx + 16 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
+            continue;
+        }
+        if (isStickRow(r)) {  // RL-NX (Stage176)
+            char num[12];
+            const int v = s_stick[r - kStickSensitivity].load(std::memory_order_relaxed);
+            snprintf(num, sizeof num, "%d%%", v);
+            const char* val[1] = {r == kStickCurve ? rlnx::stick::kCurveLabels[v] : num};
             swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
             continue;
         }
@@ -772,8 +888,22 @@ extern "C" bool rl_nx_menu_draw() {
     y += vis * lineH;
     swdk::draw_rect(cx, y, contentW, scale, kLine);
     y += rule;
-    centred("UP/DOWN MOVE   A SWITCH   - CLOSE", fs, y, kText, kBg);
-    if (debug) centred("L/R OR LEFT/RIGHT: GAME / DEBUG", fs, y + footH, kText, kBg);
+    // RL-NX (Stage176): the first line says what the selected extra does, 35 characters at most
+    const char* help = "UP/DOWN MOVE   A SWITCH   - CLOSE";
+    const int now = rows[sel % n];
+    switch (now) {
+    case kInvincible: help = "YOUR SHIP CANNOT BE DESTROYED"; break;
+    case kInfiniteLives: help = "LOST SHIPS DO NOT COUNT"; break;
+    case kInfiniteBombs: help = "BOMBS, TORPEDOES, MISSILES REFILL"; break;
+    case kSkipLogos: help = "FAST START, FROM THE NEXT LAUNCH"; break;
+    case kSkipCutscenes: help = "PRESS B IN A CUTSCENE TO SKIP IT"; break;
+    case kStickSensitivity: help = "HIGHER: FULL TURN COMES SOONER"; break;
+    case kStickDeadzone: help = "RAISE IT IF YOUR SHIP DRIFTS"; break;
+    case kStickCurve: help = "SMOOTH IS GENTLE NEAR THE CENTRE"; break;
+    default: break;
+    }
+    centred(help, fs, y, kText, kBg);
+    centred(isStickRow(now) ? "LEFT/RIGHT: CHANGE   L/R: TABS" : "L/R OR LEFT/RIGHT: TABS", fs, y + footH, kText, kBg);
     {  // RL-NX (2026-11-27): version and build, e.g. V0.1.0 4561 (main_switch.cpp; the build number counts build.sh runs)
         char ver[48];
         snprintf(ver, sizeof ver, "%s", rl_nx_version_label);

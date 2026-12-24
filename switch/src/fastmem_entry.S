@@ -12,13 +12,19 @@
 // context, which saves the FP registers and calls rl_fm_slow (memory_switch.cpp: decodes the access, runs it
 // through rdSlow/wrSlow, writes the loaded value into the record, moves the record's pc past the instruction).
 // rdSlow may run guest code (a VM page fault), and that may fault again: each fault has its own record, so they
-// nest. The trampoline then executes a udf at rl_fm_tramp_exit; that exception restores the record's context
-// (pstate included) and resumes the thread after the access. If rl_fm_slow cannot decode the instruction, the
+// nest. RL-NX (Stage169): the trampoline then loads the record's context itself and branches to the instruction
+// after the access through x18, in user mode; see the note at its end. If rl_fm_slow cannot decode the instruction, the
 // instruction runs again unchanged and its second fault goes to libnx's handler (the crash report) with the
 // original context (g_rlFmPassPc). Every other exception goes to libnx's code, copied unchanged below.
 //
 // Record (FmRec in memory_switch.cpp): x0-x30 at 0x000, sp 0x0F8, pc 0x100, pstate 0x108, far 0x110, esr 0x118,
-// q0-q31 0x120, fpsr 0x320, fpcr 0x328. It sits 0x380 bytes below the faulting sp (AArch64 has no red zone).
+// q0-q31 0x120, fpsr 0x320, fpcr 0x328, check copy of q0-q31 0x330. It sits 0x540 bytes below the faulting sp
+// (AArch64 has no red zone).
+// RL-NX (Stage168): the vector registers are saved in the exception itself, before anything can touch them, and
+// put back when the trampoline ends. The trampoline's own view (0x330) is compared with that copy in rl_fm_slow.
+// Build 4942 saw one such loss in 21,764 faults: q0-q7, q16 and q17 held another thread's values after
+// svcReturnFromException. A system call does not promise to keep the caller-saved vector registers, so
+// RL-NX (Stage169) makes no system call once the thread's own registers are loaded.
 
     // weak, as in libnx: the port may not define a C handler (then crashes go to the kernel as before)
     .weak __libnx_exception_handler
@@ -34,12 +40,14 @@ g_rlFmPassPc:
     .global __libnx_exception_entry
     .type __libnx_exception_entry, %function
 __libnx_exception_entry:
-    cbz     x1, .Lorig
+    // RL-NX (Stage174): hbloader sends exceptions to the copy of the program it loaded. If the program runs from its
+    // 2 MiB copy (pages_switch.c), go there: its start code comes straight back here in that copy. x0-x8 are free.
+    adrp    x2, g_rlPagesEntry
+    ldr     x2, [x2, :lo12:g_rlPagesEntry]
+    cbz     x2, 0f
+    br      x2
+0:  cbz     x1, .Lorig
     ldr     x2, [x1, #0x58]                 // pc
-    adrp    x3, rl_fm_tramp_exit
-    add     x3, x3, :lo12:rl_fm_tramp_exit
-    cmp     x2, x3
-    b.eq    .Lexit
     cmp     w0, #0x101                      // data abort
     b.ne    .Lorig
     adrp    x3, g_rlFmBase
@@ -56,7 +64,7 @@ __libnx_exception_entry:
     str     xzr, [x3, :lo12:g_rlFmPassPc]
     b       .Lorig                          // rl_fm_slow could not run it: report it
 1:  ldr     x5, [x1, #0x50]                 // the record, below the thread's sp
-    sub     x5, x5, #0x380
+    sub     x5, x5, #0x540
     and     x5, x5, #~15
     ldp     x6, x7, [x1, #0x00]
     stp     x6, x7, [x5, #0x00]
@@ -90,46 +98,28 @@ __libnx_exception_entry:
     str     x6, [x5, #0x110]
     ldr     w6, [x1, #0x6C]                 // esr
     str     x6, [x5, #0x118]
+    add     x6, x5, #0x120                  // RL-NX (Stage168): the thread's own vector registers
+    stp     q0, q1, [x6, #0x000]
+    stp     q2, q3, [x6, #0x020]
+    stp     q4, q5, [x6, #0x040]
+    stp     q6, q7, [x6, #0x060]
+    stp     q8, q9, [x6, #0x080]
+    stp     q10, q11, [x6, #0x0A0]
+    stp     q12, q13, [x6, #0x0C0]
+    stp     q14, q15, [x6, #0x0E0]
+    stp     q16, q17, [x6, #0x100]
+    stp     q18, q19, [x6, #0x120]
+    stp     q20, q21, [x6, #0x140]
+    stp     q22, q23, [x6, #0x160]
+    stp     q24, q25, [x6, #0x180]
+    stp     q26, q27, [x6, #0x1A0]
+    stp     q28, q29, [x6, #0x1C0]
+    stp     q30, q31, [x6, #0x1E0]
     str     x5, [x1, #0x00]                 // resume in the trampoline: x0 = sp = the record
     str     x5, [x1, #0x50]
     adrp    x6, rl_fm_tramp
     add     x6, x6, :lo12:rl_fm_tramp
     str     x6, [x1, #0x58]
-    mov     w0, #0
-    bl      svcReturnFromException
-    b       .
-
-.Lexit:                                     // the trampoline is done; x19 is its record
-    mov     x5, x19
-    ldp     x6, x7, [x5, #0x00]
-    stp     x6, x7, [x1, #0x00]
-    ldp     x6, x7, [x5, #0x10]
-    stp     x6, x7, [x1, #0x10]
-    ldp     x6, x7, [x5, #0x20]
-    stp     x6, x7, [x1, #0x20]
-    ldp     x6, x7, [x5, #0x30]
-    stp     x6, x7, [x1, #0x30]
-    ldr     x6, [x5, #0x40]
-    str     x6, [x1, #0x40]
-    ldr     x6, [x5, #0xF0]
-    str     x6, [x1, #0x48]                 // lr
-    ldr     x6, [x5, #0xF8]
-    str     x6, [x1, #0x50]                 // sp
-    ldr     x6, [x5, #0x100]
-    str     x6, [x1, #0x58]                 // pc
-    ldr     x6, [x5, #0x108]
-    str     w6, [x1, #0x60]                 // pstate
-    ldp     x9, x10, [x5, #0x48]
-    ldp     x11, x12, [x5, #0x58]
-    ldp     x13, x14, [x5, #0x68]
-    ldp     x15, x16, [x5, #0x78]
-    ldp     x17, x18, [x5, #0x88]
-    ldp     x19, x20, [x5, #0x98]
-    ldp     x21, x22, [x5, #0xA8]
-    ldp     x23, x24, [x5, #0xB8]
-    ldp     x25, x26, [x5, #0xC8]
-    ldp     x27, x28, [x5, #0xD8]
-    ldr     x29, [x5, #0xE8]
     mov     w0, #0
     bl      svcReturnFromException
     b       .
@@ -261,7 +251,7 @@ __libnx_exception_entry:
     .type rl_fm_tramp, %function
 rl_fm_tramp:
     mov     x19, x0                         // (x19 itself is in the record)
-    add     x2, x19, #0x120
+    add     x2, x19, #0x330                 // RL-NX (Stage168): the check copy; rl_fm_slow compares it
     stp     q0, q1, [x2, #0x000]
     stp     q2, q3, [x2, #0x020]
     stp     q4, q5, [x2, #0x040]
@@ -309,7 +299,29 @@ rl_fm_tramp:
     ldp     q26, q27, [x2, #0x1A0]
     ldp     q28, q29, [x2, #0x1C0]
     ldp     q30, q31, [x2, #0x1E0]
-    .global rl_fm_tramp_exit
-rl_fm_tramp_exit:
-    udf     #0
+    // RL-NX (Stage169): back to the thread in user mode. Every compilation unit that can fault (game, runtime,
+    // rl_entry) is built with -ffixed-x18, so x18 is free here and is the one register that does not come back.
+    // Memory below the thread's sp stays intact: Horizon has no signals and this thread cannot fault here.
+    mov     x18, x19
+    ldr     x2, [x18, #0x108]
+    msr     nzcv, x2
+    ldr     x2, [x18, #0xF8]
+    mov     sp, x2
+    ldp     x0, x1, [x18, #0x00]
+    ldp     x2, x3, [x18, #0x10]
+    ldp     x4, x5, [x18, #0x20]
+    ldp     x6, x7, [x18, #0x30]
+    ldp     x8, x9, [x18, #0x40]
+    ldp     x10, x11, [x18, #0x50]
+    ldp     x12, x13, [x18, #0x60]
+    ldp     x14, x15, [x18, #0x70]
+    ldp     x16, x17, [x18, #0x80]
+    ldp     x19, x20, [x18, #0x98]
+    ldp     x21, x22, [x18, #0xA8]
+    ldp     x23, x24, [x18, #0xB8]
+    ldp     x25, x26, [x18, #0xC8]
+    ldp     x27, x28, [x18, #0xD8]
+    ldp     x29, x30, [x18, #0xE8]
+    ldr     x18, [x18, #0x100]
+    br      x18
     .size rl_fm_tramp, . - rl_fm_tramp

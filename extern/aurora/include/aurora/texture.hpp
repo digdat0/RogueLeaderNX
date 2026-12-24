@@ -97,6 +97,11 @@ void set_replacement_priority_floor(int32_t floor);
 // RL-NX (Stage 12): a file replacement larger than maxSize in either dimension drops its top mip levels until it
 // fits (0: no limit, the default). Applies to textures loaded after the call.
 void set_replacement_max_size(uint32_t maxSize);
+// RL-NX (Stage169): replacement textures held now (bytes), and unloads / loads refused by the memory limit so far.
+struct ReplacementCacheUsage {
+  uint64_t bytes = 0, unloads = 0, refused = 0;
+};
+ReplacementCacheUsage replacement_cache_usage() noexcept;
 
 ReplacementGroup load_replacement_directory(const std::filesystem::path& root, ReplacementOptions options = {});
 void reload_replacement_directory(const std::filesystem::path& root, ReplacementGroup& group,

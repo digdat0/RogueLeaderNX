@@ -19,9 +19,11 @@
 #include <algorithm>
 #include <atomic>  // RL-NX: the - menu's latched edges
 #include <array>
+#include <cstdlib>  // RL-NX (Stage178): std::abs
 #include <vector>
 
 #include "hw/gx_fifo.h"
+#include "menu_stick.h"  // RL-NX (Stage178)
 #include "mods.h"
 #include "runtime.h"
 #include "savestate.h"
@@ -93,12 +95,15 @@ bool contains(const Set& held, const Set& combo) {
     return true;
 }
 
+int s_leftStickY = 0;  // RL-NX (Stage178): for the - menu, from the same query as the buttons; not in the set, which would make a flown stick part of every combination
+
 Set heldPad() {
     static Set last;  // while the input thread updates the controllers (a device scan can take seconds)
     input::JoystickAccess joy;
     if (!joy) return last;
     Set s;
     int n = 0;
+    s_leftStickY = 0;  // RL-NX (Stage178)
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (!ids) return last = s;
     for (int i = 0; i < n; i++) {
@@ -106,6 +111,8 @@ Set heldPad() {
         if (!g) continue;
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; b++)
             if (SDL_GetGamepadButton(g, SDL_GamepadButton(b))) s.push_back(b);
+        // RL-NX (Stage178): of several controllers, the stick pushed furthest
+        if (const int y = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY); std::abs(y) > std::abs(s_leftStickY)) s_leftStickY = y;
         for (SDL_GamepadAxis a : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER})
             if (SDL_GetGamepadAxis(g, a) > 16000) s.push_back(kAxis + int(a));
     }
@@ -338,6 +345,12 @@ void pollMenuPad(const Set& held) {
         if (now && !s_lastMenuPad[size_t(i)]) s_padEdge[size_t(i)].store(true, std::memory_order_relaxed);
         s_lastMenuPad[size_t(i)] = now;
     }
+    // RL-NX (Stage178): the left stick pushed up or down is a press of the d-pad. A stick still held from flying when
+    // the menu opens moves nothing: its push was latched, and dropped, while the menu was closed.
+    static int lastStick = 0;
+    const int stick = rlnx::menu_stick::direction(lastStick, s_leftStickY);
+    if (stick != 0 && stick != lastStick && !minus) s_padEdge[size_t(stick < 0 ? PadUp : PadDown)].store(true, std::memory_order_relaxed);
+    lastStick = stick;
 }
 }  // namespace
 

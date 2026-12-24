@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstdlib> // RL-NX (Stage167): getenv
 #include <cstring>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -789,6 +789,21 @@ void hle_BoneEvalHot(Ctx& c) {
             continue;
         }
         const u32 boneId = cmd & 0x3FFFu;
+        // RL-NX (Stage168): hints for the next bone while this one is computed. The rotation order in the metadata table was
+        // the largest stall here (0.045 ms/frame in 4931). A parent marker (0x8000) always has a command after it.
+        {
+            u32 ahead = rd16F(M, cmdPtr + 2u);
+            if (ahead != 0xFFFFu && (ahead & 0x8000u)) ahead = rd16F(M, cmdPtr + 4u);
+            if (!(ahead & 0x8000u)) {
+                const u32 id = ahead & 0x3FFFu;
+                const bool joint = (ahead & 0x4000u) != 0u;
+                const u32 meta = joint ? jointMetaBase + id * 84u + 0x50u : nodeMetaBase + id * 104u + 0x64u;
+                const u32 bone = joint ? jointArrBase + id * 80u : nodeArrBase + id * 100u;
+                __builtin_prefetch(M + meta, 0, 3);
+                __builtin_prefetch(M + bone, 0, 3);
+                __builtin_prefetch(M + bone + 64u, 0, 3);
+            }
+        }
         if (cmd & 0x4000u) {
             // Joint (80-byte struct -> TrsToMtx1)
             const u32 j = jointArrBase + boneId * 80u;
@@ -1023,7 +1038,7 @@ void hle_ModelRenderHot(Ctx& c) {
     alignas(16) float mvF[12];
     const u8* const mvPtr = spineRead(mvMtx, 48u);
     bool mvFinite = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     float32x4_t mvCx{}, mvCy{}, mvCz{}, mvCt{};
     if (mvPtr) [[likely]] {
         const uint8x16_t raw0 = vld1q_u8(mvPtr + 0);
@@ -1059,7 +1074,7 @@ void hle_ModelRenderHot(Ctx& c) {
     }
 
     bool cullHoisted = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     float32x4_t frPa{}, frPb{}, frPc{}, frPd{};
     float frNearZ = 0.0f, frScale = 0.0f;
     if (!(flags & 0x41u) && !g_trace && !RT_WATCHING() && c.gqr[0] == 0u && !g_oracleIo) [[likely]] {
@@ -1087,7 +1102,7 @@ void hle_ModelRenderHot(Ctx& c) {
     }
 #endif
     auto submeshVisible = [&](u32 desc, u32 smMtx, bool isMv, u32 lr) -> bool {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
         if (cullHoisted && !g_irqPending) [[likely]] {
             const u8* const bAddrPtr = spineRead(desc + 32u, 4u);
             if (bAddrPtr) [[likely]] {

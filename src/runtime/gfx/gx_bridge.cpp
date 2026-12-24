@@ -1,6 +1,8 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../../../switch/deko/stage136.h"
+#include "index_scan.h" // RL-NX (Stage175)
+#include "resolution.h"  // RL-NX (Stage170)
 #include "../hw/grid_run.h"
 #endif
 // Renders the game's GX command stream with Aurora.
@@ -28,7 +30,7 @@
 #include <aurora/gfx.h>
 #include <aurora/gfx.hpp>
 #include <dolphin/gx/GXStruct.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PCTEST)
 #include <arm_neon.h>
 #endif
 #ifdef __SWITCH__
@@ -74,6 +76,7 @@ extern "C" void rlnxRelaunchTeardown(void);  // relaunch_switch.cpp, does not re
 #include <unordered_set>
 
 #include "../../../extern/aurora/lib/gx/fifo.hpp"
+#include "../../../extern/aurora/lib/gx/tile_packet.hpp" // RL-NX (Stage173)
 #include "../../../extern/aurora/lib/gx/native_translator.hpp" // RL-NX: Stage71 no rewritten command stream.
 
 #ifdef _WIN32
@@ -116,6 +119,9 @@ extern "C" void rlnxBridgeThreadStarted(void);
 #endif
 
 // RL-NX (Stage 12): Aurora's texture counters (lib/gx/texture.hpp, which needs abseil): declared here as mods.cpp does
+#if defined(__SWITCH__)
+extern "C" void rlnxPresentBars(int on);  // RL-NX (Stage170): switch/deko/backend_present.cpp
+#endif
 namespace aurora::gx {
 struct TextureStats {
     uint64_t uploadBytes = 0, hashedBytes = 0, objectHits = 0, contentHits = 0, replacementHits = 0, misses = 0, evictions = 0;
@@ -125,6 +131,7 @@ struct TextureStats {
 const TextureStats& texture_stats() noexcept;
 }  // namespace aurora::gx
 
+extern "C" void rlnxTerrainWait(const void* data, size_t size); // RL-NX (Stage173): hle_terrain_build.cpp
 namespace rt::gfx {
 #ifdef __SWITCH__
 // RL-NX: Worker-local nesting makes the emitted buckets exclusive. Only the reporter reads the totals.
@@ -180,6 +187,12 @@ u32 s_bp[256] = {};
 u32 s_vcdLo = 0, s_vcdHi = 0, s_vatA[8] = {}, s_vatB[8] = {}, s_vatC[8] = {};
 u8 s_vtxLayoutDirtyMask = 0xFF; // RL-NX (Stage152): per-format dirty mask gating prepareArrays() register compare.
 u32 s_cpMtxA = 0;         // CP 0x30: position matrix index (draws without per-vertex indices)
+// RL-NX (Stage171): Aurora's 2D / fill-screen modes as last sent. While one is on, the fast draw paths must not run: only
+// the slow path ends it. (After the reticle, all HUD frames stayed stretched in the 16:9 modes.)
+bool s_screenSpaceSent = false, s_fillSent = false;
+// RL-NX (Stage171): keep s_xfMtx current although the fast paths do not need it: 16:9, outside flight, for cardFill (and
+// xwingDraw under s_menuTiling). Without it the menu's X-wing mirrored its wings about a stale axis.
+bool s_shadowMtx = false, s_hudAnchored = false;
 float s_xfMtx[256] = {};  // XF 0x000-0x0FF: position/texture matrices (where sprites are, drawExtentX)
 // RL-NX: a position matrix, kept inside that shadow. `(s_cpMtxA & 0x3F) * 4` reaches word 252, so its
 // m[8..11] read past the end, and a per-vertex matrix index byte reaches 255 (85 * 12); both handed the
@@ -277,7 +290,10 @@ void outXfWords(u16 addr,std::span<const u32> words){
  outXf(addr,{data,words.size()*4});
 }
 void outTlut(u8 idx,const void* data,u32 fmt,u16 count,u32 id,u32 version){if(native::active()){native::tlut(idx,data,fmt,count,id,version);return;}aur(GX_AURORA_LOAD_TLUT);fifo::write_u8(idx);fifo::write_u64(reinterpret_cast<u64>(data));fifo::write_u32(fmt);fifo::write_u16(count);fifo::write_u32(id);fifo::write_u32(version);}
-void outTexture(u8 idx,const void* data,u32 w,u32 h,u32 fmt,u32 tlut,bool mips,u32 id,u32 version){if(native::active()){native::texture(idx,data,w,h,fmt,tlut,mips,id,version);return;}aur(GX_AURORA_LOAD_TEXOBJ);fifo::write_u8(idx);fifo::write_u64(reinterpret_cast<u64>(data));fifo::write_u32(w);fifo::write_u32(h);fifo::write_u32(fmt);fifo::write_u32(tlut);fifo::write_u8(mips);fifo::write_u32(id);fifo::write_u32(version);}
+static rlnx::tiles::Texture* s_tileTexture=nullptr; // RL-NX (Stage173): prepareTextures() for a tile packet's group: the texture goes here
+void outTexture(u8 idx,const void* data,u32 w,u32 h,u32 fmt,u32 tlut,bool mips,u32 id,u32 version){
+if(s_tileTexture){auto& t=*s_tileTexture;t.width=w;t.height=h;t.format=fmt;t.tlut=tlut;t.id=id;t.version=version;t.data=reinterpret_cast<u64>(data);t.map=idx;t.mips=mips;t.present=1;return;}
+if(native::active()){native::texture(idx,data,w,h,fmt,tlut,mips,id,version);return;}aur(GX_AURORA_LOAD_TEXOBJ);fifo::write_u8(idx);fifo::write_u64(reinterpret_cast<u64>(data));fifo::write_u32(w);fifo::write_u32(h);fifo::write_u32(fmt);fifo::write_u32(tlut);fifo::write_u8(mips);fifo::write_u32(id);fifo::write_u32(version);}
 void outCopySource(u32 x,u32 y,u32 w,u32 h,bool display){if(native::active()){native::copy_source(x,y,w,h,display);return;}aur(display?GX_AURORA_LOAD_DISP_COPY_SRC:GX_AURORA_LOAD_COPY_SRC);fifo::write_u32(x);fifo::write_u32(y);fifo::write_u32(w);fifo::write_u32(h);}
 void outCopyDestination(u32 w,u32 h,u32 fmt,bool half,const void* data){if(native::active()){native::copy_destination(w,h,fmt,half);native::copy_pointer(data);return;}aur(GX_AURORA_LOAD_COPY_DST);fifo::write_u32(w);fifo::write_u32(h);fifo::write_u32(fmt);fifo::write_u8(half);aur(GX_AURORA_LOAD_COPY_DEST);fifo::write_u64(reinterpret_cast<u64>(data));}
 void outDisplayDestination(u32 y,u32 h){if(native::active()){native::display_destination(y,h);return;}aur(GX_AURORA_LOAD_DISP_COPY_DST);fifo::write_u32(y);fifo::write_u32(h);}
@@ -580,8 +596,12 @@ void ringPublish() {
 thread_local bool s_isWorkerThread = false; // RL-NX (Stage101): 1-insn TLS check replaces pthread_equal per cmd.
 inline bool onWorker() { return s_isWorkerThread; }
 inline void cpuRelax() {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+    __builtin_ia32_pause();
+#else
     __asm__ volatile("yield");
+#endif
 #endif
 }
 
@@ -634,6 +654,16 @@ void bridgeDrain(int cause = RLPM_DRAIN_STATE) {
 }
 // gx_fifo.cpp's CP-read hook takes a plain void(): the same drain, counted as a CP read.
 void bridgeDrainCpRead() { bridgeDrain(RLPM_DRAIN_CPREAD); }
+// RL-NX (Stage172): the worker has run everything up to ring position `pos`, no further. Counted as a CP read.
+void bridgeWaitPos(u64 pos) {
+    if (!s_async.load(std::memory_order_relaxed) || onWorker()) return;
+    gxFlushDecoded();
+    ringPublish();
+    if (s_ringRd.load(std::memory_order_acquire) >= pos) return;
+    const u64 t0 = rlPmTick();
+    waitConsumed(pos);
+    addDrain(RLPM_DRAIN_CPREAD, t0);
+}
 
 // RL-NX (Stage 11): CP LAG (gx_fifo.cpp s_cpLag): the game thread's write position, published or not, and the worker's
 // read position. Raw records consumed means their commands and the lists they call have run.
@@ -941,7 +971,7 @@ void bridgeStartWorker() {
     gxSetMeshCanAccept(onMeshCanAccept); // RL-NX (Stage104): avoid admitting non-mesh runs.
     gxSetDecodedSink(gpDecodedSink); // RL-NX: Stage 67.
     gxSetGpThread(gpChunkSink, gpDlSink, gpKick, gpDrainAll, gpFence);
-    gxSetGpDrain(bridgeDrainCpRead);  // RL-NX (Stage 6): raw mode's CP register reads wait for the worker
+    gxSetGpDrain(bridgeDrainCpRead, bridgeWaitPos);  // RL-NX (Stage 6): raw mode's CP register reads wait for the worker
     gxSetGpProgress(ringWritePos, ringReadPos);  // RL-NX (Stage 11): CP LAG's progress
     const char* g = getenv("R2_GP_THREAD");
     const bool gp = on && !(g && *g == '0') && !envFlag("R2_DETERMINISTIC");
@@ -991,7 +1021,11 @@ void bridgeShutdown() {
 std::atomic<int> s_hdWant{-1}, s_hdLimitWant{-1};
 bool s_hdOn = false, s_hdLimit = true;
 aurora::texture::ReplacementGroup s_hdGroup;
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): PC test program
+constexpr const char* kHdDir = RL_NX_PC_HD;
+#else
 constexpr const char* kHdDir = "sdmc:/switch/RogueLeader-NX/mods/hd";
+#endif
 void hdApply(bool on) {
     if (s_hdOn) {
         aurora::texture::unregister_replacements(s_hdGroup);
@@ -1027,9 +1061,11 @@ void hdFrame(bool ended) {
     if (!last) last = now;
     if (now - last < 30ull * 19200000ull) return;
     last = now;
-    logf("mods", "HD textures: %llu binds replaced, %llu loaded (%llu MiB) so far, %llu loading",
+    const auto use = aurora::texture::replacement_cache_usage();  // RL-NX (Stage169)
+    logf("mods", "HD textures: %llu binds replaced, %llu loaded (%llu MiB) so far, %llu loading; %llu MiB held, %llu unloaded, %llu refused",
          (unsigned long long)s_hdHits, (unsigned long long)s_hdLoaded, (unsigned long long)(s_hdBytes >> 20),
-         (unsigned long long)st.pendingLoads);
+         (unsigned long long)st.pendingLoads, (unsigned long long)(use.bytes >> 20), (unsigned long long)use.unloads,
+         (unsigned long long)use.refused);
 }
 void hdStart() {
     const char* lim = getenv("R2_HD_LIMIT");
@@ -1039,8 +1075,41 @@ void hdStart() {
 }
 #endif
 
+#if defined(__SWITCH__)
+// RL-NX (Stage170): RESOLUTION. The menu asks (any thread), the game thread applies at a vblank with the bridge worker
+// idle, half a second after the last press, so stepping through the list does not build every size on the way.
+std::atomic<int> s_resolution{rlnx::resolution::kDefault}, s_resolutionWant{-1};
+std::atomic<u64> s_resolutionAskedTb{0};
+bool resolutionDue() {
+    return s_resolutionWant.load(std::memory_order_relaxed) >= 0 &&
+           tbNow() - s_resolutionAskedTb.load(std::memory_order_relaxed) > kTbClock / 2;
+}
+// Widescreen is the desktop's own path (menu.cpp applyDisplaySettings / menuDraw): Aurora renders at the surface's aspect
+// and the game's cameras take it too, so they also cull for it (hle_game.cpp setGameAspect). The new size starts with
+// the next frame.
+void resolutionApply() {
+    if (!resolutionDue()) return;
+    const int i = s_resolutionWant.exchange(-1, std::memory_order_relaxed);
+    if (i < 0 || i >= rlnx::resolution::kCount) return;
+    const auto& o = rlnx::resolution::kOptions[i];
+    bridgeDrain(RLPM_DRAIN_MENU);
+    settings::get().aspect = o.wide ? settings::Aspect::R16_9 : settings::Aspect::R4_3;  // HUD at the edges, menu tiling
+    s_shadowMtx = o.wide && !s_hudAnchored;  // RL-NX (Stage171)
+    AuroraSetDisplayAspect(o.wide ? -1.f : 0.f);  // (drains the FIFO thread first)
+    aurora_set_surface_size(o.width, o.height, 1.f);
+    AuroraSetLetterboxFill(o.wide);  // cinematics fill the screen; 4:3 keeps the original framing
+    setGameAspect(o.wide ? double(o.width) / double(o.height) : 4.0 / 3.0);
+    rlnxPresentBars(o.bars ? 1 : 0);
+    s_resolution.store(i, std::memory_order_relaxed);
+    logf("gfx", "resolution: now %s (%ux%u%s)", o.key, o.width, o.height, o.wide ? ", 16:9 view" : o.bars ? ", 4:3 with bars" : ", 4:3 view stretched");
+}
+#endif
+
 // Game thread: apply the menu's request (at a vblank).
 void bridgeApplyWanted() {
+#if defined(__SWITCH__)
+    resolutionApply();  // RL-NX (Stage170)
+#endif
     // RL-NX (audit 2026-11-27): ASYNC VBLANK - only changes how vblank() waits, so no drain is needed to switch it
     if (const int av = s_avWant.exchange(-1, std::memory_order_relaxed); av >= 0 && bool(av) != s_asyncVblank) {
         s_asyncVblank = av != 0;
@@ -1442,10 +1511,19 @@ void decodeArrayLayout(ArrayLayout& layout, const std::array<u32, 5>& registers)
 struct CachedArrayLayout {
     std::array<u32, 5> registers;
     ArrayLayout layout;
+    rlnx::idxscan::Plan scan; // RL-NX (Stage175)
     bool valid;
     bool gridOk; // RL-NX (Stage154): cached rlnxGridRun format-0 layout eligibility
 };
 CachedArrayLayout s_arrayLayouts[8]{};
+// RL-NX (Stage175): the only place that fills an entry. The grid path once did it by itself, without the scan plan: the scan then
+// returned whatever was on the stack, and arrays of many MiB filled the frame's storage and dropped its draws.
+void fillArrayLayout(CachedArrayLayout& cached, const std::array<u32, 5>& registers) {
+    decodeArrayLayout(cached.layout, registers);
+    cached.scan = rlnx::idxscan::makePlan(cached.layout.refs, cached.layout.count, cached.layout.stride);
+    cached.registers = registers;
+    cached.valid = true;
+}
 std::atomic<bool> s_vertexLayoutCache{false};
 #endif
 
@@ -1463,6 +1541,7 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
     const u32 fmt = p[0] & 7;
     const u32 count = be16(p + 1);
     const ArrayLayout* layout = nullptr;
+    const rlnx::idxscan::Plan* plan = nullptr; // RL-NX (Stage175)
     // RL-NX (Stage133/152): Per-format dirty mask skips registers array construction & compare on clean draws.
 #ifdef __SWITCH__
     static const bool s_layoutCacheOn = rlnxGxTranslatorActive() || rlnxGxPreparedOn() || s_vertexLayoutCache.load(std::memory_order_relaxed);
@@ -1471,9 +1550,7 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
         if ((s_vtxLayoutDirtyMask & (1u << fmt)) || !cached.valid) [[unlikely]] {
             const std::array<u32, 5> registers = {s_vcdLo, s_vcdHi, s_vatA[fmt], s_vatB[fmt], s_vatC[fmt]};
             if (!cached.valid || cached.registers != registers) {
-                decodeArrayLayout(cached.layout, registers);
-                cached.registers = registers;
-                cached.valid = true;
+                fillArrayLayout(cached, registers);
                 if (fmt == 0) { // RL-NX (Stage154): keep rlnxGridRun eligibility bit in sync with format-0 decode.
                     const auto& l = cached.layout;
                     bool ok = (l.stride==8 && l.count==4 && l.posType==3 && !(((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9))));
@@ -1487,6 +1564,7 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
             s_vtxLayoutDirtyMask &= static_cast<u8>(~(1u << fmt));
         }
         layout = &cached.layout;
+        plan = &cached.scan;
     } else
 #endif
     {
@@ -1494,13 +1572,15 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
         static ArrayLayout s_fallbackLayout;
         decodeArrayLayout(s_fallbackLayout, registers);
         layout = &s_fallbackLayout;
+        static rlnx::idxscan::Plan s_fallbackPlan;
+        s_fallbackPlan = rlnx::idxscan::makePlan(layout->refs, layout->count, layout->stride);
+        plan = &s_fallbackPlan;
     }
 
-    // RL-NX (Stage106): Fused single-pass max-index scan for 16-bit attributes (eliminates 3-4 separate passes over vertex stream).
+    // RL-NX (Stage175): one exact pass over all indices (index_scan.h). It replaces the per-format scans and the cache that
+    // answered from an address and 16 sampled bytes; that cache's own misses cost more than the scan.
     const u32 vsize = layout->stride;
-    struct Pending16 { u32 array, offset, stride; };
-    Pending16 p16[4];
-    u32 n16 = 0;
+    bool scan = false;
     for (u32 r = 0; r < layout->count; ++r) {
         const ArrayLayout::Ref& ref = layout->refs[r];
         const Array& a = s_arrays[ref.array];
@@ -1514,390 +1594,34 @@ const ArrayLayout* prepareArrays(const u8* p) { // RL-NX: Stage69 return stable 
             if (cap > a.sentSize) sendArray(ref.array, cap);
             continue;
         }
-        if (ref.bytes == 2 && ref.count == 1 && n16 < 4) {
-            p16[n16++] = {ref.array, ref.offset, stride};
-            continue;
-        }
-        u32 maxIdx = 0;
-        if (ref.count == 1) {
-            const u8* q = p + 3 + ref.offset;
-            if (ref.bytes == 1) {
-                u32 i = 0;
-#if defined(__aarch64__)
-                // RL-NX (Stage129/131): NEON 16-vertex/iter max-index scan for 8-bit indexed streams (vsize 1..4).
-                if (vsize == 1 && count >= 16) {
-                    uint8x16_t vmax8 = vdupq_n_u8(0);
-                    for (; i + 16 <= count; i += 16, q += 16) {
-                        vmax8 = vmaxq_u8(vmax8, vld1q_u8(q));
-                    }
-                    maxIdx = vmaxvq_u8(vmax8);
-                } else if (vsize == 2 && count >= 16) {
-                    const u8* q0 = p + 3;
-                    uint8x16_t vmax8 = vdupq_n_u8(0);
-                    for (; i + 16 <= count; i += 16, q0 += 32) {
-                        const uint8x16x2_t d = vld2q_u8(q0);
-                        vmax8 = vmaxq_u8(vmax8, d.val[ref.offset]);
-                    }
-                    q = q0 + ref.offset;
-                    maxIdx = vmaxvq_u8(vmax8);
-                } else if (vsize == 3 && count >= 16) {
-                    const u8* q0 = p + 3;
-                    uint8x16_t vmax8 = vdupq_n_u8(0);
-                    for (; i + 16 <= count; i += 16, q0 += 48) {
-                        const uint8x16x3_t d = vld3q_u8(q0);
-                        vmax8 = vmaxq_u8(vmax8, d.val[ref.offset]);
-                    }
-                    q = q0 + ref.offset;
-                    maxIdx = vmaxvq_u8(vmax8);
-                } else if (vsize == 4 && count >= 16) {
-                    const u8* q0 = p + 3;
-                    uint8x16_t vmax8 = vdupq_n_u8(0);
-                    for (; i + 16 <= count; i += 16, q0 += 64) {
-                        const uint8x16x4_t d = vld4q_u8(q0);
-                        vmax8 = vmaxq_u8(vmax8, d.val[ref.offset]);
-                    }
-                    q = q0 + ref.offset;
-                    maxIdx = vmaxvq_u8(vmax8);
-                }
-#endif
-                for (; i < count; i++, q += vsize) maxIdx = std::max<u32>(maxIdx, q[0]);
-            } else {
-                for (u32 i = 0; i < count; i++, q += vsize) {
-                    u16 v; memcpy(&v, q, 2);
-                    maxIdx = std::max<u32>(maxIdx, u32(__builtin_bswap16(v)));
-                }
-            }
-        } else {
-            for (u32 k = 0; k < ref.count; k++) {
-                const u8* q = p + 3 + ref.offset + k * ref.bytes;
-                if (ref.bytes == 1) {
-                    for (u32 i = 0; i < count; i++, q += vsize) maxIdx = std::max<u32>(maxIdx, q[0]);
-                } else {
-                    for (u32 i = 0; i < count; i++, q += vsize) {
-                        u16 v; memcpy(&v, q, 2);
-                        maxIdx = std::max<u32>(maxIdx, u32(__builtin_bswap16(v)));
-                    }
-                }
-            }
-        }
-        sendArray(ref.array, (maxIdx + 1) * stride + 16);
+        scan = true;
     }
-    if (n16 > 0) {
-        const u8* base = p + 3;
-        // RL-NX (Stage124/133): Compact 32B x 2048 (64 KiB, L2-friendly vs old 320 KiB) DL max-index cache.
-        struct DlMaxIdxSlot {
-            u32 guestOff = ~0u;
-            u32 countMeta = 0; // count:22 | vsize:7 | n16:3
-            u32 offsetsKey = 0;
-            u32 pad = 0;
-            u64 sig = 0; // head8 ^ (tail8 * 0x9E3779B97F4A7C15ull)
-            u16 maxIdx[4]{};
-        };
-        static DlMaxIdxSlot s_dlMaxCache[2048]{};
-        // RL-NX (Stage125): Support both direct MEM1 pointers and ring-copied kDlBit display lists.
-        u32 guestOff = ~0u;
-        if (p >= g_ram && p < g_ram + kGuestRamSize) {
-            guestOff = u32(p - g_ram);
-        } else if (s_curDlGuestOff != ~0u && p >= s_curDlBase && p < s_curDlEnd) {
-            guestOff = s_curDlGuestOff + u32(p - s_curDlBase);
-        }
-        const u32 payloadBytes = count * vsize;
-        u32 offsetsKey = 0;
-        u32 countMeta = 0;
-        u64 sig = 0;
-        DlMaxIdxSlot* dlSlot = nullptr;
-        if (guestOff != ~0u && count > 4u && payloadBytes >= 8u && vsize < 128u) [[likely]] {
-            offsetsKey = p16[0].offset | (n16 > 1 ? (p16[1].offset << 8) : 0u) |
-                         (n16 > 2 ? (p16[2].offset << 16) : 0u) | (n16 > 3 ? (p16[3].offset << 24) : 0u);
-            countMeta = (count << 10) | (vsize << 3) | n16;
-            u64 head8 = 0, tail8 = 0;
-            memcpy(&head8, base, 8);
-            memcpy(&tail8, base + payloadBytes - 8u, 8);
-            sig = head8 ^ (tail8 * 0x9E3779B97F4A7C15ull);
-            const u32 slotIdx = ((guestOff >> 2) ^ (guestOff >> 13) ^ (count << 3) ^ offsetsKey) & 2047u;
-            dlSlot = &s_dlMaxCache[slotIdx];
-            if (dlSlot->guestOff == guestOff && dlSlot->countMeta == countMeta &&
-                dlSlot->offsetsKey == offsetsKey && dlSlot->sig == sig) [[likely]] {
-                for (u32 k = 0; k < n16; ++k) {
-                    const u32 need = (u32(dlSlot->maxIdx[k]) + 1u) * p16[k].stride + 16u;
-                    if (need > s_arrays[p16[k].array].sentSize) sendArray(p16[k].array, need);
+    if (scan) {
+        u32 peak[rlnx::idxscan::kMaxRefs]{};
+        rlnx::idxscan::scan(*plan, p + 3, count, vsize, peak);
+        static const bool s_verifyScan = [] { const char* e = getenv("R2_STATE_VERIFY"); return e && *e && *e != '0'; }();
+        if (s_verifyScan) [[unlikely]] {
+            static u32 s_bad = 0;
+            for (u32 r = 0; r < layout->count; ++r) {
+                const ArrayLayout::Ref& ref = layout->refs[r];
+                u32 want = 0;
+                for (u32 i = 0; i < count; ++i) for (u32 k = 0; k < ref.count; ++k) {
+                    const u8* q = p + 3 + i * vsize + ref.offset + k * ref.bytes;
+                    want = std::max(want, ref.bytes == 1 ? u32(q[0]) : u32(be16(q)));
                 }
-#ifdef __SWITCH__
-                s136::add(s136::Cached);
-#endif
-                return layout;
+                if (want != peak[r] && ++s_bad <= 20)
+                    printf("R2_STATE_VERIFY: index scan gave %u, not %u (array %u, %u vertices of %u bytes)\n", peak[r], want, ref.array, count, vsize);
             }
         }
 #ifdef __SWITCH__
         s136::add(s136::Scans);
 #endif
-        u32 maxOut[4] = {0, 0, 0, 0};
-        if (n16 == 1) {
-            const u32 o0 = p16[0].offset;
-            u32 m0 = 0;
-            const u8* q = base + o0;
-            u32 i = 0;
-#if defined(__aarch64__)
-            // RL-NX (Stage126/129): NEON 8-vertex/iter max-index scan for packed 16-bit indexed streams (vsize 2 or 4).
-            if (vsize == 2 && o0 == 0 && count >= 8) {
-                uint16x8_t vmax0 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 16) {
-                    const uint8x16_t raw = vld1q_u8(q);
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(raw)));
-                }
-                m0 = vmaxvq_u16(vmax0);
-            } else if (vsize == 3 && o0 == 1 && count >= 11) {
-                // RL-NX (Stage131): NEON vqtbl2q_u8 for 1B PNMTXIDX + 16-bit index (vsize=3, o0=1).
-                // Reads 32B per 8 vertices (needs 8*3=24B, +8B headroom => i+11 <= count).
-                static const uint8_t kIdx3[16] = {2, 1, 5, 4, 8, 7, 11, 10, 14, 13, 17, 16, 20, 19, 23, 22};
-                const uint8x16_t tbl = vld1q_u8(kIdx3);
-                const u8* q0 = base;
-                uint16x8_t vmax0 = vdupq_n_u16(0);
-                for (; i + 11 <= count; i += 8, q0 += 24) {
-                    const uint8x16x2_t raw = {vld1q_u8(q0), vld1q_u8(q0 + 16)};
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vqtbl2q_u8(raw, tbl)));
-                }
-                q = q0 + o0;
-                m0 = vmaxvq_u16(vmax0);
-            } else if (vsize == 4 && (o0 & 1u) == 0 && count >= 8) {
-                const u32 k0 = o0 >> 1;
-                const u8* q0 = base;
-                uint16x8_t vmax0 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q0 += 32) {
-                    const uint16x8x2_t d = vld2q_u16(reinterpret_cast<const uint16_t*>(q0));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k0]))));
-                }
-                q = q0 + o0;
-                m0 = vmaxvq_u16(vmax0);
-            }
-#endif
-            for (; i + 1 < count; i += 2, q += vsize * 2) {
-                u16 va, vb; memcpy(&va, q, 2); memcpy(&vb, q + vsize, 2);
-                const u32 xa = __builtin_bswap16(va), xb = __builtin_bswap16(vb);
-                if (xa > m0) m0 = xa;
-                if (xb > m0) m0 = xb;
-            }
-            if (i < count) {
-                u16 v; memcpy(&v, q, 2);
-                const u32 x = __builtin_bswap16(v);
-                if (x > m0) m0 = x;
-            }
-            maxOut[0] = m0;
-            const u32 need0 = (m0 + 1) * p16[0].stride + 16;
-            if (need0 > s_arrays[p16[0].array].sentSize) sendArray(p16[0].array, need0);
-        } else if (n16 == 2) {
-            const u32 o0 = p16[0].offset, o1 = p16[1].offset;
-            u32 m0 = 0, m1 = 0;
-            const u8* q = base;
-            u32 i = 0;
-#if defined(__aarch64__)
-            // RL-NX (Stage126/128): NEON 8-vertex/iter max-index scan for packed 16-bit indexed streams (with or without 1B PNMTXIDX).
-            if (vsize == 4 && o0 == 0 && o1 == 2 && count >= 8) {
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 32) {
-                    const uint16x8x2_t d = vld2q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[1]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-            } else if (vsize == 5 && o0 == 1 && o1 == 3 && count >= 10) {
-                // RL-NX (Stage131): NEON vqtbl3q_u8 for 1B PNMTXIDX + 2x16-bit indices (vsize=5, o0=1, o1=3).
-                // 8 vertices = 40B, reads 48B (needs +8B headroom => i+10 <= count).
-                static const uint8_t kIdx5_0[16] = {2, 1, 7, 6, 12, 11, 17, 16, 22, 21, 27, 26, 32, 31, 37, 36};
-                static const uint8_t kIdx5_1[16] = {4, 3, 9, 8, 14, 13, 19, 18, 24, 23, 29, 28, 34, 33, 39, 38};
-                const uint8x16_t t0 = vld1q_u8(kIdx5_0), t1 = vld1q_u8(kIdx5_1);
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0);
-                for (; i + 10 <= count; i += 8, q += 40) {
-                    const uint8x16x3_t raw = {vld1q_u8(q), vld1q_u8(q + 16), vld1q_u8(q + 32)};
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vqtbl3q_u8(raw, t0)));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vqtbl3q_u8(raw, t1)));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-            } else if (vsize == 6 && (o0 & 1u) == 0 && (o1 & 1u) == 0 && count >= 8) {
-                // RL-NX (Stage129): NEON 8-vertex/iter max-index scan for 6-byte strided 2x16-bit streams.
-                const u32 k0 = o0 >> 1, k1 = o1 >> 1;
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 48) {
-                    const uint16x8x3_t d = vld3q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k1]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-            } else if (vsize == 8 && (o0 & 1u) == 0 && (o1 & 1u) == 0 && count >= 8) {
-                const u32 k0 = o0 >> 1, k1 = o1 >> 1;
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 64) {
-                    const uint16x8x4_t d = vld4q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k1]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-            }
-#endif
-            for (; i + 1 < count; i += 2, q += vsize * 2) {
-                u16 v0a, v1a, v0b, v1b;
-                memcpy(&v0a, q + o0, 2); memcpy(&v1a, q + o1, 2);
-                memcpy(&v0b, q + vsize + o0, 2); memcpy(&v1b, q + vsize + o1, 2);
-                const u32 x0a = __builtin_bswap16(v0a), x1a = __builtin_bswap16(v1a);
-                const u32 x0b = __builtin_bswap16(v0b), x1b = __builtin_bswap16(v1b);
-                if (x0a > m0) m0 = x0a;
-                if (x1a > m1) m1 = x1a;
-                if (x0b > m0) m0 = x0b;
-                if (x1b > m1) m1 = x1b;
-            }
-            if (i < count) {
-                u16 v0, v1; memcpy(&v0, q + o0, 2); memcpy(&v1, q + o1, 2);
-                const u32 x0 = __builtin_bswap16(v0), x1 = __builtin_bswap16(v1);
-                if (x0 > m0) m0 = x0;
-                if (x1 > m1) m1 = x1;
-            }
-            maxOut[0] = m0; maxOut[1] = m1;
-            const u32 need0 = (m0 + 1) * p16[0].stride + 16;
-            const u32 need1 = (m1 + 1) * p16[1].stride + 16;
-            if (need0 > s_arrays[p16[0].array].sentSize) sendArray(p16[0].array, need0);
-            if (need1 > s_arrays[p16[1].array].sentSize) sendArray(p16[1].array, need1);
-        } else if (n16 == 3) {
-            const u32 o0 = p16[0].offset, o1 = p16[1].offset, o2 = p16[2].offset;
-            u32 m0 = 0, m1 = 0, m2 = 0;
-            const u8* q = base;
-            u32 i = 0;
-#if defined(__aarch64__)
-            if (vsize == 6 && o0 == 0 && o1 == 2 && o2 == 4 && count >= 8) {
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0), vmax2 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 48) {
-                    const uint16x8x3_t d = vld3q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[1]))));
-                    vmax2 = vmaxq_u16(vmax2, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[2]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-                m2 = vmaxvq_u16(vmax2);
-            } else if (vsize == 7 && o0 == 1 && o1 == 3 && o2 == 5 && count >= 10) {
-                // RL-NX (Stage131): NEON vqtbl4q_u8 for 1B PNMTXIDX + 3x16-bit indices (vsize=7, o0=1, o1=3, o2=5).
-                // 8 vertices = 56B, reads 64B (needs +8B headroom => i+10 <= count).
-                static const uint8_t kIdx7_0[16] = {2, 1, 9, 8, 16, 15, 23, 22, 30, 29, 37, 36, 44, 43, 51, 50};
-                static const uint8_t kIdx7_1[16] = {4, 3, 11, 10, 18, 17, 25, 24, 32, 31, 39, 38, 46, 45, 53, 52};
-                static const uint8_t kIdx7_2[16] = {6, 5, 13, 12, 20, 19, 27, 26, 34, 33, 41, 40, 48, 47, 55, 54};
-                const uint8x16_t t0 = vld1q_u8(kIdx7_0), t1 = vld1q_u8(kIdx7_1), t2 = vld1q_u8(kIdx7_2);
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0), vmax2 = vdupq_n_u16(0);
-                for (; i + 10 <= count; i += 8, q += 56) {
-                    const uint8x16x4_t raw = {vld1q_u8(q), vld1q_u8(q + 16), vld1q_u8(q + 32), vld1q_u8(q + 48)};
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vqtbl4q_u8(raw, t0)));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vqtbl4q_u8(raw, t1)));
-                    vmax2 = vmaxq_u16(vmax2, vreinterpretq_u16_u8(vqtbl4q_u8(raw, t2)));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-                m2 = vmaxvq_u16(vmax2);
-            } else if (vsize == 8 && (o0 & 1u) == 0 && (o1 & 1u) == 0 && (o2 & 1u) == 0 && count >= 8) {
-                const u32 k0 = o0 >> 1, k1 = o1 >> 1, k2 = o2 >> 1;
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0), vmax2 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 64) {
-                    const uint16x8x4_t d = vld4q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k1]))));
-                    vmax2 = vmaxq_u16(vmax2, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[k2]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-                m2 = vmaxvq_u16(vmax2);
-            }
-#endif
-            for (; i + 1 < count; i += 2, q += vsize * 2) {
-                u16 v0a, v1a, v2a, v0b, v1b, v2b;
-                memcpy(&v0a, q + o0, 2); memcpy(&v1a, q + o1, 2); memcpy(&v2a, q + o2, 2);
-                memcpy(&v0b, q + vsize + o0, 2); memcpy(&v1b, q + vsize + o1, 2); memcpy(&v2b, q + vsize + o2, 2);
-                const u32 x0a = __builtin_bswap16(v0a), x1a = __builtin_bswap16(v1a), x2a = __builtin_bswap16(v2a);
-                const u32 x0b = __builtin_bswap16(v0b), x1b = __builtin_bswap16(v1b), x2b = __builtin_bswap16(v2b);
-                if (x0a > m0) m0 = x0a;
-                if (x1a > m1) m1 = x1a;
-                if (x2a > m2) m2 = x2a;
-                if (x0b > m0) m0 = x0b;
-                if (x1b > m1) m1 = x1b;
-                if (x2b > m2) m2 = x2b;
-            }
-            if (i < count) {
-                u16 v0, v1, v2; memcpy(&v0, q + o0, 2); memcpy(&v1, q + o1, 2); memcpy(&v2, q + o2, 2);
-                const u32 x0 = __builtin_bswap16(v0), x1 = __builtin_bswap16(v1), x2 = __builtin_bswap16(v2);
-                if (x0 > m0) m0 = x0;
-                if (x1 > m1) m1 = x1;
-                if (x2 > m2) m2 = x2;
-            }
-            maxOut[0] = m0; maxOut[1] = m1; maxOut[2] = m2;
-            const u32 need0 = (m0 + 1) * p16[0].stride + 16;
-            const u32 need1 = (m1 + 1) * p16[1].stride + 16;
-            const u32 need2 = (m2 + 1) * p16[2].stride + 16;
-            if (need0 > s_arrays[p16[0].array].sentSize) sendArray(p16[0].array, need0);
-            if (need1 > s_arrays[p16[1].array].sentSize) sendArray(p16[1].array, need1);
-            if (need2 > s_arrays[p16[2].array].sentSize) sendArray(p16[2].array, need2);
-        } else {
-            const u32 o0 = p16[0].offset, o1 = p16[1].offset, o2 = p16[2].offset, o3 = p16[3].offset;
-            u32 m0 = 0, m1 = 0, m2 = 0, m3 = 0;
-            const u8* q = base;
-            u32 i = 0;
-#if defined(__aarch64__)
-            if (vsize == 8 && o0 == 0 && o1 == 2 && o2 == 4 && o3 == 6 && count >= 8) {
-                uint16x8_t vmax0 = vdupq_n_u16(0), vmax1 = vdupq_n_u16(0), vmax2 = vdupq_n_u16(0), vmax3 = vdupq_n_u16(0);
-                for (; i + 8 <= count; i += 8, q += 64) {
-                    const uint16x8x4_t d = vld4q_u16(reinterpret_cast<const uint16_t*>(q));
-                    vmax0 = vmaxq_u16(vmax0, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[0]))));
-                    vmax1 = vmaxq_u16(vmax1, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[1]))));
-                    vmax2 = vmaxq_u16(vmax2, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[2]))));
-                    vmax3 = vmaxq_u16(vmax3, vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(d.val[3]))));
-                }
-                m0 = vmaxvq_u16(vmax0);
-                m1 = vmaxvq_u16(vmax1);
-                m2 = vmaxvq_u16(vmax2);
-                m3 = vmaxvq_u16(vmax3);
-            } else if (vsize == 9 && o0 == 1 && o1 == 3 && o2 == 5 && o3 == 7 && count >= 6) {
-                // RL-NX (Stage131): NEON vqtbl3q_u8 for 1B PNMTXIDX + 4x16-bit indices (vsize=9, o0..3=1,3,5,7).
-                // 4 vertices = 36B, reads 48B (needs +12B headroom => i+6 <= count).
-                static const uint8_t kIdx9_01[16] = {2, 1, 11, 10, 20, 19, 29, 28, 4, 3, 13, 12, 22, 21, 31, 30};
-                static const uint8_t kIdx9_23[16] = {6, 5, 15, 14, 24, 23, 33, 32, 8, 7, 17, 16, 26, 25, 35, 34};
-                const uint8x16_t t01 = vld1q_u8(kIdx9_01), t23 = vld1q_u8(kIdx9_23);
-                uint16x8_t vmax01 = vdupq_n_u16(0), vmax23 = vdupq_n_u16(0);
-                for (; i + 6 <= count; i += 4, q += 36) {
-                    const uint8x16x3_t raw = {vld1q_u8(q), vld1q_u8(q + 16), vld1q_u8(q + 32)};
-                    vmax01 = vmaxq_u16(vmax01, vreinterpretq_u16_u8(vqtbl3q_u8(raw, t01)));
-                    vmax23 = vmaxq_u16(vmax23, vreinterpretq_u16_u8(vqtbl3q_u8(raw, t23)));
-                }
-                m0 = vmaxv_u16(vget_low_u16(vmax01));
-                m1 = vmaxv_u16(vget_high_u16(vmax01));
-                m2 = vmaxv_u16(vget_low_u16(vmax23));
-                m3 = vmaxv_u16(vget_high_u16(vmax23));
-            }
-#endif
-            for (; i < count; i++, q += vsize) {
-                u16 v0, v1, v2, v3;
-                memcpy(&v0, q + o0, 2); memcpy(&v1, q + o1, 2); memcpy(&v2, q + o2, 2); memcpy(&v3, q + o3, 2);
-                const u32 x0 = __builtin_bswap16(v0), x1 = __builtin_bswap16(v1);
-                const u32 x2 = __builtin_bswap16(v2), x3 = __builtin_bswap16(v3);
-                if (x0 > m0) m0 = x0;
-                if (x1 > m1) m1 = x1;
-                if (x2 > m2) m2 = x2;
-                if (x3 > m3) m3 = x3;
-            }
-            maxOut[0] = m0; maxOut[1] = m1; maxOut[2] = m2; maxOut[3] = m3;
-            const u32 need0 = (m0 + 1) * p16[0].stride + 16;
-            const u32 need1 = (m1 + 1) * p16[1].stride + 16;
-            const u32 need2 = (m2 + 1) * p16[2].stride + 16;
-            const u32 need3 = (m3 + 1) * p16[3].stride + 16;
-            if (need0 > s_arrays[p16[0].array].sentSize) sendArray(p16[0].array, need0);
-            if (need1 > s_arrays[p16[1].array].sentSize) sendArray(p16[1].array, need1);
-            if (need2 > s_arrays[p16[2].array].sentSize) sendArray(p16[2].array, need2);
-            if (need3 > s_arrays[p16[3].array].sentSize) sendArray(p16[3].array, need3);
-        }
-        if (dlSlot) {
-            dlSlot->guestOff = guestOff;
-            dlSlot->countMeta = countMeta;
-            dlSlot->offsetsKey = offsetsKey;
-            dlSlot->sig = sig;
-            for (u32 k = 0; k < n16; ++k) dlSlot->maxIdx[k] = u16(maxOut[k]);
+        for (u32 r = 0; r < layout->count; ++r) {
+            const ArrayLayout::Ref& ref = layout->refs[r];
+            if (ref.bytes == 1 && ref.count == 1) continue;
+            const Array& a = s_arrays[ref.array];
+            const u32 need = (peak[r] + 1) * (a.stride ? a.stride : 16) + 16;
+            if (need > a.sentSize) sendArray(ref.array, need);
         }
     }
     return layout;
@@ -2154,6 +1878,14 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
         const char* e = getenv("R2_TEX_HASH_NET");
         return u32(e != nullptr && *e != '\0' ? atoi(e) : 256);
     }();
+    // RL-NX (Stage175): tests: R2_TEX_CHANGE_LOG=1 logs every texture whose contents changed after its first use and what
+    // noticed it; R2_TEX_PROBE_ALL=1 also probes the ones taken for static.
+    static const bool s_changeLog = envFlag("R2_TEX_CHANGE_LOG"), s_probeAll = envFlag("R2_TEX_PROBE_ALL");
+    const auto changed175 = [&](const char* why) {
+        if (s_changeLog && t.version > 1u)
+            logf("tex", "frame %llu: %08X %ux%u format %u, %u KiB: contents changed (%s), version %u, checks %u",
+                 (unsigned long long)s_frames, addr, w, h, fmt, bytes >> 10, why, t.version, u32(t.staticChecks));
+    };
     if (t.frame != s_frames) {
         t.frame = s_frames;
         // RL-NX: R2_STRICT keeps the old every-frame hashing (the throttle is irrelevant when the question is
@@ -2203,6 +1935,7 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
                     t.version++;
                     rl_pm.texNew++;  // RL-NX: PERF LOG - a texture re-sent (new or changed contents)
                     s_lastBindChanged = true;
+                    changed175("round robin"); // RL-NX (Stage175)
                 }
                 t.probe = pr;
                 t.epoch = s_texEpoch;
@@ -2212,7 +1945,7 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
                 // small textures (<= 8 KiB), movie plane addresses, or newly seen textures (first 16 BP 0x66 epochs);
                 // confirmed static level textures skip strided probes and rely on the round-robin net backstop.
                 t.epoch = s_texEpoch;
-                if (t.version > 1u || bytes <= 8192u || t.staticChecks < 16u || isMovieTexAddr(addr)) {
+                if (t.version > 1u || bytes <= 8192u || t.staticChecks < 16u || s_probeAll || isMovieTexAddr(addr)) {
                     const u64 pr = textureProbe(host, bytes);
                     if (s_statsOn) s_statsFrame.hashProbe++;
                     if (pr != t.probe) {  // could have moved: take the real hash and let it decide
@@ -2224,6 +1957,7 @@ void textureIdentity(u32 addr, u32 image0, bool mips, u32 levels, const u8* host
                             t.version++;
                             rl_pm.texNew++;  // RL-NX: PERF LOG - a texture re-sent (new or changed contents)
                             s_lastBindChanged = true;
+                            changed175("probe"); // RL-NX (Stage175)
                         }
                         if (s_statsOn) s_statsFrame.hashFull++;
                     } else if (t.staticChecks < 16u) {
@@ -2638,11 +2372,18 @@ void sendProjection(float shiftX = 0.f, bool mirror = false, float axis = 0.f) {
 // screen units (not the identity projection: the centered reticle diamond keeps its shape)
 // inside it go to Aurora as screen space (GX_AURORA_SET_SCREEN_SPACE_2D).
 constexpr u8 kScreenSpaceMarker = 0x7E;
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175)
+} // namespace
+} // namespace rt::gfx
+namespace rt { struct TileExpect175 { u32 image3, tx, ty, xy, first; }; extern TileExpect175 g_tileExpect175[65536]; }
+namespace rt::gfx {
+namespace {
+#endif
 constexpr u32 kScreenSpaceMagic = 0x5C5200;
 // hle_ReticleDraw's bracket (the flight reticle): every orthographic draw, the identity
 // projection included - the reticle's own (issue #10)
 constexpr u32 kScreenSpaceAllMagic = 0x5C5220;
-bool s_screenSpaceWindow = false, s_screenSpaceAllWindow = false, s_screenSpaceSent = false;
+bool s_screenSpaceWindow = false, s_screenSpaceAllWindow = false;
 
 void screenSpace2D() {
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
@@ -2671,7 +2412,7 @@ void screenSpace2D() {
 // scissor box offset put into the projection (two-pass frames: sendProjection) goes along, so
 // the frame's edges count, not the pass's.
 constexpr u32 kFillMagic = 0x5C5210;
-bool s_fillWindow = false, s_fillSent = false;
+bool s_fillWindow = false;  // RL-NX (Stage171): s_fillSent is declared with s_shadowMtx
 float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 
 void fillScreen() {
@@ -3045,6 +2786,8 @@ float s_wingOffset = 0.f;  // fuselage center - wing center (NDC)
 // The draw's horizontal extent in (4:3) NDC: its positions through the current position
 // matrix and projection. Plain formats only: no per-vertex matrix index.
 bool drawExtentX(const u8* p, u32 len, float& minX, float& maxX) {
+    // RL-NX (Stage173): positions that are terrain vertices may still be being built
+    if (((s_vcdLo >> 9) & 3) >= 2) rlnxTerrainWait(g_ram + (s_arrays[0].base & 0x0FFFFFFFu), 65536u * 11u);
     const u32 fmt = p[0] & 7, count = be16(p + 1);
     if (!count || !s_projKnown || (s_vcdLo & 1)) return false;
     const u32 vs = (len - 3) / count;
@@ -3338,6 +3081,8 @@ void drawBoundsMiss(u8 op, u32 len, const char* why, u8 reason) {
 }
 
 bool drawBoundsEfb(const u8* p, u32 len, DrawBounds& b, u8* miss = nullptr) {
+    // RL-NX (Stage173): positions that are terrain vertices may still be being built
+    if (((s_vcdLo >> 9) & 3) >= 2) rlnxTerrainWait(g_ram + (s_arrays[0].base & 0x0FFFFFFFu), 65536u * 11u);
     const u8 op = p[0];
     if (!s_projKnown) {
         if (miss) *miss = kMissNoProj;
@@ -3947,6 +3692,31 @@ void tileFrameEnd() {
 }
 }  // namespace
 
+#if defined(__SWITCH__)
+// RL-NX (Stage170): menu.cpp has these on the desktop. Called on the game thread; Aurora's state is the bridge worker's
+// and the FIFO thread's, so both finish what is queued first (only when the value changes).
+void setHudAnchoring(bool on) {
+    static bool last = false;
+    if (on == last) return;
+    bridgeDrain();
+    s_hudAnchored = on;  // RL-NX (Stage171): in flight in 16:9
+    s_shadowMtx = !on && settings::get().aspect != settings::Aspect::R4_3;
+    AuroraSetHudAnchoring(last = on);
+}
+void noteWidenedAspect(float aspect) {
+    static float list[8] = {};
+    static u32 count = 0, next = 0;
+    for (u32 i = 0; i < count; i++)
+        if (std::abs(list[i] - aspect) < 0.0005f) return;
+    list[next] = aspect;
+    next = (next + 1) % 8;
+    count = std::min<u32>(count + 1, 8);
+    bridgeDrain();
+    AuroraSetWidenedAspects(list, count);
+    logf("wide", "widened camera aspect %.4f", aspect);
+}
+#endif
+
 void setMenuTiling(bool on) {
     if (on == s_menuTiling) return;
     bridgeDrain();  // RL-NX (9.53): hle_game.cpp calls this on the game thread; the tile state is the worker's
@@ -4038,6 +3808,9 @@ constexpr std::array<u8, 256> makeSimpleBpTable() {
                               r == 0x52 || r == 0x59 || r == 0x65 || r == 0x66 || r == 0xFE ||
                               r == kScreenSpaceMarker || (r >= 0x80 && r <= 0x9B) || (r >= 0xA0 && r <= 0xBB));
         t[r] = special ? 0 : 1;
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175): the tile check's marker
+        if (r == 0x7F) t[r] = 0;
+#endif
     }
     return t;
 }
@@ -4071,24 +3844,25 @@ inline void ensureOnCmdFlags() {
 // RL-NX (Stage139): one bridge visit per uninterrupted strip run. Only the
 // ordinary perspective draw path is eligible. Inspect all four BE indices
 // independently, including indexed normals. Never assume equal indices.
-extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
+static bool gridStateOk() { // RL-NX (Stage173): split out of rlnxGridRun, shared with rlnxTileRun
     ensureOnCmdFlags();
     if (!s_inFrame || s_dumpAtTb || s_dump || s_dumpFrame!=~0ull ||
         !s_onCmdFlags.fastDrawOk || !s_onCmdFlags.natActive || !rlnxGxScheduledActive() ||
         !s_projKnown || s_xfProj[6] || cinematicSkip() || s_seamPending || s_drawListOn ||
         s_statsOn || s_boundsOn || s_menuTiling || s_screenSpaceWindow ||
-        s_screenSpaceAllWindow || s_fillWindow || rlnxNativeSceneActive()) {
+        s_screenSpaceAllWindow || s_fillWindow || s_fillSent || s_screenSpaceSent || rlnxNativeSceneActive()) {
         s136::note138(s136::StateReject);
         return false;
     }
+    return true;
+}
+static bool gridLayoutOk() { // RL-NX (Stage173): split out of rlnxGridRun
     // RL-NX (Stage154): Use s_vtxLayoutDirtyMask bit 0 to skip registers copy/compare & 4-ref loop on clean tiles.
     auto& cached=s_arrayLayouts[0];
     if ((s_vtxLayoutDirtyMask & 1u) || !cached.valid) [[unlikely]] {
         const std::array<u32,5> regs={s_vcdLo,s_vcdHi,s_vatA[0],s_vatB[0],s_vatC[0]};
         if (!cached.valid || cached.registers!=regs) {
-            decodeArrayLayout(cached.layout,regs);
-            cached.registers=regs;
-            cached.valid=true;
+            fillArrayLayout(cached,regs); // RL-NX (Stage175)
         }
         const auto& l=cached.layout;
         bool ok = (l.stride==8 && l.count==4 && l.posType==3 && !(((s_vcdLo>>11)&3) && (s_vatA[0] & (1u<<9))));
@@ -4103,7 +3877,113 @@ extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
         s136::note138(s136::LayoutReject);
         return false;
     }
-    const auto& layout=cached.layout;
+    return true;
+}
+// RL-NX (Stage173): a terrain tile packet (gx/tile_packet.hpp). No observable effect before every check has passed: the caller
+// then runs the game's own commands instead.
+extern "C" bool rlnxTileRun(const u8* packet) {
+    namespace tp=rlnx::tiles;
+    tp::Header h;
+    memcpy(&h,packet,sizeof h);
+    if (!h.tiles || h.tiles>tp::kMaxTiles || !gridStateOk() || !gridLayoutOk()) return false;
+    const u8* const groups=packet+sizeof h;
+    const u8* const records=groups+sizeof(tp::Group)*h.groups;
+    u32 top=0;
+    for (u32 i=0;i<h.tiles;++i) {
+        tp::Tile t;
+        memcpy(&t,records+i*sizeof t,sizeof t);
+        if (t.kind>3) return false;
+        top=std::max(top,tp::max_index(t));
+    }
+    if (top>0xFFFFu) return false;
+    const auto& layout=s_arrayLayouts[0].layout;
+    u32 need[4];
+    for (unsigned i=0;i<4;++i) {
+        const auto& a=s_arrays[layout.refs[i].array];
+        need[i]=(top+1)*(a.stride?a.stride:16)+16;
+        if (!a.base || a.base>=kMem1Mapped || need[i]>kMem1Mapped-a.base) return false;
+    }
+    // The matrix as the game leaves it after the last tile; the tiles' own translations are in the records.
+    tp::Tile last;
+    memcpy(&last,records+(h.tiles-1u)*sizeof last,sizeof last);
+    u8 cmd[tp::kMatrixBytes];
+    tp::write_matrix(cmd,h,last);
+    onCommand(cmd,sizeof cmd);
+    // One record per run of groups that differ in one texture's address only. Anything else about a group's texture (a palette,
+    // another map, a pending register mask) goes through the ordinary commands and starts a new record.
+    alignas(16) static u8 out[tp::kMaxPrepared]; // bridge owner only
+    static tp::Texture list[tp::kMaxGroups];
+    const u8* t=records;
+    const u8* runStart=t;
+    u32 run=0, runTiles=0;
+    auto flush=[&] {
+        if (!run) return;
+        tp::Header part=h;
+        part.groups=u8(run);
+        part.tiles=u16(runTiles);
+        u8* p=out;
+        memcpy(p,&part,sizeof part); p+=sizeof part;
+        memcpy(p,list,run*sizeof list[0]); p+=run*sizeof list[0];
+        memcpy(p,runStart,runTiles*sizeof(tp::Tile)); p+=runTiles*sizeof(tp::Tile);
+        native::tiles({out,size_t(p-out)});
+        fifo::finish_draw();
+        runStart+=runTiles*sizeof(tp::Tile);
+        run=runTiles=0;
+    };
+    for (u32 g=0;g<h.groups;++g) {
+        tp::Group group;
+        memcpy(&group,groups+g*sizeof group,sizeof group);
+        tp::Texture tex{};
+        bool joined=false;
+        const u32 reg=group.bp>>24;
+        if (run && group.bp && ((reg>=0x94 && reg<=0x97) || (reg>=0xB4 && reg<=0xB7)) && s_bpMask==0xFFFFFF &&
+            s_texLastFrame==s_frames && !s_texDirtyMask) {
+            const u32 map=(reg&3)+(reg>=0xB4 ? 4 : 0);
+            if (!isPalette((s_bp[texRegBase(map)+0x08]>>20)&0xF)) {
+                const u32 v=group.bp&0xFFFFFF;
+                tex.bp=group.bp;
+                native::source_commands(1);
+                if (s_bp[reg]!=v) {
+                    s_bp[reg]=v;
+                    s_tex[map].dirty=true;
+                    s_texDirtyMask|=u8(1u<<map);
+                    s_tileTexture=&tex;
+                    prepareTextures();
+                    s_tileTexture=nullptr;
+                }
+                s_bpValid.set(reg);
+                joined=true;
+            }
+        }
+        if (!joined) {
+            flush();
+            if (group.bp) {
+                cmd[0]=0x61;
+                tp::put32(cmd+1,group.bp);
+                onCommand(cmd,5);
+            }
+            for (unsigned i=0;i<4;++i) {
+                const unsigned slot=layout.refs[i].array;
+                if (s_arrays[slot].sentSize<need[i]) sendArray(slot,need[i]);
+            }
+            if (s_texLastFrame!=s_frames || s_texDirtyMask) prepareTextures();
+        }
+        u32 rows=0;
+        for (u32 i=0;i<group.count;++i) rows+=tp::side(t[i*sizeof(tp::Tile)+12]);
+        s_frameDraws+=rows;
+        rl_pm.draws+=rows;
+        native::source_commands(rows);
+        tex.count=group.count;
+        list[run++]=tex;
+        runTiles+=group.count;
+        t+=group.count*sizeof(tp::Tile);
+    }
+    flush();
+    return true;
+}
+extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
+    if (!gridStateOk() || !gridLayoutOk()) return false;
+    const auto& layout=s_arrayLayouts[0].layout;
     // RL-NX (Stage154): Skip NEON max-index scan when all 4 arrays already cover the full 16-bit index range;
     // otherwise specialize the dominant LOD 3 (1 row, 4 verts = 80% of Hoth tiles) with 2 unrolled NEON loads.
     bool allCovered=true;
@@ -4160,197 +4040,224 @@ extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
 }
 #endif
 
+// RL-NX (Stage175): one function per kind of command. As one large function, every register write saved and restored 20
+// registers for the draw path it never took: about 0.6 ms of Core 2 per heavy frame. Each hands on to
+// onCommandSlow what it does not cover.
+[[gnu::noinline]] void fastBp(const u8* p, u32 len, [[maybe_unused]] u8 op, bool nat) {
+    const u8 reg = p[1];
+    if (kSimpleBp[reg] && !s_onCmdFlags.hasOvr) {
+        const u32 raw = be32(p + 1);
+        const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+        s_bpMask = 0xFFFFFF;
+        s_bp[reg] = v;
+        s_bpValid.set(reg);
+        if (nat) { native::source_command(); native::bp(raw); }
+        else emitBp(p, len, raw);
+        return;
+    }
+    if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
+        const u32 raw = be32(p + 1);
+        const u32 prev = s_bp[reg];
+        const u32 v = (prev & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+        s_bpMask = 0xFFFFFF;
+        s_bp[reg] = v;
+        s_bpValid.set(reg);
+        if (v != prev) {
+            const u32 idx = reg & 0x1F;
+            // RL-NX (Stage125): Only dirty prepareTextures() on registers it actually reads:
+            // image0 (0x08..0x0B), image3 (0x14..0x17), tlut (0x18..0x1B), mode0 minFilter (0xE0), mode1 maxLod (0xFF00).
+            // Skips image1/image2 (0x0C..0x13) and wrap/bias-only mode0/mode1 writes.
+            bool affectsTex = false;
+            if (idx >= 0x14 && idx < 0x1C) affectsTex = true;
+            else if (idx >= 0x08 && idx < 0x0C) affectsTex = true;
+            else if (idx < 0x04) affectsTex = ((v ^ prev) & 0xE0u) != 0;
+            else if (idx < 0x08) affectsTex = ((v ^ prev) & 0xFF00u) != 0;
+#ifdef __SWITCH__
+            // Compare the effective mip request before dirtying a slot.
+            // Preserve image, TLUT, movie, frame and copy invalidations.
+            static const bool dumping137 = texdump::directory()!=nullptr;
+            if (affectsTex && idx<8 && s136::on(s136::Pack) && !s_statsOn && !s_strictOn && !s_flatOn && !dumping137) {
+                const u32 modeBase=reg & ~4u;
+                const auto mipKey=[](u32 m0,u32 m1) {
+                    const u32 filter=(m0>>5)&7u, lod=(m1>>8)&255u;
+                    return lod && ((filter&3u)==1u || (filter&3u)==2u) ? 1u+lod/16u : 0u;
+                };
+                const u32 m0=s_bp[modeBase], m1=s_bp[modeBase+4];
+                affectsTex=mipKey(idx<4 ? prev : m0,idx<4 ? m1 : prev)!=mipKey(m0,m1);
+            }
+#endif
+            if (affectsTex) {
+                const u32 slot = (idx & 3) + (reg >= 0xA0 ? 4 : 0);
+                s_tex[slot].dirty = true;
+                s_texDirtyMask |= u8(1u << slot);
+            }
+        }
+        if (nat) { native::source_command(); native::bp(raw); }
+        else emitBp(p, len, raw);
+        return;
+    }
+    if (reg == 0xFE) {
+        const u32 raw = be32(p + 1);
+        s_bpMask = raw & 0xFFFFFF;
+        if (nat) { native::source_command(); native::bp(raw); }
+        else emitBp(p, len, raw);
+        return;
+    }
+    if (reg == 0x66) {
+        const u32 raw = be32(p + 1);
+        const u32 v = (s_bp[0x66] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+        s_bpMask = 0xFFFFFF;
+        s_bp[0x66] = v;
+        s_bpValid.set(0x66);
+        ++s_texEpoch;
+        // RL-NX (Stage131/134c): On BP 0x66 (tex invalidate), dirty slots bound to an EFB copy
+        // destination or a recently decoded movie plane (static level textures are unaffected).
+        const bool hasMovies = s_movieTexCount.load(std::memory_order_relaxed) != 0;
+        if (!s_copyDestAddrs.empty() || hasMovies) {
+            for (u32 m = 0; m < 8; ++m) {
+                const u32 addr = (s_bp[texRegBase(m) + 0x14] & 0x1FFFFF) << 5;
+                if (addr && (hasCopyDest(addr) || (hasMovies && isMovieTexAddr(addr)))) {
+                    s_tex[m].dirty = true;
+                    s_texDirtyMask |= u8(1u << m);
+                }
+            }
+        }
+        if (nat) { native::source_command(); native::bp(raw); }
+        else emitBp(p, len, raw);
+        return;
+    }
+    if (reg == 0x20 || reg == 0x21) {
+        const u32 raw = be32(p + 1);
+        const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
+        s_bpMask = 0xFFFFFF;
+        s_bp[reg] = v;
+        s_bpValid.set(reg);
+        if (nat) native::source_command();
+        sendScissor();
+        return;
+    }
+    onCommandSlow(p, len);
+}
+[[gnu::noinline]] void fastDraw(const u8* p, u32 len, [[maybe_unused]] u8 op, bool nat) {
+    // RL-NX (Stage101/117): fast-path immediate draws under native translator when no diagnostic flags are active.
+    if (s_onCmdFlags.fastDrawOk && nat && !cinematicSkip() && !s_seamPending && !s_drawListOn &&
+        !s_statsOn && !s_boundsOn && !s_menuTiling && !s_screenSpaceWindow &&
+        !s_screenSpaceAllWindow && !s_fillWindow && !s_screenSpaceSent && !s_fillSent) [[likely]] {
+        native::source_command();
+        s_frameDraws++;
+        rl_pm.draws++;
+        prepareArrays(p);
+        prepareTextures();
+        native::draw(op, be16(p + 1), {p + 3, len - 3});
+        fifo::finish_draw();
+#if defined(__SWITCH__)
+        if (s_shadowMtx)  // RL-NX (Stage171): it reads s_xfMtx; 4:3 has nothing to fill
+#endif
+        if (op == 0x80 && be16(p + 1) == 4) cardFill(p, len);
+        return;
+    }
+    onCommandSlow(p, len);
+}
+[[gnu::noinline]] void fastXf(const u8* p, u32 len, [[maybe_unused]] u8 op, bool nat) {
+    // RL-NX (Stage101/117): cover all non-viewport/projection XF writes (< 0x101A or > 0x1026).
+    const u32 addr = be32(p + 1) & 0xFFFF;
+    const u32 cnt = (len - 5) / 4;
+    if (!s_onCmdFlags.noEmbossFast && (addr + cnt <= 0x101Au || addr > 0x1026u)) [[likely]] {
+        // RL-NX (Stage133): Skip s_xfMem shadow copy for matrix writes (< 0x100) unless diagnostics are active;
+        // keep persistent XF registers (>= 0x1000) shadowed for savestate/tiling fidelity.
+        if (addr < kXfShadow && (addr >= 0x1000u || s_menuTiling || s_shadowMtx || s_boundsOn || s_drawListOn || s_statsOn)) [[unlikely]] {
+            s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));
+            const u32 n = std::min(cnt, kXfShadow - addr);
+            u32 i = 0;
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
+            for (; i + 4 <= n; i += 4) {
+                uint8x16_t v4 = vrev32q_u8(vld1q_u8(p + 5 + 4 * i));
+                vst1q_u32(&s_xfMem[addr + i], vreinterpretq_u32_u8(v4));
+            }
+#endif
+            for (; i < n; ++i) s_xfMem[addr + i] = be32(p + 5 + 4 * i);
+            if (addr < 0x100u && (s_menuTiling || s_shadowMtx || s_boundsOn || s_drawListOn || s_statsOn)) [[unlikely]] {
+                const u32 m = std::min(n, 0x100u - addr);
+                memcpy(&s_xfMtx[addr], &s_xfMem[addr], m * 4);
+            }
+        }
+        if (nat) { native::source_command(); native::xf(u16(addr), {p + 5, cnt * 4}); }
+        else outXf(u16(addr), {p + 5, cnt * 4});
+        return;
+    }
+    onCommandSlow(p, len);
+}
+[[gnu::noinline]] void fastCp(const u8* p, u32 len, [[maybe_unused]] u8 op, bool nat) {
+    const u8 reg = p[1];
+    const u32 v = be32(p + 2);
+    s_cp[reg] = v;
+    s_cpValid.set(reg);
+    if (nat) native::source_command();
+    if (reg >= 0xA0 && reg <= 0xAF) {
+        Array& a = s_arrays[reg - 0xA0];
+        if (a.base != (v & 0x03FFFFFF)) { a.base = v & 0x03FFFFFF; a.sentSize = 0; }
+        return;
+    }
+    if (reg >= 0xB0 && reg <= 0xBF) s_arrays[reg - 0xB0].stride = v & 0xFF;
+    else if (reg == 0x50) { s_vcdLo = v; s_vtxLayoutDirtyMask = 0xFF; } // RL-NX (Stage152)
+    else if (reg == 0x60) { s_vcdHi = v; s_vtxLayoutDirtyMask = 0xFF; }
+    else if ((reg & 0xF8) == 0x70) { s_vatA[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+    else if ((reg & 0xF8) == 0x80) { s_vatB[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+    else if ((reg & 0xF8) == 0x90) { s_vatC[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
+    else if (reg == 0x30) s_cpMtxA = v;
+    if (nat) native::cp(reg, v);
+    else outCp(reg, v);
+    return;
+    onCommandSlow(p, len);
+}
+[[gnu::noinline]] void fastIndexedXf(const u8* p, u32 len, [[maybe_unused]] u8 op, bool nat) {
+    // RL-NX (Stage106/117): Hot fast-path for LOAD_INDX_A..D (0x20/0x28/0x30/0x38).
+    if (!s_onCmdFlags.keepZeroMtxFast && !s_statsOn && nat) [[likely]] {
+        native::source_command();
+        const u32 n = 12 + ((op - 0x20u) >> 3);
+        const u32 idx = be16(p + 1);
+        const u32 hdr = be16(p + 3);
+        const u32 cnt = (hdr >> 12) + 1;
+        const u32 dst = hdr & 0xFFF;
+        const u32 stride = s_arrays[n].stride ? s_arrays[n].stride : 4;
+        const u32 need = idx * stride + cnt * 4;
+        // RL-NX (Stage133): Skip s_xfMem matrix shadow copy on LOAD_INDX unless diagnostics are active.
+        if (s_menuTiling || s_shadowMtx || s_boundsOn || s_drawListOn) [[unlikely]] {
+            if (const u8* d = physPtrFast(s_arrays[n].base + idx * stride, cnt * 4)) {
+                if (dst < kXfShadow) {
+                    const u32 m = std::min(cnt, kXfShadow - dst);
+                    for (u32 i = 0; i < m; ++i) s_xfMem[dst + i] = be32(d + 4 * i);
+                    if (n == 12 && dst < 256u) {
+                        const u32 k = std::min(m, 256u - dst);
+                        memcpy(&s_xfMtx[dst], &s_xfMem[dst], k * 4);
+                    }
+                    if (u16(cnt) > s_xfBlock[dst]) s_xfBlock[dst] = u16(cnt);
+                }
+            }
+        }
+        if (need > s_arrays[n].sentSize) sendArray(n, need);
+        native::indexed_xf(n, idx, u16(dst), u16(cnt));
+        return;
+    }
+    onCommandSlow(p, len);
+}
+inline bool onCommandFastOk() { return s_inFrame && s_dumpAtTb == 0 && !s_dump && s_dumpFrame == ~0ull; }
 void onCommand(const u8* p,u32 len) {
     // RL-NX (Stage99B/117/133): Hot fast-path for active-frame non-dumping BP/CP/XF/LOAD_INDX/DRAW/INV_VTX commands.
-    if (s_inFrame && s_dumpAtTb == 0 && !s_dump && s_dumpFrame == ~0ull) [[likely]] {
+    if (onCommandFastOk()) [[likely]] {
         ensureOnCmdFlags();
         const bool nat = s_onCmdFlags.natActive;
         const u8 op = p[0];
         if (op == 0x61 && len == 5) {
-            const u8 reg = p[1];
-            if (kSimpleBp[reg] && !s_onCmdFlags.hasOvr) {
-                const u32 raw = be32(p + 1);
-                const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
-                s_bpMask = 0xFFFFFF;
-                s_bp[reg] = v;
-                s_bpValid.set(reg);
-                if (nat) { native::source_command(); native::bp(raw); }
-                else emitBp(p, len, raw);
-                return;
-            }
-            if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
-                const u32 raw = be32(p + 1);
-                const u32 prev = s_bp[reg];
-                const u32 v = (prev & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
-                s_bpMask = 0xFFFFFF;
-                s_bp[reg] = v;
-                s_bpValid.set(reg);
-                if (v != prev) {
-                    const u32 idx = reg & 0x1F;
-                    // RL-NX (Stage125): Only dirty prepareTextures() on registers it actually reads:
-                    // image0 (0x08..0x0B), image3 (0x14..0x17), tlut (0x18..0x1B), mode0 minFilter (0xE0), mode1 maxLod (0xFF00).
-                    // Skips image1/image2 (0x0C..0x13) and wrap/bias-only mode0/mode1 writes.
-                    bool affectsTex = false;
-                    if (idx >= 0x14 && idx < 0x1C) affectsTex = true;
-                    else if (idx >= 0x08 && idx < 0x0C) affectsTex = true;
-                    else if (idx < 0x04) affectsTex = ((v ^ prev) & 0xE0u) != 0;
-                    else if (idx < 0x08) affectsTex = ((v ^ prev) & 0xFF00u) != 0;
-#ifdef __SWITCH__
-                    // Compare the effective mip request before dirtying a slot.
-                    // Preserve image, TLUT, movie, frame and copy invalidations.
-                    static const bool dumping137 = texdump::directory()!=nullptr;
-                    if (affectsTex && idx<8 && s136::on(s136::Pack) && !s_statsOn && !s_strictOn && !s_flatOn && !dumping137) {
-                        const u32 modeBase=reg & ~4u;
-                        const auto mipKey=[](u32 m0,u32 m1) {
-                            const u32 filter=(m0>>5)&7u, lod=(m1>>8)&255u;
-                            return lod && ((filter&3u)==1u || (filter&3u)==2u) ? 1u+lod/16u : 0u;
-                        };
-                        const u32 m0=s_bp[modeBase], m1=s_bp[modeBase+4];
-                        affectsTex=mipKey(idx<4 ? prev : m0,idx<4 ? m1 : prev)!=mipKey(m0,m1);
-                    }
-#endif
-                    if (affectsTex) {
-                        const u32 slot = (idx & 3) + (reg >= 0xA0 ? 4 : 0);
-                        s_tex[slot].dirty = true;
-                        s_texDirtyMask |= u8(1u << slot);
-                    }
-                }
-                if (nat) { native::source_command(); native::bp(raw); }
-                else emitBp(p, len, raw);
-                return;
-            }
-            if (reg == 0xFE) {
-                const u32 raw = be32(p + 1);
-                s_bpMask = raw & 0xFFFFFF;
-                if (nat) { native::source_command(); native::bp(raw); }
-                else emitBp(p, len, raw);
-                return;
-            }
-            if (reg == 0x66) {
-                const u32 raw = be32(p + 1);
-                const u32 v = (s_bp[0x66] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
-                s_bpMask = 0xFFFFFF;
-                s_bp[0x66] = v;
-                s_bpValid.set(0x66);
-                ++s_texEpoch;
-                // RL-NX (Stage131/134c): On BP 0x66 (tex invalidate), dirty slots bound to an EFB copy
-                // destination or a recently decoded movie plane (static level textures are unaffected).
-                const bool hasMovies = s_movieTexCount.load(std::memory_order_relaxed) != 0;
-                if (!s_copyDestAddrs.empty() || hasMovies) {
-                    for (u32 m = 0; m < 8; ++m) {
-                        const u32 addr = (s_bp[texRegBase(m) + 0x14] & 0x1FFFFF) << 5;
-                        if (addr && (hasCopyDest(addr) || (hasMovies && isMovieTexAddr(addr)))) {
-                            s_tex[m].dirty = true;
-                            s_texDirtyMask |= u8(1u << m);
-                        }
-                    }
-                }
-                if (nat) { native::source_command(); native::bp(raw); }
-                else emitBp(p, len, raw);
-                return;
-            }
-            if (reg == 0x20 || reg == 0x21) {
-                const u32 raw = be32(p + 1);
-                const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask & 0xFFFFFF);
-                s_bpMask = 0xFFFFFF;
-                s_bp[reg] = v;
-                s_bpValid.set(reg);
-                if (nat) native::source_command();
-                sendScissor();
-                return;
-            }
+            return fastBp(p, len, op, nat);
         } else if (op >= 0x80 && op < 0xC0) {
-            // RL-NX (Stage101/117): fast-path immediate draws under native translator when no diagnostic flags are active.
-            if (s_onCmdFlags.fastDrawOk && nat && !cinematicSkip() && !s_seamPending && !s_drawListOn &&
-                !s_statsOn && !s_boundsOn && !s_menuTiling && !s_screenSpaceWindow &&
-                !s_screenSpaceAllWindow && !s_fillWindow) [[likely]] {
-                native::source_command();
-                s_frameDraws++;
-                rl_pm.draws++;
-                prepareArrays(p);
-                prepareTextures();
-                native::draw(op, be16(p + 1), {p + 3, len - 3});
-                fifo::finish_draw();
-                if (op == 0x80 && be16(p + 1) == 4) cardFill(p, len);
-                return;
-            }
+            return fastDraw(p, len, op, nat);
         } else if (op == 0x10) {
-            // RL-NX (Stage101/117): cover all non-viewport/projection XF writes (< 0x101A or > 0x1026).
-            const u32 addr = be32(p + 1) & 0xFFFF;
-            const u32 cnt = (len - 5) / 4;
-            if (!s_onCmdFlags.noEmbossFast && (addr + cnt <= 0x101Au || addr > 0x1026u)) [[likely]] {
-                // RL-NX (Stage133): Skip s_xfMem shadow copy for matrix writes (< 0x100) unless diagnostics are active;
-                // keep persistent XF registers (>= 0x1000) shadowed for savestate/tiling fidelity.
-                if (addr < kXfShadow && (addr >= 0x1000u || s_boundsOn || s_drawListOn || s_statsOn)) [[unlikely]] {
-                    s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));
-                    const u32 n = std::min(cnt, kXfShadow - addr);
-                    u32 i = 0;
-#if defined(__aarch64__)
-                    for (; i + 4 <= n; i += 4) {
-                        uint8x16_t v4 = vrev32q_u8(vld1q_u8(p + 5 + 4 * i));
-                        vst1q_u32(&s_xfMem[addr + i], vreinterpretq_u32_u8(v4));
-                    }
-#endif
-                    for (; i < n; ++i) s_xfMem[addr + i] = be32(p + 5 + 4 * i);
-                    if (addr < 0x100u && (s_boundsOn || s_drawListOn || s_statsOn)) [[unlikely]] {
-                        const u32 m = std::min(n, 0x100u - addr);
-                        memcpy(&s_xfMtx[addr], &s_xfMem[addr], m * 4);
-                    }
-                }
-                if (nat) { native::source_command(); native::xf(u16(addr), {p + 5, cnt * 4}); }
-                else outXf(u16(addr), {p + 5, cnt * 4});
-                return;
-            }
+            return fastXf(p, len, op, nat);
         } else if (op == 0x08 && len == 6) {
-            const u8 reg = p[1];
-            const u32 v = be32(p + 2);
-            s_cp[reg] = v;
-            s_cpValid.set(reg);
-            if (nat) native::source_command();
-            if (reg >= 0xA0 && reg <= 0xAF) {
-                Array& a = s_arrays[reg - 0xA0];
-                if (a.base != (v & 0x03FFFFFF)) { a.base = v & 0x03FFFFFF; a.sentSize = 0; }
-                return;
-            }
-            if (reg >= 0xB0 && reg <= 0xBF) s_arrays[reg - 0xB0].stride = v & 0xFF;
-            else if (reg == 0x50) { s_vcdLo = v; s_vtxLayoutDirtyMask = 0xFF; } // RL-NX (Stage152)
-            else if (reg == 0x60) { s_vcdHi = v; s_vtxLayoutDirtyMask = 0xFF; }
-            else if ((reg & 0xF8) == 0x70) { s_vatA[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
-            else if ((reg & 0xF8) == 0x80) { s_vatB[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
-            else if ((reg & 0xF8) == 0x90) { s_vatC[reg & 7] = v; s_vtxLayoutDirtyMask |= u8(1u << (reg & 7)); }
-            else if (reg == 0x30) s_cpMtxA = v;
-            if (nat) native::cp(reg, v);
-            else outCp(reg, v);
-            return;
+            return fastCp(p, len, op, nat);
         } else if ((op & 0xE7u) == 0x20u && len == 5) {
-            // RL-NX (Stage106/117): Hot fast-path for LOAD_INDX_A..D (0x20/0x28/0x30/0x38).
-            if (!s_onCmdFlags.keepZeroMtxFast && !s_statsOn && nat) [[likely]] {
-                native::source_command();
-                const u32 n = 12 + ((op - 0x20u) >> 3);
-                const u32 idx = be16(p + 1);
-                const u32 hdr = be16(p + 3);
-                const u32 cnt = (hdr >> 12) + 1;
-                const u32 dst = hdr & 0xFFF;
-                const u32 stride = s_arrays[n].stride ? s_arrays[n].stride : 4;
-                const u32 need = idx * stride + cnt * 4;
-                // RL-NX (Stage133): Skip s_xfMem matrix shadow copy on LOAD_INDX unless diagnostics are active.
-                if (s_boundsOn || s_drawListOn) [[unlikely]] {
-                    if (const u8* d = physPtrFast(s_arrays[n].base + idx * stride, cnt * 4)) {
-                        if (dst < kXfShadow) {
-                            const u32 m = std::min(cnt, kXfShadow - dst);
-                            for (u32 i = 0; i < m; ++i) s_xfMem[dst + i] = be32(d + 4 * i);
-                            if (n == 12 && dst < 256u) {
-                                const u32 k = std::min(m, 256u - dst);
-                                memcpy(&s_xfMtx[dst], &s_xfMem[dst], k * 4);
-                            }
-                            if (u16(cnt) > s_xfBlock[dst]) s_xfBlock[dst] = u16(cnt);
-                        }
-                    }
-                }
-                if (need > s_arrays[n].sentSize) sendArray(n, need);
-                native::indexed_xf(n, idx, u16(dst), u16(cnt));
-                return;
-            }
+            return fastIndexedXf(p, len, op, nat);
         } else if (op == 0x48 && nat) {
             native::source_command();
             native::invalidate_vertices();
@@ -4576,6 +4483,21 @@ void onCommandSlow(const u8* p, u32 len) {
     case 0x61: {  // BP register
         const u32 raw = be32(p + 1);
         const u8 reg = u8(raw >> 24);
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175): R2_TILE_CHECK, see hle_hot_culling.cpp tileCheck175
+        if (reg == 0x7F && (raw & 0xFF0000) == 0x170000) {
+            const TileExpect175& e = g_tileExpect175[raw & 0xFFFF];
+            static u64 checked = 0, badReg = 0, badSent = 0;
+            ++checked;
+            if ((s_bp[0x94] & 0xFFFFFF) != e.image3 && ++badReg <= 200)
+                logf("gfx", "tilecheck: frame %llu tile %u,%u wants %06X, register %06X", (unsigned long long)s_frames, e.xy & 0xFFFF, e.xy >> 16, e.image3, s_bp[0x94] & 0xFFFFFF);
+            if ((s_tex[0].lastImage3 & 0xFFFFFF) != e.image3 && ++badSent <= 200)
+                logf("gfx", "tilecheck: frame %llu tile %u,%u wants %06X, sent %06X", (unsigned long long)s_frames, e.xy & 0xFFFF, e.xy >> 16, e.image3, s_tex[0].lastImage3 & 0xFFFFFF);
+            if (!(checked & 0x3FFFF)) logf("gfx", "tilecheck: %llu tiles, bad register %llu, bad sent %llu", (unsigned long long)checked, (unsigned long long)badReg, (unsigned long long)badSent);
+            struct { const void* data; u32 tx, ty, xy; u32 frame; } q{physPtrFast((e.image3 & 0x1FFFFF) << 5, 32), e.tx, e.ty, e.xy, u32(s_frames)};
+            native::debug(99, reinterpret_cast<const char*>(&q), sizeof q);
+            return;
+        }
+#endif
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kScreenSpaceMagic) {
             s_screenSpaceWindow = raw & 1;  // hle_TargetingPass's bracket: not for the GPU (and
             return;                         // a pending BP mask stays for the game's next write)
@@ -4997,6 +4919,10 @@ bool switchInit() {
     // (input.json, imgui.ini) live in config/ and its caches (dawn_cache.db, pipeline_cache.db) in cache/aurora/.
     cfg.userPath = "sdmc:/switch/RogueLeader-NX/config/";
     cfg.cachePath = "sdmc:/switch/RogueLeader-NX/cache/aurora/";
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): PC test program
+    cfg.userPath = RL_NX_PC_SD "config/";
+    cfg.cachePath = RL_NX_PC_SD "cache/";
+#endif
     cfg.desiredBackend = BACKEND_AUTO;
     cfg.msaa = 1;
     cfg.vsync = false;
@@ -5018,6 +4944,17 @@ bool switchInit() {
     cfg.mem1Size = 0;  // the port owns guest memory (src/runtime/memory_switch.cpp)
     cfg.mem2Size = 0;
     cfg.surface.type = AURORA_SURFACE_HEADLESS;
+    // RL-NX (Stage170): the size the game's 640x480 frame is drawn at (- menu RESOLUTION, R2_RESOLUTION; resolution.h).
+    // The rest of a widescreen or bars setting needs the running game: bridgeApplyWanted at the first vblank.
+    {
+        const int i = rlnx::resolution::fromEnvironment();
+        const auto& o = rlnx::resolution::kOptions[i];
+        cfg.surface.width = o.width;
+        cfg.surface.height = o.height;
+        s_resolution.store(i, std::memory_order_relaxed);
+        if (o.wide || o.bars) s_resolutionWant.store(i, std::memory_order_relaxed);
+        logf("gfx", "render size: %ux%u (- menu RESOLUTION, R2_RESOLUTION=%s)", o.width, o.height, o.key);
+    }
     AuroraSetUberShaders(uberShaderMode());
 #ifdef AURORA_GFX_DEKO3D
     // RL-NX (AURORA_GFX_DEKO3D is set by switch/cmake/Deko3D.cmake): the deko3d renderer presents to
@@ -5080,6 +5017,16 @@ static void scriptedResize() {
         SDL_SetWindowSize(w, list.front().w, list.front().h);
         logf("gfx", "R2_RESIZE: window %dx%d", list.front().w, list.front().h);
     }
+#if defined(__SWITCH__)
+    // RL-NX (Stage170): no window here; the same switch steps the RESOLUTION row instead (emulator tests)
+    else {
+        for (int i = 0; i < rlnx::resolution::kCount; i++)
+            if (rlnx::resolution::kOptions[i].width == list.front().w && rlnx::resolution::kOptions[i].height == list.front().h) {
+                setResolution(i);
+                break;
+            }
+    }
+#endif
     list.erase(list.begin());
 }
 
@@ -5103,6 +5050,7 @@ void vblank() {
                    s_avWant.load(std::memory_order_relaxed) >= 0;
 #if defined(__SWITCH__)
     pending = pending || s_hdWant.load(std::memory_order_relaxed) >= 0 || s_hdLimitWant.load(std::memory_order_relaxed) >= 0;
+    pending = pending || resolutionDue();  // RL-NX (Stage170)
 #endif
     const bool lite = s_asyncVblank && s_workerUp && s_async.load(std::memory_order_relaxed) && !pending && !menuOpen();
     // RL-NX (Stage 15): counted by the reason (perfmon.h RLPM_DRAIN_VB_*); plain "vblank" = ASYNC VBLANK off or no worker
@@ -5172,6 +5120,15 @@ bool gpRawOn() {
 }
 #if defined(__SWITCH__)
 // RL-NX (Stage 12): the - menu's HD TEXTURES and HD TEX 2048 rows, applied at the next vblank
+// RL-NX (Stage170): the - menu's RESOLUTION row (an index into resolution.h's list)
+void setResolution(int i) {
+    s_resolutionAskedTb.store(tbNow(), std::memory_order_relaxed);
+    s_resolutionWant.store(i, std::memory_order_relaxed);
+}
+int resolutionIndex() {
+    const int want = s_resolutionWant.load(std::memory_order_relaxed);
+    return want >= 0 ? want : s_resolution.load(std::memory_order_relaxed);
+}
 void setHdTextures(bool on) { s_hdWant.store(on ? 1 : 0, std::memory_order_relaxed); }
 bool hdTexturesOn() {
     const int want = s_hdWant.load(std::memory_order_relaxed);

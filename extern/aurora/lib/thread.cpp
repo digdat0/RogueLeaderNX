@@ -283,6 +283,9 @@ void set_thread_name(const std::string& name) noexcept {
 
 void set_current(const Options& options) noexcept {
   if (!options.name.empty()) {
+#if defined(RL_NX_PCTEST)
+    rlPcThread(options.name.c_str()); // RL-NX (Stage173): the PC test program's PERF LOG reads each thread's CPU time
+#endif
     set_thread_name(options.name);
 #ifdef TRACY_ENABLE
     tracy::SetThreadName(options.name.c_str());

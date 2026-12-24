@@ -107,7 +107,7 @@ struct Immediate {
     vtx_start: u32,
     current_pnmtx: u32,
     fog_range_base: u32,
-    _pad: u32,
+    tile_records: u32,
     array_start0: vec4u,
     array_start1: vec4u,
     array_start2: vec4u,
@@ -787,7 +787,7 @@ fn fs_main(in: VertexOutput) -> %FRAG_OUT_TYPE% {%FRAG_PRE%
             fog_base = ubuf.fog.a / (ubuf.fog.b - fog_depth);
         }
         if (extractBits(ubuf.flags.y, 4u, 1u) != 0u) {
-            fog_base *= bitcast<f32>(abuf[imm.fog_range_base + u32(in.pos.x)]);
+            fog_base *= bitcast<f32>(abuf[min(imm.fog_range_base + u32(in.pos.x), 5242879u)]);
         }
         var fog_f = clamp(fog_base - ubuf.fog.c, 0.0, 1.0);
         var fog_z = fog_f;

@@ -79,6 +79,11 @@ if [ -n "${RL_NX_SAMPLE_PGO:-}" ]; then
   fi
   RUN+=("RL_NX_SAMPLE_PGO=$(cygpath -am "$RL_NX_SAMPLE_PGO")")
 fi
+# RL-NX (Stage173): the exact profile (clang-game-cxx.sh; it also moves Aurora and the deko3d backend from GCC to Clang)
+if [ -n "${RL_NX_INSTR_PGO:-}" ]; then
+  [ -f "$RL_NX_INSTR_PGO" ] || { echo "Missing RL_NX_INSTR_PGO profile: $RL_NX_INSTR_PGO" >&2; exit 1; }
+  RUN+=("RL_NX_INSTR_PGO=$(cygpath -am "$RL_NX_INSTR_PGO")")
+fi
 # RL-NX (Stage167): the ThinLTO switch was lost the same way: builds 4935/4936 silently came out without cross-file
 # inlining (1.8 MB less game code). The compiler and archiver wrappers both read it from the environment.
 RUN+=("RL_NX_THINLTO=${RL_NX_THINLTO:-0}")

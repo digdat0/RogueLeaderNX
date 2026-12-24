@@ -1,16 +1,177 @@
 # RL-NX handoff
 
-Updated 2026-12-21 for **Stage 167, build 4938, released as v0.2.6**. This file governs project procedures and records implementation history. [60FPS-PLAN.md](60FPS-PLAN.md) is the current performance roadmap and contains the measurement method, experiment priorities and proposed acceptance tests. Use this summary for current status. Earlier plans in §§7–8, the stage log, `HANDOFF_GUIDE.md` and `docs/archive/` describe earlier builds. Retain their correctness constraints and measured failure cases.
+Updated 2026-12-23. **v1.0.0 (Stage 179, build 4978) is the public release.** History: **Stage 173, build 4962** (flown 2026-12-23, baseline, not released) Stage 174, build 4964 (flown 2026-12-23) and Stage 175, build 4973 (flown 2026-12-23, installed; performance work paused by the user) and Stage 176 = version 1.0.0 (default 1280x720 wide, Extras tab). Older releases were removed from GitHub by the user; the last public one was v0.2.3. This file governs project procedures and records implementation history. [60FPS-PLAN.md](60FPS-PLAN.md) is the current performance roadmap and contains the measurement method, experiment priorities and proposed acceptance tests. Use this summary for current status. Earlier plans in §§7–8, the stage log, `HANDOFF_GUIDE.md` and `docs/archive/` describe earlier builds. Retain their correctness constraints and measured failure cases.
 
 **Goal — sustained 60 game frames per second in every mission.** Keep handheld 720p output, retail CPU 1020 MHz, GPU 460.8 MHz handheld profile and EMC 1331 MHz. Preserve game speed, graphics, menu videos, `BP 0x66`, audio and controls. Track display cadence separately from game updates.
 
-**Known-good performance baseline: build 4866** (log `E:/ROGUELEADER-NXLOGS/LOGS 12192026-153315/log.txt`, user: highly performant, no audio or visual faults). Compare every later build against this log with benchmark145.py. If a later build regresses, reinstall 4866 from `build-switch/tmp/stage147/RogueLeader-NX.nro` (SHA-256 `dbfd339a0ff5442792789705dd1b44260c1bc02baaeabb3acf24b9a5f112d0e4`) and its source state from the Stage 147 handoff.
+**Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working. Baseline for that mode: `4962`, `LOGS 12232026-094621` (table below).
 
-## Stage 167 build 4938 (v0.2.6, not yet flown on hardware)
+**Known-good performance baseline before HD and wide (640x480): build 4866** (log `E:/ROGUELEADER-NXLOGS/LOGS 12192026-153315/log.txt`, user: highly performant, no audio or visual faults). Compare every later build against this log with benchmark145.py. If a later build regresses, reinstall 4866 from `build-switch/tmp/stage147/RogueLeader-NX.nro` (SHA-256 `dbfd339a0ff5442792789705dd1b44260c1bc02baaeabb3acf24b9a5f112d0e4`) and its source state from the Stage 147 handoff.
+
+## Stage 179, version 1.0.0: HD textures switch themselves on, PERF LOG off for new installs
+
+- **HD TEXTURES turns itself on once** (user request; `src/runtime/hd_auto.h`, called in `main_switch.cpp` between `loadOptions` and `menuLoadPrefs`): when a start finds at least one non-empty file in `mods/hd` (any folder depth) with a name Aurora's `parse_replacement_filename` takes, it appends `R2_HD_TEXTURES=1` and `R2_HD_AUTO=1` to `config/settings.cfg`. The marker is no menu row, so `savePrefs` keeps it and the player's own switch counts from then on. If Aurora's name rules change, change `packFile` too. Test: `test_stage179.py`.
+- **`R2_PERFLOG=0` in the settings a new install gets** (user: not needed on a friend's console). It writes about 45 lines, 5 KB, a second (5.4 MB in 16 minutes). Saved settings are not touched: our test console keeps it on. **A log from someone else has no `[pm]` lines unless they set `R2_PERFLOG=1`** in `settings.cfg`.
+- `initial_cache.bin` is the one from Stage 178.
+- Build: `4978`, 26,075,990 B, NRO SHA-256 `e64d2af9988321f746379ae28732c04bce990b0ae58f133dc9a188f66a8dbdfe` (`build-switch/tmp/stage179/pkg`). 20 host tests pass, Stage 138-144 fail as before, same 15 warnings; PC flight of Hoth with PERF LOG off clean. Installed 2026-12-23 (full readback matched), accepted by the user for release; released as v1.0.0; rollback on the card: `RogueLeader-NX.4977.bak` (same `initial_cache.bin`).
+
+## Stage 178, version 1.0.0: left stick in the menu, shaders from the full play-through
+
+- **4976 flown 2026-12-23 (`LOGS 12232026-193849`): no crash, no flashing ground** (user). In 16 minutes `kickoff timed out` came up 49 times and every one was taken after 1-9 more tries (at most 18 ms): the condition behind the level-start crash is common and the retry handles it. The memory reserve was never needed.
+- **Left stick up/down moves in the `-` menu** (`menu_stick.h`, `hotkeys.cpp`; user request): one push, one row; pushed at 20000, let go at 12000. Its value is kept out of the held-button set, so flying does not disturb Minus or the hotkeys. Test: `test_stage178.py`.
+- **`initial_cache.bin`: 185 pipelines and 45 shaders more** (6,477 pipelines). The local pipeline and shader files alone miss shaders the console already had from older builds: check against `cache/deko/sessions/*/stages.bin`, which lists every stage a session used (`build-switch/tmp/stage178/sesscheck.py`; found 2). Six sessions: 0 missing now.
+- **Average FPS per mission** (table in README) from PERF LOG: `build-switch/tmp/stage177/levels.py`. Missions are told apart by the bytes in `shared data loaded N`; the table is in that script. Kothlis, Academy and Yavin from 4976, the rest from 4974. **Revenge on Yavin averages 40.7 (23-30 in the heavy parts): the next performance target, after 1.0.0 is out (user).**
+- PC program, first run of a level: black holes in the ground are draws skipped while its pipelines are built (Tatooine Training: 229,876 skipped, second run 34 and whole). Look at `skipped` before calling it a terrain fault.
+- Build `4977`, NRO SHA-256 `4dd0d5b15a9d743741a38b7cfe650d6cc171523adb9df290ec92f03a5914f23f`, `initial_cache.bin` `2cdd6554d1238cbcd2fe6acf90265f4cf41892ddad9a19bd98eb75655f4e72ca`. 19 host tests pass (Stage 138-144 tests fail as before). Installed 2026-12-23 (full readback matched), not flown yet; rollback on the card: `RogueLeader-NX.4976.bak` + `initial_cache.4976.bak`.
+- Licence (user, 2026-12-23): top `LICENSE` = plain GPL-3.0 text (so GitHub recognises it), Red Two's MIT notice moved unchanged to `LICENSE.RedTwo`; `tools/third_party_notices.py` and `tools/make_appimage.sh` follow.
+
+## Stage 177, version 1.0.0 again: faults from the full play-through of 4974
+
+The user played every level with `4974` (2026-12-23, `LOGS 12232026-180026`): two crashes, and three levels that flashed too badly to play.
+
+- **Flashing ground in Vengeance on Kothlis, Imperial Academy Heist and Revenge on Yavin: our Stage 175 fault.** The larger terrain buffer had 65,535 vertices. The game rotates three such buffers, 11 bytes a vertex, and its row copy works on 32-byte lines; with that count the second and third buffer did not start on one, so two frames of three were wrong. Now 65,504 (`kTerrainRoom`, `terrainRoomAligned`). Levels whose rows go through the row jobs (Hoth) never used that copy and looked right.
+- **Crash at a level start: a GPU submission timed out (2348-0006) while the GPU was still working.** libnx keeps the entries of a failed kickoff, so it is now made again for up to 10 s unless the channel reports an error (`submit_retry.h`). Log: `kickoff timed out` ... `kickoff taken after N more tries`.
+- **Crash after 19 minutes: out of memory.** The image heap had grown from 7 to 16 chunks of 32 MiB and took the last one. Four upload buffers instead of five (214 MiB less), a new image chunk must leave 48 MiB free or the texture caches are emptied (`kHeapKeep`), and 16 MiB are kept back for the moment `operator new` fails (`heap_reserve.h`).
+- **Lesson: PC pictures every 60 frames always show the same one of three buffers** (60 is a multiple of 3). That made the tile packets look guilty: a wrong run and a right run differed only in which buffer was sampled. Use a step such as 61 (`R2_SHOT_EVERY=61`) whenever something rotates.
+- Tests: `switch/tools/test_stage177.py`, `test_stage171.py` updated. The two crash fixes run only on the Switch and cannot be provoked on the PC.
+- Checked with the PC program, pictures over all three buffers: Kothlis, Imperial Academy, Revenge on Yavin and Hoth are right. 18 host tests pass. Any mission: `build-switch/tmp/stage177/lvl.sh <name> <seconds> <rights>`; bonus missions with `AFTER="UP RIGHT"` (9 rights, UP = Triumph of the Empire, RIGHT = Revenge on Yavin, RIGHT = Endurance; UP on Death Star Attack = Escape, on Hoth = Asteroid Field).
+- Build `4976`, NRO SHA-256 `0d61345f95d2ade203abb777bfbe0eeebb4fa9974130410aba67ed84465229bf`, same `initial_cache.bin` as 4974. Installed 2026-12-23 with full readback (rollback on the card: `RogueLeader-NX.4974.bak`), flown 2026-12-23: see Stage 178. (`4975` never linked.)
+
+## Stage 176, version 1.0.0: default picture, Extras tab
+
+- **1280x720 wide is the default** (`resolution.h`, `kDefault`). RESOLUTION moved to row 3 of the Debug tab (user request). A `settings.cfg` without `R2_RESOLUTION` gets the new default; a saved choice is kept.
+- **Extras tab** (`menu_switch.cpp`, hooks in `hle_game.cpp`): INVINCIBILITY, INFINITE LIVES, INFINITE BOMBS, SKIP LOGOS (next launch; the first legal notice is timed by vblanks and stays), SKIP CUTSCENES (B; the game's clock runs up to 8x with a black picture), stick sensitivity, deadzone and response (`stick_options.h`). Everything is off or as before by default. `[cheat]` and `[skip]` log lines show each use.
+- `mods/hd` is created at every start (`main_switch.cpp`).
+- `initial_cache.bin`: 11 pipelines and 26 shaders added from the user's flights (6,292 pipelines).
+- **PC test program: films are decoded now** (`hle_movie.cpp`, `pcFrame`). It used to skip the decoding, so the title panel showed green noise or black and could not prove anything about films. The user caught it. `R2_PC_FILMS=0` brings the old, quicker behaviour back. The console was never affected.
+- **Lessons:** a stubbed part of a test program must be written down where its pictures are read, or its garbage gets explained away as an effect. Check that a scripted run reached the scene (`[mode]` lines) before reading "no errors" as a pass.
+- Tests: `switch/tools/test_stage176.py`.
+- Checked with the PC program (Hoth, Death Star): logo skip, cutscene skip, infinite bombs (count stays at 6), infinite lives (3 lost ships not counted), invincibility (over 20 ships' worth of damage, never destroyed; the health is refilled every frame, so a run where nothing big hits never reaches `CraftDestroy`). A craft that cannot be destroyed can wedge itself in a fallen walker; turning the cheat off is expected to free it (not tested). Stick options: unit test only.
+- 17 host tests pass. Build `4974`, NRO SHA-256 `dd79a2e79e3ec47e35fa3b92c8303b523df68b15b7274608971fba321215f120`, `initial_cache.bin` `092324732a97cb525c46de83cf16eebdc22abd28f6ae451a7065e96ec4932c43`. Flown 2026-12-23: see Stage 177.
+
+## Stage 175 build 4973 (flown 2026-12-23, installed, performance work paused): less translator work, terrain picture fixes
+
+### 4973 flight (2026-12-23, `LOGS 12232026-143804`, 1280x720 wide + HD, stock handheld, profiler off)
+
+User: "pretty happy with this for now". **Performance work is paused here by the user (2026-12-23).** No crash, no `VECTOR LOST`, 0 audio buffers dropped, no terrain rows dropped (17,925 builds), the regular 30 s stop is gone.
+
+| Hoth | 4964 | 4973 |
+|---|---|---|
+| average FPS (565 s / 318 s) | 59.4 | 58.8 |
+| same scene mix as the 4964 flight | 59.5 | 59.1 |
+| seconds at 59 FPS or more | 85% | 80% |
+| seconds under 55 | 12 of 565 | 27 of 318 |
+| 10-12k draws | 59.6 | 59.6 |
+| 12-14k draws | 58.1 | 57.8 |
+| 14k+ draws | **56.7** | **51.0** |
+| Core 0 ms per frame, 10-12k / 14k+ | 12.4 / 16.8 | 10.6 / 14.7 |
+| Core 1 ms per frame, 10-12k / 14k+ | 14.8 / 16.7 | 14.5 / 17.0 |
+| Core 2 ms per frame, 10-12k / 14k+ | 13.5 / 17.5 | 13.6 / 17.6 |
+
+Death Star 59.1 (4964: 59.2; same mix 59.6 both).
+
+- Core 0 got the expected saving (1-2 ms). Core 2 got none of the expected 2 ms.
+- The low 14k+ figure comes mostly from two fights (204-209 s and 253-261 s, lowest 40.6 FPS at 16,885 draws). There Core 2 needs about 20 ms per frame and Core 1 18.5 ms; the game thread also waits up to 5.6 ms per frame for the translator (`dr_cpread`), and `record` stretches from 4 to 11 ms while the render worker's own CPU time does not grow. GPU about 13.5 ms, not the limit.
+- These fights were heavier than anything in the 4964 flight (up to 3,011 unmerged draws; 4964 had no second above 2,600), so this is probably the scene. A small regression at 14k+ is not ruled out: the flights are not the same.
+- Not confirmed by the user in words: canyon flicker gone, Restart from the menu.
+
+Speed (expected from PC runs: about 1.5 ms less Core 0 and 2 ms less Core 2 per heavy Hoth frame; measured: Core 0 only, see above):
+- One-pass index scan for the largest index of each array (`index_scan.h`), a fast split of simple commands in `gx_bridge.cpp`, repeated register writes dropped in the producer (`holds_bp/cp/xf`), a material memo in front of `populate_pipeline_config`.
+- The ~60 ms stop every 30 s was our own `fmcensus.txt` SD write; it is now written only with VM CENSUS on.
+- Log lines `[pm-175]` and `[pm-175t]`.
+
+Terrain pictures (all found with the PC program):
+- **Flickering squares of the wrong rock or snow, worst in the Hoth canyon at the start. Our own regression, in every release from v0.2.1.** Hoth writes its tile matrix at row 25 with 8 words, or only 4 when the tile is on the same line as the one before. The Stage 103 vector version of `copy_xf_data` always copied 12, so the missing rows came from whatever followed in the buffer. Now exactly the words sent are copied. Tile check over one PC Hoth flight (5.77 million tiles): 4.36 million wrong matrices before, 0 after; the squares are gone from the pictures with the game's own tile code and with tile packets.
+- Tile packets left out the first tile's texture when it differed from the draw before.
+- `draw_tiles` parts were drawn from the wrong indices (holes, floating plates). This was the "PC program trap" of Stage 174.
+- The terrain vertex room was too small and dropped tiles; now 65,535 vertices (`kTerrainRoom`; 65,504 since Stage 177, see there). Savestate version 5.
+- **Lessons:** `CHECK()` is compiled out of release builds, so the length check above that copy never spoke. A speed-up must keep the length it was given. A silent check is not a pass: make it count what it looked at.
+- Open: position matrices starting at rows that are not a multiple of 3 (Hoth writes 2-row matrices at rows 3, 5 ... 25) lose the remainder, so rows 9 and 11 share one matrix. The original code did the same; not known to show.
+- PC test switches: `R2_TILE_NATIVE=0` (the game's own tile code), `R2_TILE_CHECK=1` (with it: texture and matrix of every tile verified; the one "matrix wrong" is the check picking its reference), `R2_XF_LOG=1`, `R2_MTX_BATCH=0`, `R2_HD_LOG=1`, `R2_SHOT_RANGE=a-b`. Tests: `switch/tools/test_stage175.py`.
+- Not tested: a complete emulator Hoth flight (the run with probe `4970` was stopped by the PC guard on a graphics stall), Restart from the menu.
+
+## Stage 174 build 4964 (flown 2026-12-23, baseline): start-up, 2 MiB pages, terrain hand-off
+
+### 4964 flight (2026-12-23, `LOGS 12232026-112112`, 1280x720 wide + HD, stock handheld, unprofiled part)
+
+| Hoth | 4962 | 4964 |
+|---|---|---|
+| average FPS (467 s / 565 s) | 58.8 | **59.4** |
+| seconds at 59 FPS or more | 78% | 85% |
+| seconds under 55 | 47 of 467 | 12 of 565 |
+| 10-12k draws | 58.6 | 59.6 |
+| 12-14k draws | 55.9 | 58.1 |
+| 14k+ draws | 53.0 | **56.7** |
+
+Death Star 59.0 -> 59.2. User: start under 2 s, loading bar seen. Rows built by the game thread: 55-64 -> 2-14 a frame. Program moved to 2 MiB blocks in 12.3 ms; a scattered read costs 158-160 ns there against 201 ns through 4 KiB pages. One `VECTOR LOST` caught and repaired at 9.4 s. Restart from the menu still not tried.
+
+- **A 50-65 ms stop every 30 s was ours:** `fmFrame()` wrote `logs/fmcensus.txt` to the SD card on the game thread whenever the fault table had changed. About 12 of the 83 slow Hoth seconds. Present since long before 4962. Fixed in Stage 175 (only written with VM CENSUS on).
+- At 14k+ draws a frame takes about 17.6 ms with Core 0 95%, Core 1 94% and Core 2 99% busy.
+
+From the profiled flight of `4962` (`LOGS 12232026-100036`, 1280x720 wide + HD). Hardware results: none yet. NRO SHA-256 `f8cf2a482435cc9e265c1a65db26829caf78404ae25e04f162100b1f29f4e110`, same `initial_cache.bin` as `4962`; package `build-switch/tmp/stage173/174/`; rollback on the SD card: `RogueLeader-NX.4962.bak` (same shader bundle). First flight: check the `[pages]` lines, time to the first picture and to the game, Restart from the menu, `by_game` in `[pm-173t]`, FPS by draw band.
+
+- **Slow start.** Every start (not only the first) merged the 6,281 bundled pipelines into `cache/aurora/pipeline_cache.db` with random 32 KB reads (26 s), then read that database back (31 s): 44 s and 59 s to the game, `4955` 16 s. Now the bundled list is read into memory in one pass and used directly. Pipelines met on the machine go to an append-only file, `cache/aurora/pipelines_local.bin` (hash per record, damaged tail dropped, 16 MiB cap). `pipeline_cache.db` is neither read nor written any more and stays on the card for older builds. Tools that collect a console's new pipelines must read the new file.
+- **Loading bar.** The loading screen is drawn right after the swapchain exists, before the bundle is unpacked, and `rlBootProgress` moves the bar through unpacking (first start only, 0-60%), shaders and pipelines.
+- **4 KiB pages.** hbloader maps the program at an address that is only 4 KiB aligned, and the game-memory window was too, so (inferred, not measured) every core worked with 4 KiB translations: 1,024 cover 4 MiB, against 21 MiB of code and 24 MiB of game memory. `switch/src/pages_switch.c` copies the program to a 2 MiB aligned block before libnx starts and runs it there; the window and its memory are 2 MiB aligned (`fastmem_switch.cpp`). Any failure: starts in place. Costs about 46 MiB of heap. The `[pages]` log lines state where the program runs and nanoseconds per scattered read both ways. **Trap:** hbloader delivers exceptions to the first copy; `fastmem_entry.S` forwards them through `g_rlPagesEntry`.
+- **Terrain rows ran on the game thread.** `HeapFree` finished all rows each time the game freed any block, so in heavy Hoth 72% of the rows were built by Core 1 (about 1.4 ms per frame) and it slept 0.89 ms more waiting for one the worker held. Rows are now finished only when the freed block holds something they use (`terrainJobsBlockFreed`), and a needed row held by the worker gets it raised above the bridge until done. `R2_TERRAIN_VERIFY=2` rebuilds every row at the last moment and compares: 368,338 rows in a PC Hoth flight, 0 differ.
+- PC comparison of old and new paths in real 1280x720 wide (two runs, ms per frame): game 7.07 -> 6.48 and 7.54 -> 6.78; render 7.60 -> 5.81 and 8.30 -> 6.10; GX preparation 4.28 -> 3.28 and 4.65 -> 3.45; bridge 1.84 -> 1.54 and 1.95 -> 1.59 (Stage 173 code, without Stage 174).
+- Host tests: `switch/tools/test_stage174.py`; `test_fault168.py` now also checks the exception forwarding. The Stage 138-146 host tests fail on commit `28fa098` too (they cut code out of sources that have moved on).
+- Emulator, probe `4963`, empty cache, packaged bundle, 1280x720 wide + HD: loading bar seen from unpacking to start; 6,281 pipelines usable 4.6 s after start; program and window on 2 MiB blocks; Death Star 7 minutes, then Hoth intro and flight to 412 s, terrain complete, no crash. 458,742 terrain rows: game thread 812 (0.2%), graphics thread 124,514 (27%), worker the rest. Not testable there: exceptions through the first copy, relaunch (no loader), speed.
+- **Emulator trap:** with a memory card, creating the pilot wipes the early `R2_UNLOCKS`, so the route lands in the Death Star. `NOCARD=1 build-switch/tmp/stage173/emu_hoth174.sh` runs without a card and reaches Hoth; it restores the emulator's own files.
+- **PC program trap (solved in Stage 175):** missing terrain tiles were real faults in our code (`draw_tiles` parts, terrain vertex room), not a D3D12 matter.
+
+## Stage 173 build 4962 (flown 2026-12-23, new baseline)
+
+User: "this may be the best build yet". `LOGS 12232026-094621`, 1280x720 wide + HD, stock clocks, profiler off except the first 8 s, 0 audio drops, no errors. Against `4955` (`LOGS 12222026-214233/logs1`, profiler off, same mode; mission 0 = Hoth, 2 = Death Star). Seconds grouped by draws per frame; tool `build-switch/tmp/stage173/seg.py`, `seg2.py`:
+
+| Hoth, draws per frame | 4955 FPS | 4962 FPS |
+|---|---|---|
+| 8,000-10,000 | 56.6 | 59.7 |
+| 10,000-12,000 | 51.7 | 58.6 |
+| 12,000-14,000 | 47.7 | 55.9 |
+| over 14,000 | 42.8 | 53.0 |
+| whole flight, weighted to the 4955 scene mix | 53.6 | 58.5 |
+
+Death Star, same weighting: 58.3 -> 59.2. GPU in Hoth: mean 13.02 -> 10.02 ms, p90 15.46 -> 12.67, max 19.46 -> 15.70 (one sample per about 120 frames). Hoth held 59 FPS or more in 78% of seconds (4955: 24%). Still open: above 12,000 draws frames take 17.9-18.8 ms with Core 1 94-98% busy; mission 1 at 6,000-8,000 draws runs 53.9 FPS (Core 1 99%, Core 0 render recording 6.4 ms per frame, the highest of the flight); first start took 44 s to the game against 17 s in the 4955 log (seed merge 22.8 s, pipeline creation 20.2 s); every start does it, see Stage 174.
+
+Stages 172 + 173, uncommitted. NRO SHA-256 `c79fa1f861822ae886aded1c8992a192b1ab9e2b5d412ca2ffe932aba538bbc1`, `initial_cache.bin` SHA-256 `2047235fad0f6b9acdf332f405cd9e5624af116200e5f6b2f74abf1d776bcae1` (pack `7c6952eae52301f5`, 6,281 pipelines, 3,785 shaders); files, ELF and hashes in `build-switch/tmp/stage173/173/`. Rollback on the SD card: `RogueLeader-NX.4955.bak` + `initial_cache.4955.bak`, swapped together. What was built: [ARCHITECTURE-60FPS.md](docs/ARCHITECTURE-60FPS.md).
+
+- Emulator (probe build 4961, same graphics sources): Death Star flown to the results screen at 960x720; Hoth attract demo about 100 s at 1280x720 wide with 75,509 terrain rows byte-identical (`R2_TERRAIN_VERIFY=1`). No crash.
+- **Correction:** every PC number written before 2026-12-23 09:40 as "target mode" was run with `R2_RESOLUTION=2`. The game does not know that value and falls back to **960x720**, not 1280x720 wide. The setting takes the key (`1280x720`); `run_pc.py` now refuses unknown ones.
+- **Tile pipelines need the matrix pool.** `seed_tile_pipelines.py` had made 240 tile versions of pipelines without it; the first one stops the game at start (`unresolved call target 'tile_word'`). `switch/tools/pool_pipelines.py` now asks the game's own `build_shader_info`. The live game never requests such a pipeline.
+- The PC went down again at 07:25 with three MKDD-NX copies running (no RL-NX run).
+
+## Stage 171 build 4955 (flown 2026-12-22)
+
+Build **4955** [NRO](build-switch/tmp/stage169/171/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage169/171/RL-NX-stage171-console.elf) | [hashes](build-switch/tmp/stage169/171/SHA256SUMS). SHA-256 `d5507d22fb707f205beda6f5befb1245612201ed039fe8f08abb4fc306d67df5`, 26,706,774 B. Same profile, order and `initial_cache.bin` as 4949. Rollback: `4949` (`RogueLeader-NX.4949.bak` on the SD card).
+
+The user prefers **1280x720 wide with HD textures**; optimize for that. This build fixes the out-of-memory crash of 4949, the X-wing on SELECT GAME (seen correct in Ryujinx) and, not yet seen on screen, the HUD misalignment in wide. No oracle result exists for Stages 169-171. Details: [60FPS-PLAN.md](60FPS-PLAN.md).
+
+**Texture lifetime rules:** `TextureBind::rawRef` owns nothing. Its owner is an MRU payload, the slot's `ref` or a pin; `release_unused_textures()` runs every frame and must check `g_gxState.textures`. Bind groups own their textures, so a pass that falls back to WebGPU must not put its groups in the 240-frame cache. `resolve_pass` hands out one colour snapshot per frame slot, overwritten by the next call. `R2_TEXMEM_LOG=<frames>` lists every live image by label and size: use it before guessing.
+
+## Stage 170 build 4949 (flown 2026-12-22)
+
+Build **4949** [NRO](build-switch/tmp/stage169/170/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage169/170/RL-NX-stage170-console.elf) | [hashes](build-switch/tmp/stage169/170/SHA256SUMS). SHA-256 `016574a353cf1cae419383cd44085161378be3d4c895fb0ba9d45024eed0fb2b`, 26,690,390 B. Same profile, order and `initial_cache.bin` as 4945. Rollback: `4945`.
+
+**960x720 stretched was the standard picture for this build** (replaced by 1280x720 wide with HD on 2026-12-22). The Game tab has a RESOLUTION row (`src/runtime/gfx/resolution.h`, saved as `R2_RESOLUTION`): 640x480, 960x720, 960x720 with bars, 1120x630, 1152x648 and 1280x720 wide. The wide ones use the desktop port's 16:9 cameras. The game never changes clocks. Probe `4948` drew the intro at 1280x720 wide in Ryujinx with correct shapes. Not checked before the first flight: wide menus, HUD and missions, switching resolution while running, the bars option, the memory fix, the HUD textures and the oracle gate (no oracle result exists for Stage 169 or 170). Details: [60FPS-PLAN.md](60FPS-PLAN.md).
+
+## Stage 169 build 4945 (flown 2026-12-22)
+
+Build **4945** [NRO](build-switch/tmp/stage169/4945/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage169/4945/RL-NX-stage169-console.elf) | [hashes](build-switch/tmp/stage169/4945/SHA256SUMS). SHA-256 `dabe369e4d84c670786592e74b88a2c004122fc62a6930f9eb0f0aee49ab82a3`. Same profile, order and `initial_cache.bin` as 4942. Probe 4944 and oracle 4943 are for Ryujinx only. Copied to the console by the user. Rollback: `4942`. Results and open problems (memory nearly full after long videos): [60FPS-PLAN.md](60FPS-PLAN.md).
+
+**x18 is reserved:** any new target whose code can touch guest memory must be built with `-ffixed-x18`. Run `py -3 -I switch/tools/check_x18_169.py <elf>` on every build; the only users allowed are the perf log reporter and Mesa's compiler.
+
+## Stage 168 build 4942 (flown 2026-12-22)
+
+Build **4942** [NRO](build-switch/tmp/stage168/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage168/RL-NX-stage168-console.elf) | [hashes](build-switch/tmp/stage168/SHA256SUMS). NRO 26,686,294 bytes, SHA-256 `04029dc21a04ff42cffba23411af2467eab408368be2edec23b65fcd3f7e8da0`, ELF ID `c153dabf5a08eadb80c99ba27303f69e2d0be113`. `4929` sample profile and section order, FASTMEM with the probe off, same `initial_cache.bin` as 4938. Probe 4941 and oracle 4940 are for Ryujinx only. Rollback: `4938` (v0.2.6). Changes, checks and the test to run: [60FPS-PLAN.md](60FPS-PLAN.md#stage-168-build-4942-flown-2026-12-22).
+
+**Emulator settings trap:** the Ryujinx `settings.cfg` is empty, which turns off `R2_HOT_NATIVES`, `R2_NATIVE_FIFO`, `R2_NATIVE_JOBS` and the native queue. A smoke run then skips the code the console uses, and the oracle compares a switched-off native with itself. Write the console settings first (`build-switch/tmp/stage168/mkcfg.py`) and check for `enabled=1` in the log. Smoke and oracle results before Stage 168 that used the empty file have this gap.
+
+## Stage 167 build 4938 (v0.2.6, flown 2026-12-22)
 
 Build **4938** [NRO](build-switch/tmp/stage167/RogueLeader-NX.nro) | [Matching ELF](build-switch/tmp/stage167/RL-NX-stage167-console.elf) | [hashes](build-switch/tmp/stage167/SHA256SUMS). NRO 26,600,278 bytes, SHA-256 `afc3edbe550cea88211c59c718250fa61b89863a1f7ffc49d31fc9b88b52631e`, ELF ID `f4db23f74cc9d9b2cb3bf6e7c01700a41e39104b`. `4929` sample profile and section order, FASTMEM with the probe off. `initial_cache.bin` is the one committed with Stage 166 (pack id 16bd5bf9087d9f89). Rollback: `4931`, the NRO in commit `0c150e2`.
 
-The last measured builds are `4929` (profiler off) and `4931` (profiler on). Stage 167 has no hardware numbers yet, and at 10k+ Hoth draws `4929` needed 51.7 ms of core time against 50 ms available, so 60 FPS in the heaviest scenes is not expected from this build alone. Changes, checks and the test to run: [60FPS-PLAN.md](60FPS-PLAN.md#stage-167-build-4938-v026-not-yet-flown). Stage history is in section 11.
+Flown 2026-12-22 (`LOGS 12222026-084642`, profiler off): Hoth 58.5 FPS average against 55.1 in `4929`, 56.6 at 10k-12k draws and 50.3 at 12k+. One level start crashed in the audio macro interpreter (`lr=80019280`); build `4723` had the same crash, the cause is narrowed but not proven, and no fix is built. Changes, checks and the test to run: [60FPS-PLAN.md](60FPS-PLAN.md#stage-167-build-4938-v026-flown-2026-12-22). Stage history is in section 11.
 
 ## Stage 148 build 4870 (installed, measured)
 
@@ -244,8 +405,8 @@ The Switch layer adds:
 - a lot of performance work in both the recompiler and the runtime.
 
 Player-facing docs: `README.md` (install, − menu, HD textures, updater, reporting). Version: `VERSION`
-holds `1.2` (Red Two's). The port's project version is `0.2.6` (CMake `PROJECT_VERSION`); the − menu shows
-`v0.2.6 <build number>`. The updater compares it with the latest release tag, so tag releases `v<PROJECT_VERSION>`.
+holds `1.2` (Red Two's). The port's project version is `1.0.0` (CMake `PROJECT_VERSION`); the − menu shows
+`v1.0.0 <build number>`. The updater compares it with the latest release tag, so tag releases `v<PROJECT_VERSION>`.
 
 ---
 
@@ -333,7 +494,7 @@ RL-NX/
                              hd_pack_shrink.py, port-census.sh, prepare-refs.sh, patch-*.py, hooks/
     patches/                 Aurora/Dawn/SDL platform patches; only io-atomic + the two patch-*.py run
                              (the melee-*, sdl-dusklight-*, tracy-* files are inherited and unused)
-    licenses/                third-party notices (MPL-2.0 pieces, SwitchWaker, SFA-NX)
+    licenses/                LICENSE.RogueLeader-NX (GPL-3.0, the port) and third-party notices (MPL-2.0 pieces, SwitchWaker)
   ref/                     dawn, SDL-dusklight, zstd (fetched by prepare-refs.sh; git-ignored)
   build-switch/            ALL build output (git-ignored):
     gen/                     generated game C++ (yours only, never shared)
@@ -1852,3 +2013,16 @@ Names below: `S=0x7FDF5E60`, `C=u32[0x80096208]`, `G=u32[0x80095B60]`, `B=0x7FE0
 - 2026-12-21 Stage 165 (build `4929`, `LOGS 12212026-181730` profiler off, `184646` profiler on). Native terrain height query, quadtree node walk and box sweep (`7FCB34EC`, `7FCAC880`, `7FCA8114`), 3D widescreen-scale cache, ready-pipeline cache. **Unprofiled Hoth: 55.1 FPS average, about 51 FPS at 10k-12k draws, 46.5 at 12k+; matched against `4908` -0.99 ms/frame.** Core 1 / 0 / 2 need 14.5 / 17.1 / 12.1 ms at 8k-10k draws and 17.2 / 19.5 / 15.0 ms at 10k+: 51.7 ms against the 50 ms three cores have, so moving work between cores cannot reach 60 there.
 - 2026-12-21 Stage 166 (build `4931`, commit `0c150e2`, `LOGS 12212026-201908`, profiler left on). `4929` profile and section order, native `GXLoadTexObj` (`80035284`) and billboard quads (`7FC836DC`), 1024-slot reference dedup, 256x2 handle cache, 128 KiB direct commits, 25 us worker spin, reverb split. Compare only with the profiled `4929` flight, because the profiler costs about 2 ms: matched Hoth -0.38 ms overall, -0.69 ms at 8k+ draws, -0.85 ms at 10k+; log clean. The worker spin cost Core 2 about 0.9 ms/frame and the reverb split saved nothing.
 - 2026-12-21 Stage 166b/167 (console build `4938`, v0.2.6, NRO SHA-256 `afc3edbe550cea88211c59c718250fa61b89863a1f7ffc49d31fc9b88b52631e`, `26,600,278` B). Removed the Core 2 worker spin and the reverb split. Cut repeated work in model drawing, terrain and GX submission; fixed the billboard return addresses and the direct entry of `7FCAC880`. Host tests 145, 167, collision167 and perf report pass. Ryujinx oracle (4934, 4939): sweep 299 passed, 1 failed (`8000538C`, CA flag, known before), 22 skipped; the fault run is caught every time. The natives of Stages 160-166 that the attract demo reaches: 125 comparisons with the translated original match and 3 differ, all `7FCAC880`, since fixed (the interpreter as reference gave 97 and 22). In a scripted Death Star flight the fixed `7FCAC880` matches the interpreter 8 of 8; against the translated original 3 of 8 differ, only in the rounding of f2, a dead scratch register. Box collision `7FCA8114` differed there 7 of 7, only in r4, f1, f2 and the LR save word, all dead on return in its eight callers; `test_collision167.py` compares it with the original on 3,000,000 random calls, 1,302,132 of them hits: 0 differences. NOT verified by the oracle, because no emulator run reaches them: terrain height `7FCB34EC`, billboard `7FC836DC`, terrain and shadow `7FCBED90` and `7FCC068C`; inflate `7FD5D6B0` is skipped (it needs the pager). Probe build 4937 ran 240 s in Ryujinx without a fatal line. The oracle-only probe changes made after 4938 compile to nothing in release builds. Two emulator runs ended in the disc error screen; both times another compile had starved the emulator to 0.5-7 FPS and the game's 10 s disc timeout ran out. Four runs on a quiet PC, up to 688 s, did not. No hardware result yet.
+- 2026-12-22 Stage 167 hardware result (`4938`, `LOGS 12222026-084642`, profiler off). Hoth 58.5 FPS average (`4929`: 55.1); 58.9 / 56.6 / 50.3 at 8k-10k / 10k-12k / 12k+ draws; Core 1 -1.8 to -3.2 ms at 8k+ draws; 662 s clean, 0 audio drops. The other session crashed at 138.6 s on a Hoth start: `indirect call to 00000000, lr=80019280`, jump-table base in host s2 corrupted in `f_80017CC0_reg` right after a macro read that faults on paged memory. Same signature in `4723` (`LOGS 12072026-1243`). What corrupts it is unproven. Details: 60FPS-PLAN.md, Stage 167.
+- 2026-12-22 Stage 168 (console build `4942`, NRO SHA-256 `04029dc21a04ff42cffba23411af2467eab408368be2edec23b65fcd3f7e8da0`, `26,686,294` B, not flown). Crash fix for `lr=80019280`: the two faulting macro reads in `f_80017CC0` are checked reads (`fmchecked.txt`), and the FASTMEM fault path saves, checks and restores q0-q31 and logs any loss. Core 0: the bridge marks draws whose z-freeze reference triangle a later draw replaces; NBT is kept raw until a shader reads it. Core 1: prefetches in the object, handle, position and bone code; terrain tiles sort 8-byte keys. Aurora and the deko backend: `-O3 -fno-semantic-interposition`. New `[pm-168]` line. Ryujinx oracle 4940 with console settings: 390 comparisons of the hot natives, 0 mismatches (against the interpreter and against the translated originals, hot natives enabled=1); sweep 300 passed, 0 failed, 21 skipped; scripted mission flight 55 passed, 5 mismatches, all in 7FCA8114 (Stage 165, unchanged in Stage 168): r3 agrees, only volatile registers and one 64 KiB chunk that holds the stack differ, consistent with its early miss exit skipping scratch writes, and test_collision167 passes (3,000,000 calls, 0 differ, 0 stray bytes). Never reached in Ryujinx: 7FCB34EC, 7FC836DC, 7FCBED90, 7FCC068C; [pm-156] stayed 0, so the terrain tile change is covered by test_tiles168 and the hardware flight only. Details: 60FPS-PLAN.md, Stage 168.
+- 2026-12-22 Stage 168 hardware (`4942`, `LOGS 12222026-112121`, profiler off). No crash in four missions. No measurable frame gain over `4938`: Core 0 -0.15 to -0.34 ms, gx_bridge +0.29 to +0.34 ms, Core 1 no gain. HD textures on: no measurable FPS cost, +110 to 140 MB image heap. Rendering is 640x480, resampled to 720p. `VECTOR LOST` fired once in 21,764 faults and was repaired; the final exception return has the same unguarded risk. Details: 60FPS-PLAN.md, Stage 168.
+- 2026-12-22 Stage 169 (`4945`, SHA-256 `dabe369e4d84c670786592e74b88a2c004122fc62a6930f9eb0f0aee49ab82a3`, `LOGS 12222026-124820`, HD on, 960x720). No crash. Death Star 59.77 FPS, Hoth 57.74. GPU highest 14.9 ms, no fence waits. Hoth frames +0.21 ms (+0.52 at 10k+ draws), cause not separated. Never-used heap fell to 1 MiB after long videos. Details: 60FPS-PLAN.md, Stage 169.
+- 2026-12-22 Stage 170 (`4949`, SHA-256 `016574a353cf1cae419383cd44085161378be3d4c895fb0ba9d45024eed0fb2b`, flown). RESOLUTION row; video frames in their own 24 MiB texture cache; 4x4-block HD textures of any size accepted. Host tests and register check pass; emulator reached the hangar with probe `4948`. Details: 60FPS-PLAN.md, Stage 170.
+- 2026-12-22 Stage 171 (`4955`, SHA-256 `d5507d22fb707f205beda6f5befb1245612201ed039fe8f08abb4fc306d67df5`, flown, `LOGS 12222026-214233`). Image memory leaks (texture pins, fallback bind groups, menu seam snapshots), smaller image blocks when 32 MiB does not fit, X-wing and HUD fixes for wide. Probes 4950-4954 are for Ryujinx only.
+- 2026-12-22/23 Stages 172 + 173 (`4962`, SHA-256 `c79fa1f861822ae886aded1c8992a192b1ab9e2b5d412ca2ffe932aba538bbc1`, flown, `LOGS 12232026-094621`, profiled `LOGS 12232026-100036`). Tile packets, growing vertex arrays, terrain vertex jobs, exact PGO from the PC program. Hoth 53.6 -> 58.5 FPS on the same scene mix, wide + HD. Section at the top.
+- 2026-12-23 Stage 175 (`4973`, flown, `LOGS 12232026-143804`, Hoth 58.8 FPS, 51.0 at 14k+ draws in heavier fights). Less work in the translator and graphics thread, 30 s SD-write stop removed, flickering terrain squares fixed (fixed 12-word matrix copy since Stage 103/v0.2.1), tile packet and terrain room faults fixed.
+- 2026-12-23 Stage 174 (`4964`, probe `4963`, flown, `LOGS 12232026-112112`, Hoth 59.4 FPS, 56.7 at 14k+ draws). Bundled pipelines read straight from their file, loading bar, program and game memory on 2 MiB blocks, terrain rows off the game thread. Section at the top.
+- 2026-12-23 Stage 176 (`4974`, version 1.0.0, flown, `LOGS 12232026-180026`: 2 crashes, 3 levels with flashing ground, never released). 1280x720 wide default, Extras tab (cheats, skips, stick), `mods/hd` created at start, 11 more bundled pipelines, films decoded in the PC test program. Section at the top.
+- 2026-12-23 Stage 179 (version 1.0.0). HD TEXTURES on by itself when a pack is found (once), PERF LOG off for new installs. Section at the top.
+- 2026-12-23 Stage 178 (`4977`, version 1.0.0, installed, not flown yet). Left stick in the `-` menu, 185 more pipelines in `initial_cache.bin`, FPS per mission in the README. Section at the top.
+- 2026-12-23 Stage 177 (`4976`, version 1.0.0 again, flown, `LOGS 12232026-193849`: both crashes and the flashing gone). Terrain buffers on 32-byte lines (flashing ground in three levels), GPU submission timeouts waited out, 214 MiB less upload memory and a heap reserve. Section at the top.

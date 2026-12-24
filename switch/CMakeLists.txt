@@ -5,7 +5,7 @@
 # Dawn Null backend with no picture. The deko3d renderer is then switched on with -DRL_NX_DEKO=ON,
 # which needs switch/deko ported to this Aurora's gfx::present/window seams (see §D.3).
 cmake_minimum_required(VERSION 3.25)
-project(rl-nx LANGUAGES C CXX ASM VERSION 0.2.6)
+project(rl-nx LANGUAGES C CXX ASM VERSION 1.0.0)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -124,7 +124,8 @@ separate_arguments(RL_NX_GAME_PIC_ARG UNIX_COMMAND "${RL_NX_GAME_PIC}")
 add_library(game STATIC ${RL_GEN_SOURCES})
 target_include_directories(game PRIVATE "${RL_ROOT}/src/runtime" "${RL_ROOT}/build-switch/gen")
 # RL-NX (Stage108): -fno-math-errno lets Clang emit single-instruction fmadd/fsqrt instead of libm bl <fma>/<fmaf>/<sqrt> calls + register spills.
-target_compile_options(game PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
+# RL-NX (Stage169): the fault path (fastmem_entry.S) returns through x18, so no code that can fault may use it.
+target_compile_options(game PRIVATE -ffixed-x18 ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
 
 # RL-NX: guest instruction metering (docs/PERF_PLAN.md phase 0). Off in shipped builds, where the
 # generated code then carries neither the counter nor its branch; RL_NX_ICOUNT=1 switch/build.sh 8 builds
@@ -165,7 +166,7 @@ list(APPEND RL_RUNTIME_SOURCES "${RL_ROOT}/src/common/disc_image.cpp")
 
 add_library(runtime STATIC ${RL_RUNTIME_SOURCES})
 # RL-NX: Reverb matches explicit PPC fused operations; prohibit additional contraction.
-set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_walk.cpp" "${RL_ROOT}/src/runtime/hle_model_spine.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding. RL-NX (Stage160): + model spine.
+set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_build.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_walk.cpp" "${RL_ROOT}/src/runtime/hle_model_spine.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding. RL-NX (Stage160): + model spine.
 target_include_directories(runtime PUBLIC
   "${CMAKE_CURRENT_LIST_DIR}/include"   # RL-NX: execinfo.h / dlfcn.h / sys/prctl.h shims, FIRST
   "${RL_ROOT}/src/runtime" "${RL_ROOT}/src/common" "${RL_ROOT}/build-switch/gen")
@@ -175,7 +176,7 @@ target_include_directories(runtime PUBLIC
 # build gets it from Aurora's own targets.)
 target_compile_definitions(runtime PRIVATE TARGET_PC)
 # RL-NX (Stage108): -fno-math-errno eliminates 135+ libm bl <fma>/<fmaf>/<sqrt> calls in native HLEs (incl. 11/sample in native_reverb::process).
-target_compile_options(runtime PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
+target_compile_options(runtime PRIVATE -ffixed-x18 ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
 # RL-NX (Stage 10): + rl_turbojpeg
 target_link_libraries(runtime PUBLIC ZLIB::ZLIB rl_zstd rl_turbojpeg PNG::PNG nlohmann_json::nlohmann_json
   aurora::core aurora::gx aurora::vi aurora::pad xxHash::xxhash)
@@ -221,7 +222,7 @@ target_include_directories(rl_entry PRIVATE
 target_include_directories(rl_entry PRIVATE "${RL_ROOT}/build-switch")  # RL-NX: build_number.h (build.sh)
 target_compile_definitions(rl_entry PRIVATE RL_NX_VERSION="${PROJECT_VERSION}")  # RL-NX: the - menu version line
 target_compile_definitions(rl_entry PRIVATE TARGET_PC)  # Aurora headers: see the note on `runtime`
-target_compile_options(rl_entry PRIVATE -O2 -fno-strict-aliasing -w)
+target_compile_options(rl_entry PRIVATE -ffixed-x18 -O2 -fno-strict-aliasing -w)
 set_target_properties(rl_entry PROPERTIES CXX_COMPILER_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/cmake/clang-game-cxx.sh")
 
 add_executable(rl-nx ${RL_SWITCH_SOURCES})
@@ -258,6 +259,7 @@ target_compile_definitions(rl-nx PRIVATE RL_NX_VERSION="${PROJECT_VERSION}" CURL
 target_link_options(rl-nx PRIVATE
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join" "LINKER:--wrap=pthread_detach"
   "LINKER:--wrap=exit" "LINKER:--wrap=_exit" "LINKER:--wrap=abort"
+  "LINKER:--wrap=__libnx_init"  # RL-NX (Stage174): pages_switch.c moves the program onto 2 MiB blocks first
   "LINKER:--gc-sections" "LINKER:--allow-multiple-definition")
 # RL-NX (Stage132): Optional profile-guided linker section ordering packs hot R0/R1/R5/R2 functions
 # contiguously at the front of .text (cuts 23 MB / 249-page iTLB scatter on Cortex-A57).

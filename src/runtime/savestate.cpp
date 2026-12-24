@@ -31,8 +31,8 @@ volatile bool g_pending = false;
 
 namespace {
 
-constexpr u32 kVersion = 4;  // 2: the port arena (memory.cpp); 3: RetroAchievements progress;
-                             // 4: MEM1's heap extension (memory.cpp, hle_game.cpp)
+constexpr u32 kVersion = 5;  // 2: the port arena (memory.cpp); 3: RetroAchievements progress;
+                             // 4: MEM1's heap extension (memory.cpp, hle_game.cpp); 5: the terrain vertex buffers (Stage175, hle_game.cpp)
 struct Header {
     char magic[4];   // "R2ST"
     u32 version;

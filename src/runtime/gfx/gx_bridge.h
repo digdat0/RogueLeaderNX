@@ -35,6 +35,8 @@ bool asyncVblankOn();
 void setCpLag(bool on);  // RL-NX (Stage 11): the - menu's CP LAG row (CP reads report the worker's progress)
 void setHdTextures(bool on);  // RL-NX (Stage 12): the - menu's HD TEXTURES row (sdmc:/switch/RogueLeader-NX/mods/hd)
 bool hdTexturesOn();
+void setResolution(int index);  // RL-NX (Stage170): the - menu's RESOLUTION row (resolution.h)
+int resolutionIndex();
 void setHdLimit(bool on);     // RL-NX (Stage 12): the - menu's HD TEX 2048 row (top mips above 2048 px dropped)
 bool hdLimitOn();
 bool cpLagOn();

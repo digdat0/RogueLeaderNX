@@ -75,8 +75,12 @@ add_subdirectory("${MELEE_AURORA_SOURCE}" aurora)
 target_include_directories(aurora_gx PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 target_include_directories(aurora_core PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 # RL-NX (Stage158): Build Aurora GX and Core at -O3 (was GCC RelWithDebInfo -O2) for Core 0 Hoth 10k+ headroom.
-target_compile_options(aurora_gx PRIVATE -O3)
-target_compile_options(aurora_core PRIVATE -O3)
+# RL-NX (Stage168): -fno-semantic-interposition lets GCC inline and directly call a file's own non-static functions under
+# -fPIC. Safe only while no Aurora function has a second definition in the link (switch/tools/check_duplicates168.py).
+target_compile_options(aurora_gx PRIVATE -O3 -fno-semantic-interposition)
+target_compile_options(aurora_core PRIVATE -O3 -fno-semantic-interposition)
+# RL-NX (Stage173): GCC, or Clang with the exact profile when RL_NX_INSTR_PGO is set
+set_target_properties(aurora_gx aurora_core PROPERTIES CXX_COMPILER_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/clang-aurora-cxx.sh")
 
 # Native renderer: its library, the Aurora definition and the link list (MELEE_GFX_LINK_LIBS).
 # RL-NX: optional for the bring-up order. OFF is the "boot headless" milestone: Aurora runs its Dawn

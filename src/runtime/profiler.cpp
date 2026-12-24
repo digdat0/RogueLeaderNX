@@ -148,6 +148,12 @@ void report(const std::unordered_map<u64, u32>& hits, u64 total, int secs) {
         logf("prof", "%5.1f%%  %s", 100.0 * v[i].second / double(total ? total : 1), v[i].first.c_str());
 }
 
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173): built with the MinGW runtime, which has no structured exceptions
+#undef __try
+#define __try if (true)
+#undef __except
+#define __except(x) else
+#endif
 // Up to n return addresses from a stopped thread's context. A bad frame (code without unwind
 // data, a stack that does not look like one) ends the walk instead of crashing.
 __declspec(noinline) void unwind(const CONTEXT& start, u64* chain, int n) {

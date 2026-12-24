@@ -22,6 +22,14 @@
 #include <cstring>
 #include <optional>
 #include <utility>
+#include <vector>
+
+#ifdef AURORA_GFX_DEKO3D
+extern "C" int rlnxTakeLowImageMemory(); // RL-NX (Stage171): switch/deko/memory.cpp
+extern "C" void rlnxLiveObjects(uint64_t out[3]); // RL-NX (Stage171): dk_objects.cpp
+extern "C" void rlnxLogLiveImages();
+namespace aurora::gx { uint32_t take_fallback_group_uses() noexcept; } // RL-NX (Stage171): gx.cpp
+#endif
 
 namespace aurora::gx {
 namespace {
@@ -122,12 +130,46 @@ gfx::LruCache<TextureContentKey, gfx::TextureHandle> s_contentCache{
     {.bytes = texture::ContentCacheBudgetBytes},
     [](const gfx::TextureHandle&) { ++s_stats.evictions; },
 };
+// RL-NX (Stage169b): frames of a playing video. Each is a new 1.2 MiB texture that never comes back, so in the content
+// cache they pushed out the level's textures and filled its whole budget. Here one lives a few frames, long enough for
+// a second texture object showing the same picture.
+gfx::LruCache<TextureContentKey, gfx::TextureHandle> s_streamCache{
+    {.bytes = 24ull * 1024 * 1024, .idleFrames = 4, .sweepFrames = 1},
+};
+constexpr uint64_t StreamMinBytes = 64ull * 1024;
+constexpr uint64_t StreamRecentFrames = 600; // RL-NX (Stage171): 8 missed players that rotate through many buffers
+// RL-NX (Stage171): textures kept alive for non-owning TextureBind::rawRef pointers. Until this stage only a bind
+// generation change emptied the list, so a playing menu video kept every frame it had shown (4949 ran out of image
+// memory on the title screen). Now an entry leaves after PinFrames frames unless a texture slot still points at it.
+struct PinnedTexture {
+  gfx::TextureHandle handle;
+  uint64_t frame = 0;
+};
+std::vector<PinnedTexture> s_genPinnedRefs;
+uint64_t s_frameCount = 0;
+constexpr uint64_t PinFrames = 4;
+constexpr uint64_t MruIdleFrames = 120;
+// RL-NX (Stage171): the tables of resolve_sampled_textures, out here so end_frame can empty unused entries.
+struct TexMruEntry {
+  u32 texObjId = 0;
+  u32 texDataVersion = 0;
+  u32 tlutObjId = 0;
+  u32 tlutDataVersion = 0;
+};
+struct TexMruPayload {
+  u64 lastTouchedFrame = UINT64_MAX;
+  GXTexObj_ obj{};
+  gfx::TextureHandle ref;
+};
+static constexpr size_t kTexMruSets = 256;
+static std::array<std::array<TexMruEntry, 2>, kTexMruSets> s_texMruTags{};
+static std::array<u8, kTexMruSets> s_texMruNext{};
+static std::array<std::array<TexMruPayload, 2>, kTexMruSets> s_texMruPayloads{};
 void retire_copy_texture(const GXState::CopyTextureRef& copy);
 gfx::LruCache<GXState::CopyTextureKey, GXState::CopyTextureRef> s_copyCache{
     gfx::RenderTextureCacheLimits,
     retire_copy_texture,
 };
-uint64_t s_frameCount = 0;
 uint64_t s_bindGeneration = 1;
 std::atomic<uint64_t> s_pendingInvalidations = 0;
 std::atomic<uint64_t> s_pendingCacheClears = 0;
@@ -244,6 +286,10 @@ gfx::TextureHandle find_content_texture(const TextureContentKey& key) {
     ++s_stats.contentHits;
     return *handle;
   }
+  if (const auto* handle = s_streamCache.find(key)) { // RL-NX (Stage169b)
+    ++s_stats.contentHits;
+    return *handle;
+  }
   return {};
 }
 
@@ -278,6 +324,87 @@ void cache_content_texture(TextureContentKey key, const gfx::TextureHandle& hand
   }
   s_contentCache.insert(std::move(key), handle, bytes);
   update_cache_stats();
+}
+
+// RL-NX (Stage169b): true when this texture object was in use a moment ago with other contents: a video or an image the
+// game redraws, not one that was loaded once.
+bool is_streamed_texture(const GXTexObj_& obj, const gfx::TextureHandle& handle) noexcept {
+  static const bool off = [] { const char* v = std::getenv("R2_VIDEO_CACHE"); return v != nullptr && *v == '0'; }();
+  if (off) { // R2_VIDEO_CACHE=0: the old behaviour, for comparison
+    return false;
+  }
+  const auto it = s_textureObjectCaches.find(obj.texObjId);
+  return obj.texObjId != 0 && it != s_textureObjectCaches.end() && it->second.handle &&
+         it->second.replacementId == 0 && it->second.texDataVersion != obj.texDataVersion &&
+         s_frameCount - it->second.lastUsedFrame <= StreamRecentFrames && texture_handle_size(handle) >= StreamMinBytes;
+}
+
+void cache_new_texture(const GXTexObj_& obj, TextureContentKey key, const gfx::TextureHandle& handle) {
+  if (is_streamed_texture(obj, handle)) {
+    s_streamCache.insert(std::move(key), handle, texture_handle_size(handle));
+  } else {
+    cache_content_texture(std::move(key), handle);
+  }
+}
+
+// RL-NX (Stage171): once a frame (FIFO thread), let go of textures only the pins or idle MRU entries hold. Every rawRef is
+// owned by its MRU payload, by its slot or by a pin, and frames in flight hold their own view references
+// (register_direct_tex_set). It cannot run in resolve_sampled_textures: scenes that change no texture never get there.
+void release_unused_textures() {
+  const auto bound = [](const gfx::TextureRef* ref) {
+    for (const auto& bind : g_gxState.textures) {
+      if (bind.rawRef == ref) return true;
+    }
+    return false;
+  };
+  if (s_frameCount % 32 == 0) {
+    for (size_t s = 0; s < kTexMruSets; ++s) {
+      for (int w = 0; w < 2; ++w) {
+        auto& payload = s_texMruPayloads[s][w];
+        if (payload.ref && s_frameCount - payload.lastTouchedFrame > MruIdleFrames && !bound(payload.ref.get())) {
+          payload.ref.reset();
+          s_texMruTags[s][w].texObjId = 0;
+        }
+      }
+    }
+  }
+  std::erase_if(s_genPinnedRefs, [&](const PinnedTexture& pin) {
+    return s_frameCount - pin.frame > PinFrames && !bound(pin.handle.get());
+  });
+}
+
+// RL-NX (Stage169b): who holds texture memory, every 30 s (R2_TEXMEM_LOG=<frames> for another period).
+void log_texture_memory() {
+  static const uint64_t period = [] {
+    const char* v = std::getenv("R2_TEXMEM_LOG");
+    const long long n = v != nullptr ? std::atoll(v) : 0;
+    return n > 0 ? uint64_t(n) : uint64_t(1800);
+  }();
+  if (s_frameCount % period != 0) {
+    return;
+  }
+  uint64_t objectBytes = 0;
+  for (const auto& [id, entry] : s_textureObjectCaches) {
+    if (entry.replacementId == 0) {
+      objectBytes += texture_handle_size(entry.handle);
+    }
+  }
+  uint64_t pinnedBytes = 0; // RL-NX (Stage171): may repeat textures counted elsewhere
+  for (const auto& pin : s_genPinnedRefs) {
+    pinnedBytes += texture_handle_size(pin.handle);
+  }
+  const auto hd = aurora::texture::replacement_cache_usage();
+  Log.info("texture memory MiB: content {}, video {}, copies {} idle + {} current, {} objects {}, HD {}, {} pinned {}",
+           s_contentCache.cached_bytes() >> 20, s_streamCache.cached_bytes() >> 20, s_copyCache.cached_bytes() >> 20,
+           s_copyCache.pinned_bytes() >> 20, s_textureObjectCaches.size(), objectBytes >> 20, hd.bytes >> 20,
+           s_genPinnedRefs.size(), pinnedBytes >> 20);
+#ifdef AURORA_GFX_DEKO3D
+  uint64_t live[3]{}; // RL-NX (Stage171): the total, so memory held by anything not listed above shows
+  rlnxLiveObjects(live);
+  Log.info("texture memory total: {} images {} MiB alive, {} bind groups, {} fallback binds since the last line", live[0],
+           live[1] >> 20, live[2], take_fallback_group_uses());
+  if (period != 1800) rlnxLogLiveImages();
+#endif
 }
 
 struct TextureKeys {
@@ -696,12 +823,18 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
                                           {static_cast<const uint8_t*>(obj.data), sourceBytes}, false, nameStr);
       ++s_stats.misses;
       s_stats.uploadBytes += texture_handle_size(handle);
-      cache_content_texture(std::move(keys->contentKey), handle);
+      cache_new_texture(obj, std::move(keys->contentKey), handle); // RL-NX (Stage169b)
     }
   }
   if (!obj.no_cache()) {
     store_cached_texture(obj, handle, 0, 0, replacementId);
   }
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175): R2_HD_LOG=1: every texture resolved anew, and what it got
+  static const bool hdLog = std::getenv("R2_HD_LOG") != nullptr;
+  if (hdLog) Log.warn("bind: frame {} object {} version {} {}x{} format {} mips {} replacement {} got {}x{} mips {}", gfx::current_frame(), obj.texObjId,
+                      obj.texDataVersion, obj.width(), obj.height(), u32(obj.format()), obj.mip_count(), replacementId,
+                      handle ? handle->size.width : 0, handle ? handle->size.height : 0, handle ? handle->mipCount : 0);
+#endif
   return handle;
 }
 
@@ -752,7 +885,7 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
       handle->hasArbitraryMips = converted.hasArbitraryMips;
       ++s_stats.misses;
       s_stats.uploadBytes += texture_handle_size(handle);
-      cache_content_texture(std::move(keys->contentKey), handle);
+      cache_new_texture(obj, std::move(keys->contentKey), handle); // RL-NX (Stage169b)
     }
   }
   if (!obj.no_cache() && !tlut.no_cache()) {
@@ -798,8 +931,18 @@ void end_frame() noexcept {
   ++s_frameCount;
   apply_pending_invalidations();
   sweep_object_caches();
+  release_unused_textures(); // RL-NX (Stage171)
   s_copyCache.end_frame();
   s_contentCache.end_frame();
+  s_streamCache.end_frame(); // RL-NX (Stage169b)
+#ifdef AURORA_GFX_DEKO3D
+  if (rlnxTakeLowImageMemory() != 0) { // RL-NX (Stage171): no room for a whole image chunk; textures in use stay
+    Log.warn("image memory is short: dropping {} MiB of cached textures", s_contentCache.cached_bytes() >> 20);
+    s_contentCache.clear();
+    s_streamCache.clear();
+  }
+#endif
+  log_texture_memory();
   update_cache_stats();
 }
 
@@ -810,6 +953,8 @@ void shutdown() noexcept {
   s_tlutObjectCaches.clear();
   s_replacementUsers.clear();
   s_contentCache.clear();
+  s_streamCache.clear(); // RL-NX (Stage169b)
+  s_genPinnedRefs.clear(); // RL-NX (Stage171)
   s_sourceKeyCache.clear();
   s_contentCache.set_budget(ContentCacheBudgetBytes);
   s_frameCount = 0;
@@ -890,24 +1035,8 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
   // with per-entry lastTouchedFrame so touch_bound_texture() runs at most once per frame per unique texture.
   // RL-NX (Stage164): Drop redundant u64 generation (s_slotMruGen != s_bindGeneration clears all texObjId=0).
   // Shrinks TexMruEntry 24 B -> 16 B and s_texMruTags 12 KB -> 8 KB (exact 4 entries per 64 B cache line).
-  struct TexMruEntry {
-    u32 texObjId = 0;
-    u32 texDataVersion = 0;
-    u32 tlutObjId = 0;
-    u32 tlutDataVersion = 0;
-  };
-  struct TexMruPayload {
-    u64 lastTouchedFrame = UINT64_MAX;
-    GXTexObj_ obj{};
-    gfx::TextureHandle ref;
-  };
   // RL-NX (Stage144/162): Split hot tags (12 KB, L1D-resident on Cortex-A57) from cold payloads (~42 KB)
   // so 2-way MRU probes never pull cold GXTexObj_/TextureHandle lines into L1D on misses.
-  static constexpr size_t kTexMruSets = 256;
-  static std::array<std::array<TexMruEntry, 2>, kTexMruSets> s_texMruTags{};
-  static std::array<u8, kTexMruSets> s_texMruNext{};
-  static std::array<std::array<TexMruPayload, 2>, kTexMruSets> s_texMruPayloads{};
-  static std::vector<gfx::TextureHandle> s_genPinnedRefs; // RL-NX (Stage133): Pins MRU TextureRefs for s_bindGeneration.
   static u64 s_slotMruGen = 0;
   if (s_slotMruGen != s_bindGeneration) {
     s_slotMruGen = s_bindGeneration;
@@ -922,7 +1051,6 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
       s_texMruNext[s] = 0;
     }
   }
-
   // RL-NX (Stage117/133/134/155): Iterate only set & dirty bits of sampledTextures; O(1) direct-mapped lookup covers regular + palette textures,
   // and MRU hits use non-owning rawRef (zero std::shared_ptr _M_add_ref / _M_release atomic traffic).
   unsigned mask = static_cast<unsigned>(info.sampledTextures.to_ulong()) & static_cast<unsigned>(dirtyMask);
@@ -1016,10 +1144,12 @@ void resolve_sampled_textures(const ShaderInfo& info, u8 dirtyMask) noexcept { /
 
     obj.mFormat = resolved_format_for_handle(handle);
     if (canMru && handle) {
-      s_genPinnedRefs.push_back(handle);
+      s_genPinnedRefs.push_back({handle, s_frameCount});
       auto& tags = s_texMruTags[setIdx];
       const u8 victim = (tags[0].texObjId == 0) ? 0u : ((tags[1].texObjId == 0) ? 1u : s_texMruNext[setIdx]);
       tags[victim] = TexMruEntry{obj.texObjId, obj.texDataVersion, palTlutId, palTlutVer};
+      // RL-NX (Stage171): the replaced texture may still be bound through a rawRef
+      if (auto& old = s_texMruPayloads[setIdx][victim].ref) s_genPinnedRefs.push_back({std::move(old), s_frameCount});
       s_texMruPayloads[setIdx][victim] = TexMruPayload{s_frameCount, obj, handle};
       s_texMruNext[setIdx] = static_cast<u8>(victim ^ 1);
     }

@@ -6,6 +6,7 @@
 #include <switch.h>
 extern "C" void pc_log_line(const char*,...);
 extern "C" void rlnxNativeThreadStarted(unsigned);
+extern "C" void rlnxTerrainStop(void); // RL-NX (Stage173): hle_terrain_build.cpp
 namespace {
 struct Work { RlArrayKernel run;void* context;uint32_t begin,end;bool measured; };
 struct Worker {
@@ -86,7 +87,29 @@ bool execute(RlArrayKernel run,void* context,uint32_t elements,uint32_t grain,bo
 }
 } // namespace
 extern "C" bool rlnxNativeJobsEnabled(){return s_enabled.load(std::memory_order_acquire);}
+// RL-NX (Stage173): the terrain vertex worker. Priority 0x2D: it takes what the bridge and the render worker (0x2C) leave.
+static Thread s_terrain173;
+static bool s_terrainOn173=false;
+bool rlnxTerrainThread(void(*loop)(void*)) {
+    if(envOn("R2_ORACLE")||envOn("R2_DETERMINISTIC")||std::getenv("R2_WATCH"))return false;
+    static void(*s_loop)(void*);s_loop=loop;
+    u64 allowed=0;
+    if(R_FAILED(svcGetInfo(&allowed,InfoType_CoreMask,CUR_PROCESS_HANDLE,0))||!(allowed&4))return false;
+    Result rc=threadCreate(&s_terrain173,[](void*){rlnxNativeThreadStarted(2);s_loop(nullptr);},nullptr,nullptr,0x10000,0x2D,2);
+    if(R_SUCCEEDED(rc)) {
+        rc=svcSetThreadCoreMask(s_terrain173.handle,2,1ull<<2);
+        if(R_SUCCEEDED(rc))rc=threadStart(&s_terrain173);
+        if(R_FAILED(rc))threadClose(&s_terrain173);
+    }
+    s_terrainOn173=R_SUCCEEDED(rc);
+    pc_log_line("[terrain-jobs] worker %s (%x)",s_terrainOn173?"started":"failed",rc);
+    return s_terrainOn173;
+}
+bool rlnxTerrainLift(bool on) {
+    return s_terrainOn173&&R_SUCCEEDED(svcSetThreadPriority(s_terrain173.handle,on?0x2B:0x2D));
+}
 void rlnxNativeJobsShutdown() {
+    if(s_terrainOn173){rlnxTerrainStop();threadWaitForExit(&s_terrain173);threadClose(&s_terrain173);s_terrainOn173=false;}
     rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): join any in-flight async Core 2 job before shutdown
     s_enabled.store(false,std::memory_order_release);s_stop.store(true,std::memory_order_release);
     for(auto& w:s_workers)if(w.started)ueventSignal(&w.work);

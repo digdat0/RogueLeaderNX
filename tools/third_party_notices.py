@@ -29,7 +29,8 @@ def texts(directory):
         yield ftl.read_text(encoding="utf-8", errors="replace").strip()
 
 parts = [
-    "Red Two\n" + (root / "LICENSE").read_text(encoding="utf-8").strip(),
+    # RL-NX (Stage178): the top LICENSE is the port's GPL-3.0 now; Red Two's MIT notice is LICENSE.RedTwo
+    "Red Two\n" + (root / "LICENSE.RedTwo").read_text(encoding="utf-8").strip(),
     "Red Two includes the following software. Their licenses follow.",
 ]
 entries = [("Aurora", root / "extern" / "aurora"), ("rcheevos", root / "extern" / "rcheevos")]

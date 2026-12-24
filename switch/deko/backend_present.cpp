@@ -2,6 +2,8 @@
 // serve the game's CPU depth reads a frame late without stalling the GPU. See
 // backend_internal.h for the whole adapter.
 #include "backend_internal.h"
+#include "../../src/runtime/gfx/resolution.h"  // RL-NX (Stage170)
+#include <atomic>
 
 #include "present_fsh_dksh.h"
 #include "present_vsh_dksh.h"
@@ -11,6 +13,10 @@ namespace {
 DkShader g_presentVs{}, g_presentFs{};
 bool g_presentLoaded = false;
 } // namespace
+
+// RL-NX (Stage170): RESOLUTION "960X720 BARS" shows the 4:3 picture in its own shape (set by gx_bridge.cpp).
+static std::atomic<bool> g_presentBars{false};
+extern "C" void rlnxPresentBars(int on) { g_presentBars.store(on != 0, std::memory_order_relaxed); }
 
 namespace swdk {
 void present_shaders_preload() {
@@ -25,7 +31,7 @@ void present_shaders_preload() {
 // Presents Aurora's finished frame texture: draws it scaled to the 1280x720 swapchain image with a
 // linear filter (shaders/present_*.glsl) and queues the image for display. Called from Aurora's end of
 // frame on the render worker.
-void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) {
+void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height, unsigned x, unsigned y) {
   // The swapchain image first, without the renderer's lock: the window's dequeue blocks until the
   // display gives an image back (about 1 ms a present), and the frame worker's next frame waited
   // for the lock all that time (dk.h PresentImage).
@@ -35,6 +41,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
   // RL-NX (Stage131): Scope kd::mutex strictly to texture lookup + DkImageView snapshot; release before
   // swdk::frame_present() so R1 does not stall in svcArbitrateLock during dkQueueSubmitCommands/PresentImage.
   DkImageView presentView{};
+  uint32_t imageWidth = 0, imageHeight = 0;  // RL-NX (Stage173)
   {
     kd::Lock l(kd::mutex);
     static bool firstGameSnapshot = true;
@@ -51,6 +58,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
     if (!t || !t->valid)
       swdk::fatal("Missing presentation image");
     presentView = kd::level_view(t, 0);
+    imageWidth = t->width; imageHeight = t->height;  // RL-NX (Stage173)
     if (swdk::capture_frame()) {
       swdk::capture_image(presentView, t->width, t->height, t->format, "snapshot");
     }
@@ -58,10 +66,14 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
   struct Picture {
     DkImageView view;
     DkShader vs, fs;
+    uint32_t width, height;  // RL-NX (Stage170)
+    bool bars;
+    uint32_t x, y, imageWidth, imageHeight;  // RL-NX (Stage173)
   };
   // RL-NX (Stage157): Ensure presentation shaders are loaded (already preloaded at init before shader caches).
   swdk::present_shaders_preload();
-  Picture picture{presentView, g_presentVs, g_presentFs};
+  Picture picture{presentView, g_presentVs, g_presentFs, width, height, g_presentBars.load(std::memory_order_relaxed),
+                  x, y, imageWidth, imageHeight};
   swdk::frame_present(
       [](void *data, int stage) {
         if (stage != 1)
@@ -70,7 +82,17 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         auto &p = *static_cast<Picture *>(data);
         kd::barrier();
         swdk::bind_2d_state(false);
-        swdk::set_view(0, 0, swdk::R.width, swdk::R.height);
+        const auto rect = p.bars ? rlnx::resolution::barsRect(swdk::R.width, swdk::R.height, p.width, p.height)
+                                 : rlnx::resolution::Rect{0, 0, swdk::R.width, swdk::R.height};  // RL-NX (Stage170)
+        swdk::set_view(rect.x, rect.y, rect.w, rect.h);
+        // RL-NX (Stage173): the draw covers the whole image, so for a picture that is part of it the viewport is made larger
+        // until the picture fills the rectangle; the scissor (set above) cuts the rest.
+        if (p.x || p.y || p.width != p.imageWidth || p.height != p.imageHeight) {
+          const float sx = float(rect.w) / float(p.width), sy = float(rect.h) / float(p.height);
+          const DkViewport vp{float(rect.x) - float(p.x) * sx, float(rect.y) - float(p.y) * sy, float(p.imageWidth) * sx,
+                              float(p.imageHeight) * sy, 0.0f, 1.0f};
+          dkCmdBufSetViewports(swdk::R.cmd, 0, &vp, 1);
+        }
         uint32_t slot = swdk::image_slot_alloc();
         swdk::write_image_view_descriptor(slot, p.view);
         DkResHandle handle = dkMakeTextureHandle(slot, swdk::kSamplerLinearClamp);
@@ -83,6 +105,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         dkCmdBufDraw(swdk::R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         kd::gpu_timing_present();
         swdk::image_slot_free(slot);
+        if (p.bars) swdk::set_view(0, 0, swdk::R.width, swdk::R.height);  // RL-NX (Stage170): the overlay uses the whole window
         // RL-NX: the frame-rate counter, top middle, over the game's picture. It reads real presents, not
         // the guest's retraces, so it shows what the port is actually managing (11-17 a second in level 1
         // while the guest's own line says 59.9). Same 3x5 text box the boot screen draws, same pass.
@@ -98,7 +121,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         }
         checkpoint.finish(true);
       },
-      &picture, acquired ? &image : nullptr, /*fullWindow=*/true); // one draw over the whole window
+      &picture, acquired ? &image : nullptr, /*fullWindow=*/!picture.bars); // one draw over the whole window; RL-NX (Stage170): bars need the clear
 }
 
 namespace kd {

@@ -46,5 +46,6 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
 const CompiledPipeline* get_pipeline_raw(PipelineRef ref);
 // Whether the pipeline is built (draws using it are not skipped).
 bool pipeline_ready(PipelineRef ref);
+uint32_t pipeline_epoch() noexcept; // RL-NX (Stage175): changes when every pipeline reference becomes invalid
 
 } // namespace aurora::gfx

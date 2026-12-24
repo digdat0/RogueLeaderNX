@@ -780,6 +780,64 @@ void poll() {
     scriptTime += (60000.0 / 1001.0) / viRate();
     const u64 t = u64(scriptTime);
     u8 trigL = 0, trigR = 0;
+#if defined(RL_NX_PCTEST) || defined(RL_NX_FASTMEM_PROBE) // RL-NX (Stage173): test builds only, never the console build: presses from
+    // a file while it runs (R2_PAD_FILE, times from now), and the game's mode
+    if (static const char* const live = getenv("R2_PAD_FILE"); live && s_vblank % 6 == 0) {
+        if (FILE* f = fopen(live, "r")) {
+            char line[4096];
+            const size_t from = s_script.size();
+            if (fgets(line, sizeof line, f)) parseScript(line);
+            fclose(f);
+            remove(live);
+            for (size_t i = from; i < s_script.size(); ++i) s_script[i].start += u64(scriptTime) + 1;
+        }
+    }
+    // R2_ROUTE="<mode hex>+<frames>:<press>[*frames],...": each press once, that long after the game entered the mode
+    static u32 lastMode = ~0u;
+    static u64 modeSince = 0;
+    struct Step { u32 mode; u64 at; std::string press; bool done; };
+    static std::vector<Step> route = [] {
+        std::vector<Step> v;
+        const char* e = getenv("R2_ROUTE");
+        static char text[16384]; // "@<file>": the settings file cuts long lines
+        if (e && *e == '@') {
+            FILE* f = fopen(e + 1, "r");
+            e = f ? fgets(text, sizeof text, f) : nullptr;
+            if (f) fclose(f);
+            printf("[route] %s\n", e ? "read from the file" : "no such file");
+        }
+        while (e && *e) {
+            char* end;
+            const u32 m = u32(strtoul(e, &end, 16));
+            const u64 at = strtoull(end + 1, &end, 10);
+            const char* stop = strchr(end + 1, ',');
+            v.push_back({m, at, stop ? std::string(end + 1, size_t(stop - end - 1)) : std::string(end + 1), false});
+            e = stop ? stop + 1 : nullptr;
+        }
+        return v;
+    }();
+    if (const u32 mode = rd32(0x800962ECu); mode != lastMode) {
+        printf("[mode] vblank %llu: mission %02X, mode %02X (%08X)\n", (unsigned long long)scriptTime, mode >> 24, mode & 0xFFu, lastMode = mode);
+        modeSince = u64(scriptTime);
+#if defined(RL_NX_PCTEST)
+        static const char* const speed = getenv("R2_MENU_SPEED");
+        if (speed) rlPcSpeed((mode & 0xFFu) == 5u || (mode & 0xFFu) == 6u ? 1u : unsigned(atoi(speed)));
+#endif
+    }
+    for (Step& r : route)
+        if (!r.done && r.mode == (lastMode & 0xFFu) && u64(scriptTime) - modeSince >= r.at) {
+            r.done = true;
+            const size_t from = s_script.size();
+            if (r.press.rfind("SPEED", 0) == 0) { // the PC program only
+#if defined(RL_NX_PCTEST)
+                rlPcSpeed(unsigned(atoi(r.press.c_str() + 5))); printf("[speed] %s\n", r.press.c_str());
+#endif
+                continue;
+            }
+            parseScript(("0:" + r.press).c_str());
+            for (size_t i = from; i < s_script.size(); ++i) s_script[i].start += u64(scriptTime) + 1;
+        }
+#endif
     for (auto& p : s_script)
         if (t >= p.start && t < p.start + p.frames) {
             scripted |= p.button;
@@ -831,8 +889,8 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
-#if defined(RL_NX_ORACLE)
-    // RL-NX (Stage167): oracle builds only. R2_ORACLE_AUTOPLAY=<steps> presses one button per 45 polls (held for 12):
+#if defined(RL_NX_ORACLE) || defined(RL_NX_FASTMEM_PROBE)  // RL-NX (Stage170): also the emulator (probe) build, to reach a mission
+    // RL-NX (Stage167): never in the console build. R2_ORACLE_AUTOPLAY=<steps> presses one button per 45 polls (held for 12):
     // S start, A B X Y, U D L R, '.' nothing; the last step repeats. The attract demo never reaches the terrain,
     // collision and billboard natives, so the gate has to start a mission.
     static const char* const autoplay = getenv("R2_ORACLE_AUTOPLAY");

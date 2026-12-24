@@ -4,6 +4,11 @@
 // each calls Dawn's (__real_) and keeps the shadow in step.
 #include "dk_objects.hpp"
 
+#include <cstdio>
+#include <map>
+#include <unordered_map>
+#include <vector>
+#include <string>
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -554,6 +559,36 @@ DkImageView level_view(Tex* t, uint32_t level) {
 }
 
 // Counts of live objects and image memory, for the statistics lines.
+// RL-NX (Stage171): everything alive, for the "texture memory" log line
+extern "C" void rlnxLiveObjects(uint64_t out[3]) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    out[0] = g_stats.textures;
+    out[1] = g_stats.imageBytes;
+    out[2] = g_stats.bindGroups;
+}
+// RL-NX (Stage171): R2_TEXMEM_LOG only: live images grouped by label, size and reference count, biggest groups first
+extern "C" void rlnxLogLiveImages() {
+    struct Group { uint64_t bytes = 0; uint32_t count = 0, firstId = UINT32_MAX, lastId = 0; };
+    std::map<std::string, Group> groups;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        std::unordered_map<const Tex*, int> views;  // references its live views hold together
+        for (const auto& [h, v] : g_views) if (v->tex) views[v->tex] += v->refs.load(std::memory_order_relaxed);
+        for (const auto& [h, t] : g_textures) {
+            char key[160];
+            snprintf(key, sizeof key, "%s %ux%u fmt %d refs %d view refs %d", t->label.c_str(), t->width, t->height,
+                     int(t->format), t->refs.load(std::memory_order_relaxed), views[t]);
+            Group& g = groups[key];
+            g.bytes += t->mem.size; g.count++;
+            g.firstId = std::min(g.firstId, t->id); g.lastId = std::max(g.lastId, t->id);
+        }
+    }
+    std::vector<std::pair<std::string, Group>> list(groups.begin(), groups.end());
+    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+    for (size_t i = 0; i < list.size() && i < 16; i++)
+        dklog("live images: %u x [%s] %u KiB, ids %u-%u", list[i].second.count, list[i].first.c_str(),
+              unsigned(list[i].second.bytes >> 10), list[i].second.firstId, list[i].second.lastId);
+}
 ObjectStats object_stats() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_stats;

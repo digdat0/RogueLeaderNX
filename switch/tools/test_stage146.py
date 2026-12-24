@@ -10,16 +10,17 @@ shader = Path("extern/aurora/lib/gx/shader_info.cpp").read_text(encoding="utf8")
 
 def rows(start):
     body = menu.split(start, 1)[1].split("};", 1)[0]
-    return re.findall(r"\bk[A-Z]\w*", re.sub(r"//.*", "", body))
+    return re.findall(r"\bk[A-Z]\w*", re.sub(r"//.*|/\*.*?\*/", "", body))
 
 
 game = rows("int kGameRows[] = {")
 debug = rows("int kDebugRows[] = {")
+extra = rows("int kExtraRows[] = {")  # RL-NX (Stage176)
 assert game == ["kFrameRate", "kInvertFlight", "kRumble", "kHdTextures", "kGameLog", "kUpdate"]
-assert debug[:2] == ["kPerfLog", "kProfiler"]
+assert debug[:3] == ["kPerfLog", "kProfiler", "kResolution"]
 assert debug[-2:] == ["kInputRecord", "kInputReplay"]
-assert len(set(game + debug)) == len(game + debug)
-assert set(game + debug) == set(rows("enum Row {")) - {"kRowCount"}
+assert len(set(game + extra + debug)) == len(game + extra + debug)
+assert set(game + extra + debug) == set(rows("enum Row {")) - {"kRowCount"}
 
 
 def extract(start, end):
@@ -34,24 +35,30 @@ code = r"""
 #include <cstring>
 #include <random>
 using Bytes = std::array<uint8_t,48>;
+using u8 = uint8_t;
+template <class T> struct Mat3x4 { T m[12]; };
+static struct { Bytes m[5]; } s_mtxBlock;
 int main() {
     std::mt19937 rng(146);
     for (int n=0;n<100000;++n) {
       bool compare = rng()%2;
       bool changed = false, expected = false;
-""" + extract("    auto update = [&](auto& dst", "    static u64 s_posBlockGen") + r"""
+      uint32_t s_poolStale = 0;
+""" + extract("    auto update = [&](auto& dst", "    if (s_posBlockGen != gx.posMtxGen) {") + r"""
       for (int i=0;i<5;++i) {
-        Bytes dst{}, src{};
+        Bytes& dst = s_mtxBlock.m[i]; dst = {}; Bytes src{};
         if (rng()%4==0) src[rng()%48]=128;
         expected |= !compare || dst!=src;
         update(dst,src);
         assert(changed==expected && dst==src);
+        assert((s_poolStale>>i&1)==expected);  // RL-NX (Stage148): a stored matrix needs a new pool copy
       }
       struct Owner { uint8_t header[96]; } ownerBlock{}, reference{};
       struct Last { struct Range { unsigned size; } range; unsigned length,revision; };
       Last last{{unsigned(rng()%2)},1,unsigned(rng()%2)};
       const bool same=rng()%2;
       constexpr unsigned header=96, matrixRevision=1;
+      uint8_t* base = ownerBlock.header; struct { bool headerSyncedToLast; } prefix{true}; (void)prefix;
       if (rng()%2) reference.header[rng()%96]=1;
       const bool expectedHit=same && last.range.size==1 && last.revision==1 &&
           !memcmp(ownerBlock.header,reference.header,96);

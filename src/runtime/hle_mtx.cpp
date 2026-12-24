@@ -16,7 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if defined(__SWITCH__) && (defined(__aarch64__) || defined(RL_NX_PC_NEON))
 #include <arm_neon.h>
 #endif
 
@@ -58,7 +58,7 @@ void hle_PSMTXConcat(Ctx& c) {
         const u8* pb = rangePtrM(M, c.r[5], 48, false);
         u8* pab = rangePtrM(M, c.r[3], 48, true);
         if (pa && pb && pab) [[likely]] {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
             // RL-NX (Stage102): ARM64 NEON 3x4 matrix concat (~4x faster than scalar loop).
             auto ldRow = [](const u8* p) -> float32x4_t {
                 return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
@@ -118,7 +118,7 @@ void hle_PSMTXMultVec(Ctx& c) {
         u8* pd = rangePtrM(M, c.r[3], 12, true);
         if (pm && pv && pd) [[likely]] {
             const float v0 = ldf(pv, 0), v1 = ldf(pv, 1), v2 = ldf(pv, 2);
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
             // RL-NX (Stage112/160): Full NEON 3x4 row loads + vaddvq_f32 horizontal sum (eliminates 12 vgetq_lane_f32).
             const float32x4_t r0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 0)));
             const float32x4_t r1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pm + 16)));
@@ -155,7 +155,7 @@ void hle_PSMTXInvRigid(Ctx& c) {
         u8* pd = rangePtr(dst, 48, true);
         const u8* ps = src == dst ? pd : rangePtr(src, 48, false);
         if (pd && ps) [[likely]] {
-#if defined(__aarch64__) && !defined(RL_NX_ORACLE)
+#if (defined(__aarch64__) || defined(RL_NX_PC_NEON)) && !defined(RL_NX_ORACLE)
             // RL-NX (Stage160): Full NEON 3x4 rigid inverse (vrev32q_u8 + transpose + vaddvq_f32).
             const float32x4_t r0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ps + 0)));
             const float32x4_t r1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ps + 16)));
@@ -215,7 +215,7 @@ static inline bool sinCos3Core154(float x0, float x1, float x2, const u8* pConst
     };
     if (!okLane(x0) || !okLane(x1) || !okLane(x2) || !okLane(cx0) || !okLane(cx1) || !okLane(cx2))
         return false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     const float32x4_t vC0 = vdupq_n_f32(c0);
     const float32x4_t vC1 = vdupq_n_f32(c1);
     const float32x4_t vInvHalfPi = vdupq_n_f32(invHalfPi);

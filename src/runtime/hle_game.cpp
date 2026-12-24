@@ -445,6 +445,13 @@ void hle_CameraSetup(Ctx& c) {
 // four times the room, enough for 32:9 with the margin.
 // The heightmap terrain's visible-tile list (HeightTerrainLists 0x7FD8AA18, this return address)
 // gets four times its 0xC000 bytes too: hle_HeightTerrainTiles.
+constexpr u32 kTerrainRoom = 65504u; // RL-NX (Stage175): vertices per frame, see allocTerrainVertices
+// RL-NX (Stage177): the three buffers follow each other, 11 bytes a vertex, and the game copies rows out of the locked cache
+// into them: that copy works on 32-byte lines, so each buffer must start on one, as with the game's own counts (28000, 16448).
+// With 65535 (1.0.0) the second and third did not, and two frames of three drew the ground in the wrong place in
+// Vengeance on Kothlis, Imperial Academy Heist and Revenge on Yavin.
+constexpr u32 terrainRoomAligned(u32 vertices) { return std::min(vertices, 65535u) & ~31u; }
+static_assert(terrainRoomAligned(kTerrainRoom) == kTerrainRoom && kTerrainRoom * 11u % 32u == 0);
 constexpr u32 kTileListRet = 0x7FD8AA58u, kTileListBytes = 0xC000, kTileListScale = 4;
 static u32 s_tileListRecords = kTileListBytes / 12;
 static u32 s_heightRowsExtra = 0;  // rows hle_TerrainRows added for HeightTerrainSetup's block
@@ -473,8 +480,39 @@ static PortTable s_portTables[] = {
 };
 static_assert(0x40100 + kTileListBytes * kTileListScale <= kPortArenaSize);
 
+// RL-NX (Stage175): the heightmap terrain's vertex buffer. The game gives a frame's terrain a fixed number of vertices ([state + 0xC],
+// three buffers of 11 bytes each, HeapAlloc in HeightTerrainSetup). A row that does not fit makes 7FCBFDB4/7FCC001C return -1,
+// and HeightTerrainBuild (7FCC0284) then cuts the rest of that detail level off for the frame: tiles go missing and come back as
+// the camera moves. The game's room suits its own 4:3 view; the port's wider one passes it at Hoth's heaviest moments: 36 of
+// 11,383 frames of a PC flight (up to 19,001 vertices wanted), and a few stretches of ~4 s in each switch log of 2026-12-23.
+// So the mission gets three larger buffers from the heap extension (the port arena is out of reach: vertex array addresses keep
+// 26 bits). The game's own block stays allocated, as for the tables above. At most 65535 vertices: the indices have 16 bits.
+constexpr u32 kTerrainVertexRet = 0x7FD8A274u, kTerrainVertexRoom = 0x7FDF5E60u + 0x0Cu;
+static struct { u32 block = 0, big = 0, room = 0; } s_terrainVertices; // the game's block, ours, the game's vertex count
+static u32 heapExtAlloc(u32 size);
+
+static bool allocTerrainVertices(Ctx& c) {
+    static const u32 wanted = [] { const char* e = getenv("R2_TERRAIN_ROOM"); return e ? terrainRoomAligned(u32(strtoul(e, nullptr, 10))) : kTerrainRoom; }();
+    const u32 room = rd32(kTerrainVertexRoom);
+    if (s_terrainVertices.big || c.r[3] != room * 33u || room >= wanted) return false;
+    f_800070C4_orig(c); // the game's own block, as on hardware
+    const u32 block = c.r[3];
+    if (!block) return true; // out of memory: the game's own handling
+    const u32 big = heapExtAlloc(wanted * 33u);
+    if (!big) {
+        logf("wide", "heightmap terrain: no memory for %u vertices, %u stay", wanted, room);
+        return true;
+    }
+    s_terrainVertices = {block, big, room};
+    wr32(kTerrainVertexRoom, wanted);
+    c.r[3] = big;
+    logf("wide", "heightmap terrain: room for %u vertices instead of %u (at %08X)", wanted, room, big);
+    return true;
+}
+
 void hle_HeapAlloc(Ctx& c) {
     const u32 lr = c.lr;
+    if (lr == kTerrainVertexRet) [[unlikely]] if (allocTerrainVertices(c)) return; // RL-NX (Stage175)
     u32 original = 0, enlarged = 0;
     if (lr == 0x7FD893E8u) [[unlikely]] {
         original = c.r[3], enlarged = c.r[3] * 4;
@@ -620,10 +658,18 @@ void hle_HeapAllocFrom(Ctx& c) {
 
 // HeapFree (0x80007270, ptr r3): a port table's block frees the game's own; a block of the heap
 // extension goes back to it.
+void terrainJobsBlockFreed(u32 p); // RL-NX (Stage173/174): hle_terrain_build.cpp
 void hle_HeapFree(Ctx& c) {
+    terrainJobsBlockFreed(c.r[3]); // RL-NX (Stage173/174): the height terrain's grid may be the block that is freed
     const u32 p = c.r[3];
     if (p >= kHeapExtBase && p < kHeapExtEnd) [[unlikely]] {
         heapExtFree(p);
+        if (p == s_terrainVertices.big) { // RL-NX (Stage175): the game's own block goes too, and its vertex count comes back
+            wr32(kTerrainVertexRoom, s_terrainVertices.room);
+            c.r[3] = s_terrainVertices.block;
+            s_terrainVertices = {};
+            f_80007270_orig(c);
+        }
         return;
     }
     if (p >= kPortArena && p < kPortArena + kPortArenaSize) [[unlikely]] {
@@ -916,8 +962,14 @@ void hle_CutsceneVideoDraw(Ctx& c) {
 // Infinite lives (settings): LoseLife (0x7FD7648C) decrements the lives byte at 0x800962EE
 // (3 ships at a mission start; at 1 it ends the game instead: 0x800962EF = 0x21, mode 6) and
 // returns 1. With the cheat it reports the life lost without taking it.
+// RL-NX (Stage176): the first times a cheat steps in go to the log, so a report says whether it worked
+static void cheatLog(const char* what) {
+    static int lines = 0;
+    if (lines < 40) lines++, logf("cheat", "%s", what);
+}
 void hle_LoseLife(Ctx& c) {
     if (settings::get().infiniteLives && rd8(0x800962EF) != 0x21) {
+        cheatLog("a lost ship was not counted");  // RL-NX (Stage176)
         c.r[3] = 1;
         return;
     }
@@ -1071,7 +1123,10 @@ void hle_MissionMedal(Ctx& c) {
 // a craft's explosion - whatever destroyed it, shots or a crash. The player's craft
 // (0x7FDEFE14) is spared.
 void hle_CraftDestroy(Ctx& c) {
-    if (settings::get().invincible && c.r[3] == rd32(0x7FDEFE14)) return;
+    if (settings::get().invincible && c.r[3] == rd32(0x7FDEFE14)) {
+        cheatLog("the player's ship was kept from being destroyed");  // RL-NX (Stage176)
+        return;
+    }
     f_7FC3E528_orig(c);
 }
 
@@ -1166,7 +1221,17 @@ static void keepHealth() {
         full = h > 0.f && h <= 100000.f ? h : 0.f;
         return;
     }
-    if (h < full) wr32(craft + 0x6F4, d2s(full));
+    if (h < full) {
+        wr32(craft + 0x6F4, d2s(full));
+        // RL-NX (Stage176): the refill keeps CraftDestroy from ever being reached, so count what it took back: a line
+        // each time the total would have cost another ship.
+        static float taken = 0.f;
+        taken += full - h;
+        if (taken >= full) {
+            taken = 0.f;
+            cheatLog("damage worth a whole ship was taken back");
+        }
+    }
 }
 
 // Debugging: R2_CRAFT_DIFF=<len hex>[,<deref offset hex>...]: every frame, compare the player
@@ -1234,6 +1299,7 @@ void hleSaveState(state::Writer& w) {
     w.vec(s_weapons);
     for (const auto& t : s_portTables) w.pod(t.block), w.pod(t.size);  // (their data: memory.cpp)
     w.pod(s_tileListRecords), w.pod(s_heightRowsExtra);
+    w.pod(s_terrainVertices); // RL-NX (Stage175)
     // the heap extension's blocks (their data: memory.cpp, with MEM1)
     std::vector<ExtCell> cells;
     for (const auto* m : {&s_extFree, &s_extUsed}) {
@@ -1249,6 +1315,7 @@ void hleLoadState(state::Reader& r) {
     r.vec(s_weapons);
     for (auto& t : s_portTables) r.pod(t.block), r.pod(t.size);
     r.pod(s_tileListRecords), r.pod(s_heightRowsExtra);
+    r.pod(s_terrainVertices); // RL-NX (Stage175)
     std::vector<ExtCell> cells;
     for (auto* m : {&s_extFree, &s_extUsed}) {
         r.vec(cells);

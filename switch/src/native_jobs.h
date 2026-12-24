@@ -14,3 +14,5 @@ extern "C" bool rlnxNativeCore2Async(void(*workerRun)(void*),void* workerCtx);
 extern "C" void rlnxNativeCore2WaitAsync();
 RlNativeJobTotals rlnxNativeJobTotals();
 void rlnxNativeJobsShutdown();
+bool rlnxTerrainLift(bool on); // RL-NX (Stage174): that worker above the bridge and the render worker for a moment; false: no worker
+bool rlnxTerrainThread(void(*loop)(void*)); // RL-NX (Stage173): Core 2, below the bridge and the render worker

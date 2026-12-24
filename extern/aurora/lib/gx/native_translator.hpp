@@ -38,11 +38,14 @@ inline void source_command() noexcept {
   const uint64_t n = ++detail::sSourceCommands;
   if ((n & 255u) == 0) [[unlikely]] detail::sSourceCommandsPub.store(n, std::memory_order_relaxed);
 }
+void dropped175(uint64_t* out); // RL-NX (Stage175): register writes the bridge did not forward (BP, CP, XF, failed checks)
 void source_commands(uint32_t); // RL-NX: Stage75 account original commands replaced by a mesh.
 void mesh(rlnx::gxmesh::Mesh*);
 #ifdef __SWITCH__
 // RL-NX (Stage139): one ordered snapshot job, never a borrowed FIFO pointer.
 void grid_strips(std::span<const uint8_t>,uint32_t rows,uint32_t vertices);
+// RL-NX (Stage173): tiles of one texture (tile_packet.hpp Header with groups 0, then tile records); arrays and texture are set.
+void tiles(std::span<const uint8_t>);
 #endif
 void scene_pass(const aurora::gx::scene::NativePassPayload* payload); // RL-NX (Stage87): takes ownership.
 // RL-NX (Stage89): Plain-POD Core 1 -> Core 0 Hoth pass bucket (no Dawn/Abseil headers in runtime).

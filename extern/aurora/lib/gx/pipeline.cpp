@@ -130,6 +130,22 @@ static void render_prepared(const DrawData& data, const wgpu::RenderPassEncoder&
   }
   gfx::bind_pipeline(pipeline.main, pass);
   draw();
+  if (scene || !data.immediateData.tileRecords) return;
+  // RL-NX (Stage173): the tile draw's other textures (vertRange names them: a tile draw has no vertex data)
+  for (uint32_t k = 0; k < data.vertRange.size; ++k) {
+    const auto part = gfx::tile_part(data.vertRange.offset + k);
+    if (!part.count) continue;
+    if (part.bindGroup) pass.SetBindGroup(2, gfx::find_bind_group(part.bindGroup));
+#ifdef AURORA_GFX_DEKO3D
+    else pass.SetBindGroup(2, fallback_bind_group_for_direct(part.texSet));
+#endif
+    if (pipeline.prepass) {
+      gfx::bind_pipeline(pipeline.prepass, pass);
+      pass.DrawIndexed(part.count, 1, part.first);
+      gfx::bind_pipeline(pipeline.main, pass);
+    }
+    pass.DrawIndexed(part.count, 1, part.first);
+  }
 }
 
 // RL-NX: Both packet kinds retain the same alpha prepass, blend, geometry and draw ordering.

@@ -73,7 +73,8 @@ private:
 
 class FrameSlotPool {
 public:
-  explicit FrameSlotPool(size_t slotCount);
+  // RL-NX (Stage172): takeTurns hands the slots out in order, so the one used longest ago comes next.
+  explicit FrameSlotPool(size_t slotCount, bool takeTurns = false);
 
   size_t acquire();
   std::optional<size_t> try_acquire();
@@ -85,6 +86,8 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_cv;
   std::vector<bool> m_freeSlots;
+  const bool m_takeTurns = false; // RL-NX (Stage172)
+  size_t m_next = 0;
 };
 
 void initialize();

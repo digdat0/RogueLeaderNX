@@ -1,8 +1,10 @@
 // RL-NX (Stage136): optional hardware experiments.
 #ifdef __SWITCH__
 #include "../../../switch/deko/stage136.h"
+#include "../../../extern/aurora/lib/gx/tile_packet.hpp" // RL-NX (Stage173)
 #include "grid_run.h"
 extern "C" bool rlnxGridRun(const uint8_t*, rlnx::grid::Run);
+extern "C" bool rlnxTileRun(const uint8_t* packet); // RL-NX (Stage173)
 #endif
 #include "../../../extern/aurora/lib/gx/decoded_stream.hpp" // RL-NX: Stage 67.
 extern "C" int rlnxGxTranslatorActive(); // RL-NX: Stage71 retains producer snapshot lengths.
@@ -37,7 +39,7 @@ extern "C" RlnxRawRingFast g_rlnxRawFast; // RL-NX (Stage109): direct bulk raw F
 #include <cstring>
 #include <algorithm>
 #include <atomic>  // RL-NX (9.57): the GP thread's posted PE events
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
 #include <arm_neon.h> // RL-NX (Stage124): fused NEON 32B-block FIFO copy eliminates libc memmove on Core 1.
 #endif
 #include <string>
@@ -45,6 +47,7 @@ extern "C" RlnxRawRingFast g_rlnxRawFast; // RL-NX (Stage109): direct bulk raw F
 #include <vector>
 
 #include "../runtime.h"
+#include "../perfmon.h"  // RL-NX (Stage172): rlPmTick
 
 namespace rt {
 namespace {
@@ -167,6 +170,7 @@ size_t cmdLength(const u8* p, size_t avail, const VtxState& v = s_vtx) {
     case 0x20: case 0x28: case 0x30: case 0x38: return 5;
     case 0x40: return 9;
     case 0x61: return 5;
+    case rlnx::tiles::kOpcode: return avail < 4 ? 0 : rlnx::tiles::bytes(p); // RL-NX (Stage173)
     default: return 1;  // unknown: skip a byte and resynchronize
     }
 }
@@ -192,7 +196,7 @@ inline size_t cmdLengthFast(const u8* p, size_t avail, const VtxState& v) {
     if (op == 0x00 || op == 0x48) return 1;
     if (op == 0x40) return 9;
     if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) return 5;
-    return 1;
+    return cmdLength(p, avail, v); // RL-NX (Stage173): tile packets; 1 for an unknown opcode as before
 }
 
 void runDisplayList(u32 addr, u32 size, int depth);
@@ -256,7 +260,8 @@ u32 s_cpRpVis = 0;                  // the read pointer the game sees while chun
 // RL-NX (Stage160/161): Exact 16-entry ring of in-flight zero-copy MEM1 spans [start, end).
 // Eliminates Stage 160 false-positive dr_cpread drains (0.317-0.701 ms/f on Hoth) when rpVis == s_cpRp.
 struct Mem1Span161 { u64 pos; u32 start; u32 end; };
-constexpr u32 kMem1SpanCap = 32;
+constexpr u32 kMem1SpanCap = 64;        // RL-NX (Stage172): was 32; a chunk is now several pieces
+constexpr u32 kMem1PieceBytes = 32768;  // RL-NX (Stage172): a wait lasts for the overlapped pieces, not the whole backlog
 Mem1Span161 s_mem1Spans[kMem1SpanCap];
 u32 s_mem1SpanHead = 0, s_mem1SpanCount = 0;
 bool cpLagActive() { return s_cpLag && s_gpAsync && s_gpRaw && s_gpWritePos && s_gpReadPos; }
@@ -300,13 +305,25 @@ u32 cpLagRp() {
 }
 // RL-NX (Stage160/161): Zero-copy MEM1 span push + exact interval overlap guard before writing [wp, wp+len) in MEM1.
 extern "C" u64 rlnxBridgeAppendMem1Span(u32 offset, u32 len);
+// RL-NX (Stage172): waits by reason, for [pm-172]: 0 full list, 1 GP read off, 2 write over a piece, 3 base/end/rp write.
+void (*s_gpWaitPos)(u64) = nullptr;
+u64 s_wait172[4][2]{};  // calls that had to wait, ticks
+struct Wait172 {
+    int why; u64 t0;
+    explicit Wait172(int w) : why(w), t0(rlPmTick()) {}
+    ~Wait172() { s_wait172[why][0]++; s_wait172[why][1] += rlPmTick() - t0; }
+};
+// The worker has read everything up to `pos` (a piece's position); later pieces stay in the list.
+inline void mem1WaitPos(u64 pos, int why) noexcept {
+    Wait172 w(why);
+    if (s_gpWaitPos) s_gpWaitPos(pos);
+    else if (s_gpDrainBridge) s_gpDrainBridge();
+    if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+}
 inline void mem1SpanPush(u64 pos, u32 start, u32 end) noexcept {
     if (s_mem1SpanCount == kMem1SpanCap) {
         if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
-        if (s_mem1SpanCount == kMem1SpanCap) {
-            if (s_gpDrainBridge) s_gpDrainBridge();
-            s_mem1SpanHead = s_mem1SpanCount = 0;
-        }
+        if (s_mem1SpanCount == kMem1SpanCap) mem1WaitPos(s_mem1Spans[s_mem1SpanHead].pos, 0); // RL-NX (Stage172): the oldest
     }
     s_mem1Spans[(s_mem1SpanHead + s_mem1SpanCount) & (kMem1SpanCap - 1u)] = {pos, start, end};
     s_mem1SpanCount++;
@@ -315,6 +332,7 @@ inline void mem1SpanDrain() noexcept { // RL-NX (Stage161b): drain in-flight MEM
     if (!s_mem1SpanCount) [[likely]] return;
     if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
     if (!s_mem1SpanCount) [[likely]] return;
+    Wait172 w(1); // RL-NX (Stage172)
     if (s_gpDrainBridge) s_gpDrainBridge();
     s_mem1SpanHead = s_mem1SpanCount = 0;
 }
@@ -323,11 +341,12 @@ inline void mem1SpanGuard(u32 wp, u32 len) noexcept {
     if (s_gpReadPos) mem1SpanPrune(s_gpReadPos());
     if (!s_mem1SpanCount) [[likely]] return;
     const u32 wEnd = wp + len;
-    for (u32 i = 0; i < s_mem1SpanCount; ++i) {
+    // RL-NX (Stage172): wait for the newest overlapped piece only (pieces are read in order), as a real CPU waits for
+    // the GP to pass the bytes it is about to overwrite. This used to wait for the whole backlog, 7.5 ms a time.
+    for (u32 i = s_mem1SpanCount; i-- > 0;) {
         const auto& sp = s_mem1Spans[(s_mem1SpanHead + i) & (kMem1SpanCap - 1u)];
         if (wp < sp.end && wEnd > sp.start) [[unlikely]] {
-            if (s_gpDrainBridge) s_gpDrainBridge();
-            s_mem1SpanHead = s_mem1SpanCount = 0;
+            mem1WaitPos(sp.pos, 2);
             return;
         }
     }
@@ -365,7 +384,7 @@ inline void flushDecodedLocal() {
 inline void flushRawLocal() {}
 // RL-NX (Stage124): Inline NEON 32B-strided copy & dual-copy eliminate libc memmove calls on Core 1 GX FIFO writes.
 __attribute__((always_inline)) static inline void copy32xN(u8* __restrict dst, const u8* __restrict src, u32 n) noexcept {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     for (u32 i = 0; i < n; i += 32u) {
         const uint8x16_t a = vld1q_u8(src + i);
         const uint8x16_t b = vld1q_u8(src + i + 16u);
@@ -381,14 +400,19 @@ __attribute__((always_inline)) static inline void copy32xN(u8* __restrict dst, c
 // Targeted memory output operand avoids a full compiler memory barrier on every 32B iteration.
 __attribute__((always_inline)) static inline void copy32xN_dual(u8* __restrict dst1, u8* __restrict dst2,
                                                                 const u8* __restrict src, u32 n) noexcept {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     for (u32 i = 0; i < n; i += 32u) {
         const uint8x16_t a = vld1q_u8(src + i);
         const uint8x16_t b = vld1q_u8(src + i + 16u);
+#if defined(__aarch64__)
         struct Chunk32 { u8 b[32]; };
         __asm__ volatile("stnp %q1, %q2, [%3]"
                          : "=m"(*reinterpret_cast<Chunk32*>(dst1 + i))
                          : "w"(a), "w"(b), "r"(dst1 + i));
+#else // RL-NX (Stage173): PC recording build
+        vst1q_u8(dst1 + i, a);
+        vst1q_u8(dst1 + i + 16u, b);
+#endif
         vst1q_u8(dst2 + i, a);
         vst1q_u8(dst2 + i + 16u, b);
     }
@@ -699,8 +723,38 @@ void cpUpdateIrq() {
 // the commands run, as it did when they ran after cpRun's loop.
 // RL-NX (9.57): moved out of cpRun so the GP thread (gxGpParse) runs the same splitter.
 // RL-NX (Stage103): inline fast dispatch for Core 2 parseChunk (skips 0x00 burst-pad NOPs and s_recent copies).
+#ifdef __SWITCH__
+// RL-NX (Stage173): a tile packet goes to the bridge whole; when it cannot take it, the game's own commands do.
+void execFast(const u8* p, size_t len);
+void execTiles(const u8* p) {
+    if (!s_cmdLog && !s_log && s_sink && !g_oracleIo && !g_trace && !RT_WATCHING() && rlnxTileRun(p)) {
+        rlnx::tiles::Header h;
+        memcpy(&h, p, sizeof h);
+        const u8* t = p + rlnx::tiles::bytes(h.groups, 0);
+        s_stats.xf++;
+        s_stats.bp += h.groups;
+        for (u32 i = 0; i < h.tiles; ++i) {
+            const u32 kind = t[i * sizeof(rlnx::tiles::Tile) + 12];
+            s_stats.draws += rlnx::tiles::side(kind);
+            s_stats.vertices += rlnx::tiles::vertices(kind);
+        }
+        return;
+    }
+    rlnx::tiles::expand(p, [](const u8* c, u32 n) {
+        for (u32 at = 0; at < n;) {
+            const size_t len = cmdLengthFast(c + at, n - at, s_vtx);
+            if (!len || at + len > n) { logf("gx", "tile packet: bad expansion"); return; }
+            execFast(c + at, len);
+            at += u32(len);
+        }
+    });
+}
+#endif
 inline void execFast(const u8* p, size_t len) {
     const u8 op = p[0];
+#ifdef __SWITCH__
+    if (op == rlnx::tiles::kOpcode) [[unlikely]] return execTiles(p); // RL-NX (Stage173)
+#endif
     if (!s_cmdLog && !s_log && s_sink) [[likely]] {
         if (op == 0x61) {
             const u8 reg = p[1];
@@ -904,6 +958,10 @@ void parseChunk(const u8* src, size_t n) {
                 }
                 const size_t len = cmdLengthFast(src + pos, avail, s_vtx);
                 if (!len || len > avail) break;
+#ifdef __SWITCH__
+                if (op == rlnx::tiles::kOpcode) execTiles(src + pos); // RL-NX (Stage173)
+                else
+#endif
                 execute(src + pos, len, 0);
                 pos += len;
             }
@@ -1154,9 +1212,15 @@ void cpRun() {
             if (s_gpRaw) {
 #if defined(__SWITCH__)
                 if (src == g_ram + oldRp && n >= 256u && cpLagActive()) {
-                    const u64 pos = rlnxBridgeAppendMem1Span(oldRp, n);
+                    // RL-NX (Stage172): in pieces. The game still sees the read pointer move once, after the last one.
+                    u64 pos = 0;
+                    for (u32 at = 0; at < n;) {
+                        const u32 left = n - at, len = left < kMem1PieceBytes + 256u ? left : kMem1PieceBytes;
+                        pos = rlnxBridgeAppendMem1Span(oldRp + at, len);
+                        mem1SpanPush(pos, oldRp + at, oldRp + at + len); // RL-NX (Stage161)
+                        at += len;
+                    }
                     cpLagPushPos(s_cpRp, pos);
-                    mem1SpanPush(pos, oldRp, oldRp + n); // RL-NX (Stage161)
                 } else
 #endif
                 pushRawLocal(src, n, s_cpRp);  // RL-NX (Stage102/109): direct raw FIFO push
@@ -1232,7 +1296,7 @@ void gxGpSetAsync(bool on) {
 bool gxGpAsync() { return s_gpAsync; }
 // RL-NX (Stage 6): raw mode (see s_gpRaw). Game thread, with the worker drained: the splitting state moves between
 // the walker (s_walkCmd/s_vtxWalk) and the worker's parseChunk (s_cmd/s_vtx) only while the GP thread is on.
-void gxSetGpDrain(void (*drain)()) { s_gpDrainBridge = drain; }
+void gxSetGpDrain(void (*drain)(), void (*waitPos)(u64)) { s_gpDrainBridge = drain; s_gpWaitPos = waitPos; }
 void gxGpSetRaw(bool on) {
     if (on == s_gpRaw) return;
     flushDecodedLocal(); // RL-NX (Stage100)
@@ -1253,6 +1317,16 @@ void gxGpSetRaw(bool on) {
     s_gpRaw = on;
 }
 bool gxGpRaw() { return s_gpRaw; }
+// RL-NX (Stage173): only gxGpParse (the worker, raw chunks) knows the opcode; the walkers and the direct parser do not get it.
+void gxGuardMemory(u32 phys, u32 len) { mem1SpanGuard(phys, len); } // RL-NX (Stage173)
+bool gxTilePacketsOk() {
+    static const bool allowed = [] { const char* v = getenv("R2_TILE_PACKETS"); return !v || *v != '0'; }();
+#if defined(RL_NX_PCTEST)
+    extern bool g_pcSide; // R2_COMPARE
+    if (!g_pcSide) return false;
+#endif
+    return allowed && s_gpAsync && s_gpRaw && s_chunkSink != nullptr;
+}
 // RL-NX (Stage 11): CP LAG (see s_cpLag). gxSetCpLag: game thread, with the worker drained (bridgeApplyWanted).
 void gxSetGpProgress(u64 (*writePos)(), u64 (*readPos)()) {
     s_gpWritePos = writePos;
@@ -1638,7 +1712,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         s_stats.bytes += 32;
         // RL-NX (Stage152/158): Single-check linear halted-burst fast path with inline 32B NEON store.
         if (s_gpFast.remain >= 32u) [[likely]] {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
             const uint8x16_t b0 = vld1q_u8(gp);
             const uint8x16_t b1 = vld1q_u8(gp + 16);
             vst1q_u8(s_gpFast.mem1, b0);
@@ -1692,7 +1766,7 @@ void gxNativeFifoAppend(const u8* bytes,u32 length) {
         }
         const u32 rest = u32(end - (s_gp + 32u));
         if (rest) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
             const uint8x16_t t0 = vld1q_u8(s_gp + 32);
             const uint8x16_t t1 = vld1q_u8(s_gp + 48);
             vst1q_u8(s_gp, t0);
@@ -1994,7 +2068,20 @@ bool fifoLog() {
     return on;
 }
 
+// RL-NX (Stage172): GXEnableBreakPt turns GP reading off, moves the breakpoint and turns it on again, once a frame. Waiting
+// for the in-flight pieces there cost about 7.5 ms a time. The wait is only needed before the FIFO is given up, so it is
+// owed until any register other than the breakpoint, status or control is touched (GXSetGPFifo writes the base next),
+// and forgiven when reading comes back on. Every command write into a piece still waits by itself (mem1SpanGuard).
+static bool s_readOffOwed = false;
+static u64 s_readOffKept = 0;  // waits avoided, for [pm-172]
+static inline void payReadOff() {
+    if (!s_readOffOwed) [[likely]] return;
+    s_readOffOwed = false;
+    mem1SpanDrain();
+}
+extern "C" void rlnxWait172(uint64_t* out) { for (int i = 0; i < 4; i++) { out[2 * i] = s_wait172[i][0]; out[2 * i + 1] = s_wait172[i][1]; } out[8] = s_readOffKept; } // RL-NX (Stage172)
 void gxPiWrite(u32 off, u32 v) {
+    payReadOff();  // RL-NX (Stage172)
     gpFastInvalidate(); // RL-NX (Stage152)
     // RL-NX (Stage161c): Do NOT mem1SpanDrain() on PI FIFO writes — Hoth reprograms PI base/end/wp every
     // frame for unlinked Display List recording (115 KB/f), which caused 2-4 ms/f cpread stalls in 4916.
@@ -2016,6 +2103,7 @@ void gxPiWrite(u32 off, u32 v) {
 // --- CP registers (0xCC000000) ------------------------------------------------------------
 u16 gxCpRead(u32 off) {
     off &= 0x7E;
+    if (off != 0x02) payReadOff();  // RL-NX (Stage172)
     // RL-NX (Stage134b): Record latest deferred fast-window CP lag entry BEFORE gxGpKick() clears g_rlnxRawFast.cur.
     if (cpLagActive() && g_rlnxRawFast.cur) cpLagPushPos(s_cpRp, g_rlnxRawFast.wrLocal);
     // RL-NX (9.57): every answer below comes from the game thread's own pointers; the sync only kept the renderer
@@ -2065,13 +2153,21 @@ void gxCpWrite(u32 off, u16 v) {
         logf("fifo", "CP %02X = %04X (rp %08X wp %08X pi wp %08X)", off, v, s_cpRp, s_cpWp, s_piWp);
         if (s_cmdLog >= 3 && (off == 0x02 || off == 0x20 || off == 0x3C)) logf("fifo", "  from %s", traceRing(10).c_str());
     }
+    if (off != 0x02 && off != 0x3C && off != 0x3E) payReadOff();  // RL-NX (Stage172)
     s_cpReg[off / 2] = v;
     switch (off) {
     case 0x02: {
         const u16 old = s_cpCr;
         // RL-NX (Stage102B/161c): Drain in-flight zero-copy MEM1 spans ONLY when CR_READ turns off
         // (level exit / GP stop), NOT when CR_LINK toggles for per-frame Display List recording.
-        if ((old & CR_READ) && !(v & CR_READ)) mem1SpanDrain();
+        // RL-NX (Stage172): owed rather than done; see payReadOff.
+        if ((old & CR_READ) && !(v & CR_READ)) {
+            if (s_mem1SpanCount && s_gpReadPos) mem1SpanPrune(s_gpReadPos());
+            s_readOffOwed = s_mem1SpanCount != 0;
+        } else if ((v & CR_READ) && s_readOffOwed) {
+            s_readOffOwed = false;
+            s_readOffKept++;
+        }
         s_cpCr = v;
         if (s_log && (old ^ v)) logf("gx", "CP_CR %04X (read %d, link %d)", v, v & 1, (v >> 4) & 1);
         if (!(v & CR_BP)) s_bpHit = false;  // disabling the breakpoint releases the GP
@@ -2085,14 +2181,14 @@ void gxCpWrite(u32 off, u16 v) {
     case 0x20: case 0x22:
         if (s_gpAsync && s_gpRaw) {
             flushRawLocal();
-            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+            if (s_gpDrainBridge) { Wait172 w(3); s_gpDrainBridge(); gxGpPoll(); }
             cpLagClear();
         }
         s_cpBase = regPair(0x20, 0x22) & 0x03FFFFE0; if (off == 0x20) s_gpFifoSets++; break;
     case 0x24: case 0x26:
         if (s_gpAsync && s_gpRaw) {
             flushRawLocal();
-            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+            if (s_gpDrainBridge) { Wait172 w(3); s_gpDrainBridge(); gxGpPoll(); }
             cpLagClear();
         }
         s_cpEnd = regPair(0x24, 0x26) & 0x03FFFFE0; break;
@@ -2107,7 +2203,7 @@ void gxCpWrite(u32 off, u16 v) {
         flushDecodedLocal(); // RL-NX (Stage100)
         if (s_gpAsync && s_gpRaw) {
             flushRawLocal();
-            if (s_gpDrainBridge) { s_gpDrainBridge(); gxGpPoll(); }
+            if (s_gpDrainBridge) { Wait172 w(3); s_gpDrainBridge(); gxGpPoll(); }
         }
         s_cpRp = regPair(0x38, 0x3A) & 0x03FFFFE0;
         cpLagClear();  // RL-NX (Stage 11): a new read pointer; earlier chunks no longer say where the GP is

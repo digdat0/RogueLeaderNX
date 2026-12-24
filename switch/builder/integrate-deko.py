@@ -146,6 +146,7 @@ def stage(has: Path, out: Path) -> None:
   wgpu::Texture dekoPresent;
   uint32_t dekoPresentWidth = 0;
   uint32_t dekoPresentHeight = 0;
+  uint32_t dekoPresentX = 0, dekoPresentY = 0;  // RL-NX (Stage173): where the picture starts in it
 #endif
 """,
         "FramePacket::dekoPresent",
@@ -159,8 +160,11 @@ def stage(has: Path, out: Path) -> None:
   {{
     const auto source = xfb_present_source();
     frame.dekoPresent = source.texture;
-    frame.dekoPresentWidth = source.size.width;
-    frame.dekoPresentHeight = source.size.height;
+    const auto rect = xfb_present_rect();  // RL-NX (Stage173): the picture may be part of the image
+    frame.dekoPresentX = static_cast<uint32_t>(rect.x);
+    frame.dekoPresentY = static_cast<uint32_t>(rect.y);
+    frame.dekoPresentWidth = static_cast<uint32_t>(rect.width);
+    frame.dekoPresentHeight = static_cast<uint32_t>(rect.height);
   }}
 #endif
   const RecordedFrame recorded{{.packet = g_recorder.packet, .frameSlot = g_recorder.frameSlot}};
@@ -178,7 +182,8 @@ def stage(has: Path, out: Path) -> None:
     // surface to blit into), so the composed XFB captured at end_recording() goes straight to deko3d's
     // swapchain (stretched to the window, like Aurora's letterbox fill of a 450-line XFB).
     if (packet.dekoPresent) {{
-      kartpad_deko_present(packet.dekoPresent.Get(), packet.dekoPresentWidth, packet.dekoPresentHeight);
+      kartpad_deko_present(packet.dekoPresent.Get(), packet.dekoPresentWidth, packet.dekoPresentHeight,
+                           packet.dekoPresentX, packet.dekoPresentY);
     }} else if (webgpu::g_frameBuffer.texture) {{
       const auto size = gfx::efb::applied_size();
       kartpad_deko_present(webgpu::g_frameBuffer.texture.Get(), size.native_fb_width, size.native_fb_height);

@@ -317,6 +317,43 @@ bool begin_frame() noexcept {
 }
 
 #ifdef AURORA_ENABLE_GX
+#if defined(RL_NX_PCTEST)
+// RL-NX (Stage173): PC test program: every R2_SHOT_EVERY-th frame's picture goes to R2_SHOT_DIR as a .ppm file.
+void pc_shot(const webgpu::TextureWithSampler& src, uint32_t frame) {
+  const uint32_t w = src.size.width, h = src.size.height, stride = (w * 4 + 255) & ~255u;
+  const wgpu::BufferDescriptor bd{.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead, .size = uint64_t(stride) * h};
+  const auto buffer = webgpu::g_device.CreateBuffer(&bd);
+  const auto encoder = webgpu::g_device.CreateCommandEncoder();
+  const wgpu::TexelCopyTextureInfo from{.texture = src.texture};
+  const wgpu::TexelCopyBufferInfo to{.layout = {.bytesPerRow = stride, .rowsPerImage = h}, .buffer = buffer};
+  const wgpu::Extent3D size{w, h, 1};
+  encoder.CopyTextureToBuffer(&from, &to, &size);
+  const auto commands = encoder.Finish();
+  g_queue.Submit(1, &commands);
+  const bool bgra = src.format == wgpu::TextureFormat::BGRA8Unorm;
+  buffer.MapAsync(wgpu::MapMode::Read, 0, bd.size, wgpu::CallbackMode::AllowSpontaneous,
+                  [=](wgpu::MapAsyncStatus status, wgpu::StringView) {
+    if (status != wgpu::MapAsyncStatus::Success) return;
+    const auto* p = static_cast<const uint8_t*>(buffer.GetConstMappedRange());
+    const char* dir = getenv("R2_SHOT_DIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/%06u.ppm", dir ? dir : ".", frame);
+    if (FILE* f = fopen(path, "wb")) {
+      fprintf(f, "P6\n%u %u\n255\n", w, h);
+      std::vector<uint8_t> row(w * 3);
+      for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint8_t* s = p + uint64_t(y) * stride + x * 4;
+          row[x * 3] = s[bgra ? 2 : 0]; row[x * 3 + 1] = s[1]; row[x * 3 + 2] = s[bgra ? 0 : 2];
+        }
+        fwrite(row.data(), 1, row.size(), f);
+      }
+      fclose(f);
+    }
+    buffer.Unmap();
+  });
+}
+#endif
 // RL-NX (Stage 7): the end of a frame's recording: texture housekeeping, the open pass, the XFB present and the
 // hand-off to the render worker. Runs on the producer after a drain, or on the FIFO thread at a frame boundary.
 void submit_frame(imgui::DrawData drawData) noexcept {
@@ -336,7 +373,17 @@ void submit_frame(imgui::DrawData drawData) noexcept {
   }
 #endif
   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+  static const uint32_t shotEvery = [] { const char* e = getenv("R2_SHOT_EVERY"); return e ? uint32_t(atoi(e)) : 0u; }();
+  const uint32_t shotFrame = gfx::current_frame();
+  webgpu::TextureWithSampler shot{};
+  // RL-NX (Stage175): R2_SHOT_RANGE=<from>-<to>: only these frames (a dense series of one place)
+  static const auto shotRange = [] { std::pair<uint32_t, uint32_t> r{0, UINT32_MAX}; if (const char* e = getenv("R2_SHOT_RANGE")) sscanf(e, "%u-%u", &r.first, &r.second); return r; }();
+  if (shotEvery && shotFrame % shotEvery == 0 && shotFrame >= shotRange.first && shotFrame <= shotRange.second) shot = gfx::detail::xfb_present_source();
+  gfx::end_frame([shot, shotFrame](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
+#else
   gfx::end_frame([](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
+#endif
     constexpr wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
     const auto commands = encoder.Finish(&cmdBufDescriptor);
     // RL-NX (Stage131): Defer dkQueueFlush on the frame submit when present callbacks follow immediately
@@ -365,6 +412,9 @@ void submit_frame(imgui::DrawData drawData) noexcept {
     if (deferFlush) {
       kartpad_deko_flush_if_deferred();
     }
+#endif
+#if defined(RL_NX_PCTEST) // RL-NX (Stage173)
+    if (shot.texture) pc_shot(shot, shotFrame);
 #endif
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);

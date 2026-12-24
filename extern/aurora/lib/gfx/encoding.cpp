@@ -260,7 +260,7 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
       .sceneConstantGroup = res.sceneConstantGroup.Get(), // RL-NX:
       .emptyTextures = gx::g_emptyTextureBindGroup.Get(),
       .indexBuffer = res.indexBuffer.Get(),
-      .directTexSets = frame.directTexSets.data(),
+      .directTexSets = frame.directTexSets.table(),
       .directTexSetCount = static_cast<uint32_t>(frame.directTexSets.size()),
   });
   const auto& size = info.colorAttachments[SceneColorAttachmentIndex].size;
@@ -318,7 +318,7 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
       const uint32_t directTexId = scene ? 0u : data.bindGroups.directTexSetId;
       const WGPUBindGroup texRaw = scene ? scene_draw_payload(command.data.draw).textureGroup.Get() :
           (directTexId == 0 && data.bindGroups.textureBindGroup) ? find_bind_group_raw(data.bindGroups.textureBindGroup) : nullptr;
-      kd::direct::gx_draw({
+      kd::direct::GxDraw native{
           .main = pipePtr->main.Get(),
           .prepass = pipePtr->prepass.Get(),
           .textures = texRaw,
@@ -339,7 +339,23 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
           .instanceCount = data.instanceCount,
           .blendConstant = data.dstAlpha != UINT32_MAX,
           .blendAlpha = data.dstAlpha == UINT32_MAX ? 0.f : data.dstAlpha / 255.f,
-      });
+      };
+      if (!kd::direct::gx_draw(native) || !data.immediateData.tileRecords || scene) break;
+      // RL-NX (Stage173): the tile draw's other textures
+      for (uint32_t k = 0; k < data.vertRange.size; ++k) {
+        const auto& part = frame.drawParts[data.vertRange.offset + k];
+        if (part.texSet && !native.prepass) {
+          kd::direct::gx_part(part.texSet, part.first, part.count);
+          continue;
+        }
+        native.directTexSetId = part.texSet;
+        native.textures = part.texSet ? nullptr : find_bind_group_raw(part.bindGroup);
+        native.bindTextures = true;
+        native.indexOffset = data.idxRange.offset + part.first * 2u;
+        native.indexCount = part.count;
+        native.blendConstant = false;
+        kd::direct::gx_draw(native);
+      }
     } break;
     case CommandType::DebugMarker:
     case CommandType::CustomDraw:
@@ -351,9 +367,7 @@ bool render_native_gx(const wgpu::CommandEncoder& encoder, const wgpu::RenderPas
 }
 #endif
 
-#ifdef AURORA_GFX_DEKO3D
 thread_local const FramePacket* g_fallbackEncodingFrame = nullptr;
-#endif
 
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
   ZoneScoped;
@@ -420,15 +434,11 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   if (!render_native_gx(cmd, renderPassDescriptor, frame, passInfo, label.c_str()))
 #endif
   {
-#ifdef AURORA_GFX_DEKO3D
     g_fallbackEncodingFrame = &frame;
-#endif
     auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
     render_pass(pass, frame, passInfo);
     pass.End();
-#ifdef AURORA_GFX_DEKO3D
     g_fallbackEncodingFrame = nullptr;
-#endif
   }
 
   if (passInfo.resolveTarget) {
@@ -613,6 +623,13 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   }
 }
 } // namespace
+
+// RL-NX (Stage173): a tile draw's further parts (WebGPU path), while its frame is being encoded
+TilePart tile_part(uint32_t i) noexcept {
+  if (!g_fallbackEncodingFrame || i >= g_fallbackEncodingFrame->drawParts.size()) return {};
+  const auto& p = g_fallbackEncodingFrame->drawParts[i];
+  return {p.bindGroup, p.texSet, p.first, p.count};
+}
 
 #ifdef AURORA_GFX_DEKO3D
 const ::kd::direct::DirectTexSet* fallback_direct_tex_set(uint32_t id) noexcept {

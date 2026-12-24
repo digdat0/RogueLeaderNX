@@ -70,7 +70,7 @@ def run(args):
         check()
         bot.shot(folder / 'before.jpg')
         debug = args.build >= 4865
-        for button in (('MINUS','DRIGHT','DUP','A') if debug else ('MINUS','DUP','A')):
+        for button in (('MINUS','DLEFT','DUP','A') if debug else ('MINUS','DUP','A')):
             if debug and button == 'A' and not replay_selected(initial.read_bytes(), get(args, 'log.txt')):
                 raise RuntimeError('Debug INPUT REPLAY selection unconfirmed. Check R2_DEBUG_MENU and console.')
             check()

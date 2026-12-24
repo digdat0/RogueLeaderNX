@@ -1,6 +1,6 @@
 #include "regs.hpp"
 #include "command_processor.hpp" // RL-NX (Stage161c): flush_mtx_batch
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -1018,19 +1018,30 @@ void handle_cp(u8 addr, u32 value) noexcept {
 }
 
 bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
+#if defined(RL_NX_PCTEST) // RL-NX (Stage175): R2_XF_LOG=1: matrix writes that are not one whole matrix, once per address and length
+  static const bool xfLog = std::getenv("R2_XF_LOG") != nullptr;
+  if (xfLog && addr < 0x600 && (addr < 0x400 || addr >= 0x500 ? addr % 12 != 0 || len != 12 : (addr - 0x400) % 9 != 0 || len != 9)) {
+    static u64 seen[0x600]{};
+    if (!(seen[addr] >> std::min(len, 63u) & 1u)) { seen[addr] |= u64(1) << std::min(len, 63u); Log.warn("xf part: address {:03X} ({}) length {}", addr, addr, len); }
+  }
+#endif
   if (addr < 0x78) {
     // Position matrices (0x0000-0x0077)
     u32 mtxIdx = addr / 12;
     u32 startOffset = addr % 12;
     CHECK(mtxIdx < MaxPnMtx, "XF: PosMtx copy oob? Should never happen; mtxIdx={}", mtxIdx);
-    CHECK(startOffset == 0 && len == 12, "XF: PosMtx sub-copy unsupported: offs={}, len={}", startOffset, len);
+    // RL-NX (Stage175): exactly the words that were sent. Since Stage 103 this always took 12, but Hoth's terrain writes 4
+    // (the tile's x row) or 8 (x and y) at row 25: the rest came from whatever followed in the buffer. A tile on the same
+    // line as the one before lost its y row and showed a hard-edged square of the wrong rock or snow, different every frame.
+    // As before, the start row within the matrix is dropped (the shader drops it too).
+    len = std::min(len, 12u);
     // RL-NX (Stage103/133): NEON bswap + XOR-OR change detect on AArch64.
     u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].pos);
     u32 diff = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     if (e == std::endian::big) [[likely]] {
       uint32x4_t dAcc = vdupq_n_u32(0);
-      for (u32 i = 0; i < 12; i += 4) {
+      for (u32 i = 0; i + 4 <= len; i += 4) {
         uint8x16_t raw = vld1q_u8(data + i * 4);
         uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(raw));
         uint32x4_t cur = vld1q_u32(flat + i);
@@ -1038,19 +1049,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         vst1q_u32(flat + i, w);
       }
       diff = vmaxvq_u32(dAcc);
-    } else {
-      uint32x4_t dAcc = vdupq_n_u32(0);
-      for (u32 i = 0; i < 12; i += 4) {
-        uint32x4_t w = vld1q_u32(reinterpret_cast<const u32*>(data + i * 4));
-        uint32x4_t cur = vld1q_u32(flat + i);
-        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
-        vst1q_u32(flat + i, w);
-      }
-      diff = vmaxvq_u32(dAcc);
-    }
-#else
-    if (e == std::endian::big) [[likely]] {
-      for (u32 i = 0; i < 12; i++) {
+      for (u32 i = len & ~3u; i < len; ++i) {
         u32 w;
         std::memcpy(&w, data + i * 4, 4);
         w = __builtin_bswap32(w);
@@ -1058,7 +1057,32 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
         flat[i] = w;
       }
     } else {
-      for (u32 i = 0; i < 12; i++) {
+      uint32x4_t dAcc = vdupq_n_u32(0);
+      for (u32 i = 0; i + 4 <= len; i += 4) {
+        uint32x4_t w = vld1q_u32(reinterpret_cast<const u32*>(data + i * 4));
+        uint32x4_t cur = vld1q_u32(flat + i);
+        dAcc = vorrq_u32(dAcc, veorq_u32(cur, w));
+        vst1q_u32(flat + i, w);
+      }
+      diff = vmaxvq_u32(dAcc);
+      for (u32 i = len & ~3u; i < len; ++i) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    }
+#else
+    if (e == std::endian::big) [[likely]] {
+      for (u32 i = 0; i < len; i++) {
+        u32 w;
+        std::memcpy(&w, data + i * 4, 4);
+        w = __builtin_bswap32(w);
+        diff |= (flat[i] ^ w);
+        flat[i] = w;
+      }
+    } else {
+      for (u32 i = 0; i < len; i++) {
         u32 w;
         std::memcpy(&w, data + i * 4, 4);
         diff |= (flat[i] ^ w);
@@ -1086,7 +1110,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     // RL-NX (Stage103/154): NEON bswap + XOR-OR change detect on AArch64 for texMtx (4/8/12 words).
     u32* flat = reinterpret_cast<u32*>(&g_gxState.texMtxs[mtxIdx]);
     u32 diff = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     if (e == std::endian::big) [[likely]] {
       uint32x4_t dAcc = vdupq_n_u32(0);
       u32 i = 0;
@@ -1168,7 +1192,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     // RL-NX (Stage103/162): NEON 3x3 -> 3x4 bulk u32 copy + XOR-OR change detect on AArch64.
     u32* flat = reinterpret_cast<u32*>(&g_gxState.pnMtx[mtxIdx].nrm);
     u32 diff = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     if (e == std::endian::big) [[likely]] {
       const uint32x4_t r0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data)));
       const uint32x4_t r1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 12)));
@@ -1227,7 +1251,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     // RL-NX (Stage103/162): NEON bswap + XOR-OR change detect on AArch64 for ptTexMtx (12 words).
     u32* flat = reinterpret_cast<u32*>(&g_gxState.ptTexMtxs[mtxIdx]);
     u32 diff = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
     if (e == std::endian::big) [[likely]] {
       uint32x4_t dAcc = vdupq_n_u32(0);
       for (u32 i = 0; i < 12; i += 4) {
@@ -1295,7 +1319,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     static u32 s_lightRaw[8][16]{};
     static u8 s_lightRawValid[8]{};
     if (startOffset == 0 && len == 16 && e == std::endian::big && s_lightRawValid[lightIdx]) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(RL_NX_PC_NEON)
       const uint32x4_t d0 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 0)), vld1q_u32(s_lightRaw[lightIdx] + 0));
       const uint32x4_t d1 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 16)), vld1q_u32(s_lightRaw[lightIdx] + 4));
       const uint32x4_t d2 = veorq_u32(vld1q_u32(reinterpret_cast<const u32*>(data + 32)), vld1q_u32(s_lightRaw[lightIdx] + 8));

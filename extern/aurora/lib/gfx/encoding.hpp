@@ -24,6 +24,8 @@ const clear::DrawData& clear_draw_payload(DrawCommand& draw) noexcept; // RL-NX:
 void encode_op(wgpu::CommandEncoder& encoder, FramePacket& frame, const FrameOp& op);
 }
 
+struct TilePart { uint64_t bindGroup = 0; uint32_t texSet = 0, first = 0, count = 0; }; // RL-NX (Stage173)
+TilePart tile_part(uint32_t index) noexcept;
 #ifdef AURORA_GFX_DEKO3D
 const ::kd::direct::DirectTexSet* fallback_direct_tex_set(uint32_t id) noexcept;
 #endif

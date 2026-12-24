@@ -42,6 +42,8 @@ struct DirectTexSet {
   std::array<WGPUSampler, 8> samplers{};
 };
 
+inline constexpr uint32_t kTexSetChunk = 512; // RL-NX (Stage173): sets per block; blocks never move
+
 // One GX draw as Aurora's gx::render would issue it: the pipeline (plus an optional depth prepass
 // pipeline drawn first with the same state), the texture group, the offset of its uniforms in the
 // pass's uniform buffer, its index range and immediate data, and the blend constant for destination
@@ -83,7 +85,7 @@ struct PassResources {
   WGPUBindGroup sceneConstantGroup = nullptr; // RL-NX: Same frame storage, distinct schema.
   WGPUBindGroup emptyTextures = nullptr;
   WGPUBuffer indexBuffer = nullptr;
-  const DirectTexSet* directTexSets = nullptr; // RL-NX (Stage133): Frame-owned DirectTexSet table.
+  const std::unique_ptr<DirectTexSet[]>* directTexSets = nullptr; // RL-NX (Stage173): blocks of kTexSetChunk. RL-NX (Stage133): Frame-owned DirectTexSet table.
   uint32_t directTexSetCount = 0;
 };
 
@@ -92,7 +94,10 @@ void retain_buffer_lifetime(WGPUBuffer buffer, std::shared_ptr<const void> lifet
 void begin_pass(WGPUCommandEncoder encoder, const PassDesc& desc, const PassResources& res);
 void set_viewport(float x, float y, float w, float h, float minDepth, float maxDepth);
 void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void gx_draw(const GxDraw& draw);
+bool gx_draw(const GxDraw& draw);
+// RL-NX (Stage173): the last gx_draw again (one without a prepass) with another texture set and index range. gx_draw returns
+// false when it dropped its draw: no part may follow then.
+void gx_part(uint32_t directTexSetId, uint32_t firstIndex, uint32_t indexCount);
 void clear_draw(const ClearDraw& draw);
 void end_pass();
 void end_frame(); // RL-NX (Stage132): Flush per-frame pipe/tex/buf caches after queue submit replay.
