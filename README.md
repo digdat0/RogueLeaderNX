@@ -94,18 +94,18 @@ The game's own maximum is 60 FPS. Pauses and loading are left out.
 | Tatooine Training | 58.9 |
 | Death Star Attack | 59.8 |
 | Ison Corridor Ambush | 59.9 |
-| Battle of Hoth | 58.9 |
+| Battle of Hoth | 59.0 |
 | Prisons of the Maw | 59.6 |
 | Razor Rendezvous | 59.8 |
-| Vengeance on Kothlis | 56.2 |
-| Imperial Academy Heist | 59.1 |
+| Vengeance on Kothlis | 59.9 |
+| Imperial Academy Heist | 59.8 |
 | Raid on Bespin | 59.5 |
 | Battle of Endor | 59.8 |
 | Strike at the Core | 55.6 |
 | *Bonus:* Death Star Escape | 59.8 |
 | *Bonus:* Asteroid Field | 59.5 |
 | *Bonus:* Triumph of the Empire | 59.9 |
-| *Bonus:* Revenge on Yavin | 40.7 |
+| *Bonus:* Revenge on Yavin | 56.8 |
 | *Bonus:* Endurance | 59.8 |
 
 ## HD textures
