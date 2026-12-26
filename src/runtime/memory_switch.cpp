@@ -24,6 +24,10 @@
 
 extern "C" void rl_nx_prof_anchor(void);  // prof_switch.cpp: the address anchor the reports subtract (RL-NX Stage 16f: moved up)
 namespace rt {
+#if defined(R2_DECOMP)
+extern const u8 g_decompData[];  // RL-NX (Stage185)
+extern const u32 g_decompDataSize, g_decompFunctions;
+#endif
 bool stallTraceOn(); // RL-NX: existing watchdog getter.
 
 // RL-NX (9.38): hidden so the guest accessors reach it with adrp + ldr instead of a GOT load (see ctx.h).
@@ -1054,6 +1058,11 @@ bool memInit() {
 #endif
     s_stacks = allocAligned(u64(kMaxFibers) * kFiberStackSize, 0x1000);
     if (!s_stacks) return false;
+#if defined(R2_DECOMP)
+    // RL-NX (Stage185): trial only: constants of the decompilation's functions that have no place in the game
+    memcpy(memPtr(0x8F190000u), g_decompData, g_decompDataSize);
+    logf("mem", "game code: %u functions from the decompilation, the rest recompiled", g_decompFunctions);
+#endif
     logf("mem", "guest RAM %p (%u MiB, 0x%08X-0x%08X), stacks %p (%u x %u KiB), locked cache %p", g_ram,
          kGuestRamSize >> 20, kGuestRamBase, kGuestRamBase + kGuestRamSize - 1, s_stacks, kMaxFibers,
          unsigned(kFiberStackSize >> 10), s_lockedCache);

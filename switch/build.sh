@@ -101,6 +101,7 @@ RUN+=("RL_NX_THINLTO=${RL_NX_THINLTO:-0}")
     -DRL_NX_GAME_PIC="${RL_NX_GAME_PIC:-}" \
     -DRL_NX_GAME_INLINE="${RL_NX_GAME_INLINE:-}" \
     -DRL_NX_SECTION_ORDER="${RL_NX_SECTION_ORDER:-}" \
+    -DRL_NX_GENDIR="${RL_NX_GENDIR:+$(cygpath -u "$RL_NX_GENDIR")}" \
     -DMELEE_AURORA_SOURCE="$(cygpath -u "$PWD")/$AURORA_SRC"
 N=$(cat build-switch/build_number.txt 2>/dev/null || echo 0); N=$((N+1)); echo "$N" > build-switch/build_number.txt
 echo "#define RL_NX_BUILD_NUMBER $N" > build-switch/build_number.h
@@ -111,6 +112,8 @@ touch switch/src/main_switch.cpp # boot.txt / stdout.log build stamp = this buil
 # miscompile).
 if [ "${RL_NX_NO_RESTRICT:-0}" = 0 ]; then
   py -3 -I switch/tools/patch-gen-restrict.py build-switch/gen
+  # RL-NX (Stage185): the folder of a decompilation test build too
+  [ -z "${RL_NX_GENDIR:-}" ] || py -3 -I switch/tools/patch-gen-restrict.py "$RL_NX_GENDIR"
 else
   py -3 -I switch/tools/patch-gen-restrict.py build-switch/gen --undo
 fi

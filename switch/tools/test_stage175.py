@@ -96,8 +96,8 @@ def rules():
     rd = lambda n: (gx / n).read_text(encoding='utf8')
     regs, cp, cfg = rd('regs.cpp'), rd('command_processor.cpp'), rd('gx.cpp')
     def holds(kind, r):
-        e = re.search(r'constexpr bool holds_%s\(uint32_t r\) \{ return (.*?); \}' % kind, cp).group(1)
-        e = e.replace('&&', ' and ').replace('||', ' or ').replace('XfRegCount', '0x58')
+        e = re.search(r'constexpr bool holds_%s\(uint32_t r\) \{ return (.*?); \}' % kind, rd('native_translator.hpp')).group(1)  # RL-NX (Stage190): moved there
+        e = e.replace('&&', ' and ').replace('||', ' or ').replace('kXfRegs190', '0x58')
         return eval(re.sub(r'(0x[0-9A-Fa-f]+|\d+)u\b', r'\1', e), {'r': r})
     # what regs.cpp and command_processor.cpp forget on the side, or never compare, must always be forwarded
     n = 0

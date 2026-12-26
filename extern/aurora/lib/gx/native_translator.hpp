@@ -34,6 +34,31 @@ namespace detail {
 extern uint64_t sSourceCommands;
 extern std::atomic<uint64_t> sSourceCommandsPub;
 }
+// RL-NX (Stage175, moved here in Stage190): the register values the graphics thread will hold once it has applied everything sent
+// so far. Written by the bridge only (command_processor.cpp bp/cp/xf/tiles).
+namespace detail {
+constexpr uint32_t kXfRegs190 = 0x58;
+struct SentState {
+  uint32_t bp[256];
+  uint64_t cp[256], xf[kXfRegs190]; // bit 32: known
+  bool maskFull;                    // BP FE has no partial mask waiting for the next write
+  SentState() { forget(); }
+  void forget() {
+    for (uint32_t r = 0; r < 256; ++r) bp[r] = ~(r << 24); // never a value of this register
+    for (auto& v : cp) v = 0;
+    for (auto& v : xf) v = 0;
+    maskFull = false;
+  }
+};
+extern SentState sSent;
+extern uint64_t sDropped175[4]; // BP, CP, XF, failed checks
+extern const bool sRepeatLive;  // repeats may be turned away early (R2_STATE_DROP not 0, no R2_STATE_VERIFY)
+constexpr uint64_t kKnown175 = uint64_t(1) << 32;
+constexpr bool holds_bp(uint32_t r) { return r != 0 && r != 0x45 && r != 0x52 && r != 0x65 && r != 0x66 && r != 0xFE; }
+constexpr bool holds_cp(uint32_t r) { return r != 0x30 && (r & 0xF0u) != 0xA0u; }
+constexpr bool holds_xf(uint32_t r) { return r < kXfRegs190 && r != 0x09 && r != 0x18 && r != 0x3F && (r < 0x1A || r > 0x26); }
+uint32_t pending_bytes() noexcept; // R2_REPEAT_VERIFY (PC program)
+}
 inline void source_command() noexcept {
   const uint64_t n = ++detail::sSourceCommands;
   if ((n & 255u) == 0) [[unlikely]] detail::sSourceCommandsPub.store(n, std::memory_order_relaxed);

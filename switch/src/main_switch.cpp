@@ -16,6 +16,7 @@
 #include <zlib.h>    // RL-NX (Stage133): crc32 for initial_cache.bin verification
 #include <zstd.h>    // RL-NX (Stage133): streaming zstd extraction of initial_cache.bin
 
+#include "settings_repair.h" // RL-NX (Stage187): missing or zeroed speed rows in settings.cfg
 #include "hd_auto.h"       // RL-NX (Stage179): HD TEXTURES on by itself when a pack is there
 #include "hw/musyx_dsp.h"  // rt::audio::init (the MusyX/DSP interface this file provides)
 #include "log_switch.h"  // melee_nx_log_capture_stdio: stdout/stderr -> logs/log.txt on the SD card
@@ -70,6 +71,8 @@ int s_screenFd = -1;
 // reads them, and every line that is set is logged, so a log always says how a build was run.
 // RL-NX (v0.2.0): Embedded verified optimal settings, extracted to config/settings.cfg
 // on first boot if the file does not yet exist. Deleting config/settings.cfg restores these.
+// RL-NX (Stage188): only the player's rows go into the file (settings_repair.h); the others are the built-in values, which a
+// file can change only while R2_DEBUG_MENU=1.
 #define RL_NX_DEFAULTS_VERSION "1.0.0"  // RL-NX (Stage176): the release these defaults belong to
 static constexpr const char kDefaultSettingsCfg[] =
     "# RogueLeader-NX v" RL_NX_DEFAULTS_VERSION " optimized default settings\n"
@@ -144,25 +147,62 @@ static constexpr const char kDefaultSettingsCfg[] =
     "R2_GX_TRANSLATOR=1\n"
     "R2_GX_SCHEDULED=1\n"
     "R2_GX_MESHES=1\n"
-    "R2_NATIVE_SCENE=0\n";
+    "R2_NATIVE_SCENE=0\n"
+    "R2_SETTINGS_REPAIR=1\n";  // RL-NX (Stage187): nothing to repair in a new file
 
 void loadOptions() {
     // RL-NX (2026-11-27): config/settings.cfg is the one options file (boot.cfg and menu.cfg are gone). The - menu rows
     // are written into it by the game; any other R2_* line (R2_DEBUG_MENU=1, diagnostics) is kept as written.
     // RL-NX (v0.2.0): If config/settings.cfg does not exist yet, extract the embedded optimized defaults.
-    FILE* f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
-    if (!f) {
-        if (FILE* wf = fopen(RL_SD_ROOT "/config/settings.cfg", "wb")) {
-            fwrite(kDefaultSettingsCfg, 1, sizeof(kDefaultSettingsCfg) - 1, wf);
+    // RL-NX (Stage187): an existing file gets its missing rows and, once, its speed switches back (settings_repair.h). If
+    // the card cannot be written the same values still apply to this run.
+    static constexpr const char* kPath = RL_SD_ROOT "/config/settings.cfg";
+    static constexpr const char* kTmp = RL_SD_ROOT "/config/settings.cfg.tmp";
+    std::string text;
+    bool existed = false;
+    if (FILE* f = fopen(kPath, "rb")) {
+        existed = true;
+        char part[1024];
+        size_t n;
+        while ((n = fread(part, 1, sizeof part, f)) > 0) text.append(part, n);
+        const bool bad = ferror(f) != 0;
+        fclose(f);
+        if (bad) {
+            rt::logf("opts", "config/settings.cfg could not be read: defaults for this run, file left alone");
+            text.clear();
+        }
+        const rlnx::settings_repair::Result fixed = rlnx::settings_repair::repair(text, kDefaultSettingsCfg);
+        text = fixed.run;
+        if (fixed.changed && !bad) {
+            bool ok = false;
+            if (FILE* wf = fopen(kTmp, "wb")) {
+                ok = fwrite(fixed.text.data(), 1, fixed.text.size(), wf) == fixed.text.size();
+                ok = fclose(wf) == 0 && ok;
+            }
+            if (ok) {
+                remove(kPath);  // Horizon's rename does not replace an existing file
+                ok = rename(kTmp, kPath) == 0;
+            }
+            rt::logf("opts", "settings repair: %d missing rows added, %d speed switches turned back on, %d rows now built in taken out%s",
+                     fixed.added, fixed.raised, fixed.removed,
+                     ok ? "" : " (could not be saved)");
+        }
+    }
+    if (!existed) {
+        const rlnx::settings_repair::Result fresh = rlnx::settings_repair::repair("# RogueLeader-NX settings\n", kDefaultSettingsCfg);
+        text = fresh.run;
+        if (FILE* wf = fopen(kPath, "wb")) {
+            fwrite(fresh.text.data(), 1, fresh.text.size(), wf);
             fclose(wf);
             rt::logf("opts", "extracted default optimized config/settings.cfg (v" RL_NX_DEFAULTS_VERSION ")");
         }
-        f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
-        if (!f) return;
     }
-    char line[1024]; // RL-NX: Stage 48 full campaign address-disable list.
-    while (fgets(line, sizeof line, f)) {
-        char* p = line;
+    for (size_t at = 0; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == text.npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        char* p = line.data();
         while (*p == ' ' || *p == '\t') p++;
         if (!*p || *p == '#' || *p == '\n' || *p == '\r') continue;
         char* eq = strchr(p, '=');
@@ -176,7 +216,6 @@ void loadOptions() {
         setenv(key, val, 1);
         rt::logf("opts", "%s=%s", key, val);
     }
-    fclose(f);
 }
 
 // The boot report: the lines the screen shows, mirrored into the log through printf once stdout is

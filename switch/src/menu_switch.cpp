@@ -31,6 +31,7 @@
 
 #include "input_tape.h" // RL-NX: plain API, no ctx.h in GCC menu.
 #include "hotkeys.h"  // RL-NX: the - menu's presses (SDL path)
+#include "settings_repair.h"  // RL-NX (Stage188): which rows are the player's
 #include "settings.h"  // RL-NX (Stage176): cheats, skips and stick settings the game code reads
 #include "gfx/bridge_timing.h"  // RL-NX: the worker timing switch.
 #include "native_jobs.h" // RL-NX: independent native array workers.
@@ -410,7 +411,9 @@ void savePrefs() {
         return;
     }
     fprintf(f, "# RL-NX - settings. The - menu rows are written by the game whenever one is switched; other R2_* lines are kept as written.\n");
-    for (int i = 0; i < kRowCount; i++) fprintf(f, "%s=%d\n", kPrefKeys[i], s_on[i].load(std::memory_order_relaxed) ? 1 : 0);
+    // RL-NX (Stage188): the built-in switches are written only while the Debug tab is shown
+    const bool debug = envOn("R2_DEBUG_MENU");
+    for (int i = 0; i < kRowCount; i++) if (debug || rlnx::settings_repair::playerRow(kPrefKeys[i])) fprintf(f, "%s=%d\n", kPrefKeys[i], s_on[i].load(std::memory_order_relaxed) ? 1 : 0);
     fprintf(f, "R2_RESOLUTION=%s\n", rlnx::resolution::kOptions[resolutionIndex()].key);  // RL-NX (Stage170)
     {  // RL-NX (Stage176)
         const rt::settings::Settings& s = rt::settings::get();
@@ -619,6 +622,7 @@ void menuLoadPrefs() {
     FILE* f = fopen(kPrefPath, "r");
     if (!f) return;
     char line[128], used[256] = {};
+    const bool debug = envOn("R2_DEBUG_MENU");  // RL-NX (Stage188): loadOptions has set it from the same file
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '=');
         if (line[0] == '#' || !eq) continue;
@@ -627,6 +631,7 @@ void menuLoadPrefs() {
         if (strcmp(line, "R2_DEBUG_MENU") == 0) setenv(line, v ? "1" : "0", 1);  // RL-NX: the Debug tab stays shown
         for (int i = 0; i < kRowCount; i++) {
             if (strcmp(line, kPrefKeys[i]) != 0) continue;
+            if (!debug && !rlnx::settings_repair::playerRow(kPrefKeys[i])) continue;  // RL-NX (Stage188): built in
             s_bootPref[i] = v;
             if (i != kProfiler) setenv(kPrefKeys[i], v ? "1" : "0", 1);
             const size_t n = strlen(used);

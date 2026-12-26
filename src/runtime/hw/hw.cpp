@@ -9,6 +9,7 @@ extern "C" void rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): file-scope decl
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>  // RL-NX (Stage187)
 #include <condition_variable>
 #include <ctime>
 #include <mutex>
@@ -19,7 +20,7 @@ extern "C" void rlnxNativeCore2WaitAsync(); // RL-NX (Stage162): file-scope decl
 #include <vector>
 #include <unordered_map>
 #if defined(__SWITCH__)
-extern "C" void melee_nx_perf_background_thread(const char* name);
+extern "C" void rlnxDiscThreadStarted(void);  // RL-NX (Stage187): perf_switch.cpp
 extern "C" volatile unsigned long long g_rlLoadTick;  // RL-NX (Stage182)
 volatile unsigned long long g_rlLoadTick = 0;         // when the game last read a big piece of a file (prof_switch.cpp)
 #endif
@@ -91,7 +92,7 @@ void piWrite(u32 off, u32 v) {
     case 0x04: pi_intmr = v; piUpdate(); break;
     case 0x0C: case 0x10: case 0x14: case 0x18: gxPiWrite(off, v); break;
     case 0x24:
-        logf("pi", "reset code write %08X (the game asked for a reset)", v);
+        logf("pi", "reset code write %08X (disc drive reset: the game does this when a read got no answer for 10 s)", v);  // RL-NX (Stage187): bit 2 is the drive
         break;
     default: break;
     }
@@ -282,6 +283,8 @@ void diUpdateIrq() {
 struct DiOp {
     bool active = false;
     u32 cmd0 = 0, off = 0, len = 0, mar = 0;
+    std::chrono::steady_clock::time_point asked{};  // RL-NX (Stage187)
+    bool slowLogged = false;
 } s_diOp;
 
 // RL-NX (Stage119/Lever C): Async DVD read worker on Core 0 eliminates 1.41 ms/f fsFileRead IPC stalls on Core 1.
@@ -303,7 +306,7 @@ struct DiAsyncReader {
         started = true;
         worker = std::thread([this] {
 #if defined(__SWITCH__)
-            melee_nx_perf_background_thread("dvd read");
+            rlnxDiscThreadStarted();  // RL-NX (Stage187): was melee_nx_perf_background_thread, below the renderer
 #endif
             for (;;) {
                 u64 reqOff = 0;
@@ -371,6 +374,11 @@ void onDi() {
         bool stillPending = false;
         if (!s_diAsync.tryConsume(off, dst, s_diOp.len, readOk, stillPending)) {
             if (stillPending) {
+                // RL-NX (Stage187): the game gives up after 10 s, so say it while it can still be seen in a log
+                if (!s_diOp.slowLogged && std::chrono::steady_clock::now() - s_diOp.asked > std::chrono::seconds(2)) {
+                    s_diOp.slowLogged = true;
+                    logf("dvd", "slow disc read: %X bytes at %llX still not here after 2 s", s_diOp.len, (unsigned long long)off);
+                }
                 schedule(EV_DI, tbNow() + kTbClock / 2000);  // +0.5 ms retry without blocking Core 1
                 return;
             }
@@ -399,7 +407,7 @@ void onDi() {
 void diStart() {
     const u32 cmd0 = di[DICMD0];
     const u32 cmd = cmd0 >> 24;
-    s_diOp = {true, cmd0, di[DICMD1], di[DILEN], di[DIMAR]};
+    s_diOp = {true, cmd0, di[DICMD1], di[DILEN], di[DIMAR], std::chrono::steady_clock::now()};
     u64 latencyTb = kTbClock / 2000;  // 0.5 ms command overhead
     switch (cmd) {
     case 0xA8:

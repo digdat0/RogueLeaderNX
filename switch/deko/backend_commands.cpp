@@ -1094,7 +1094,8 @@ void begin_pass_native(const wgpu::TextureView &view, const wgpu::TextureView &d
   // RL-NX diagnostic (R2_DRAW_LOG): every pass of the frame with the texture it draws into. The presented
   // image holding 30 rows of 480 means either the game draws the frame into a target other than the one
   // that is presented, or the presented target only receives part of it - this says which.
-  if (getenv("R2_DRAW_LOG")) {
+  static const bool logPasses = getenv("R2_DRAW_LOG") != nullptr; // RL-NX (Stage190): read once, not in every pass
+  if (logPasses) {
     static int passesLogged = 0;
     if (passesLogged < 40) {
       ++passesLogged;

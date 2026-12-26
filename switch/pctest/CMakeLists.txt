@@ -84,9 +84,15 @@ foreach(t aurora_core aurora_gx aurora_vi aurora_pad)
       "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include switch.h>")
   endif()
 endforeach()
-file(GLOB GEN "${ROOT}/build-switch/gen/*.cpp")
+# RL-NX (Stage185): GENDIR: another folder of generated code (the decompilation trial); it also turns on R2_DECOMP
+if(NOT GENDIR)
+  set(GENDIR "${ROOT}/build-switch/gen")
+else()
+  list(APPEND DEFS R2_DECOMP=1)
+endif()
+file(GLOB GEN "${GENDIR}/*.cpp")
 add_library(game STATIC ${GEN})
-target_include_directories(game PRIVATE ${PCINC} "${ROOT}/src/runtime" "${ROOT}/build-switch/gen")
+target_include_directories(game PRIVATE ${PCINC} "${ROOT}/src/runtime" "${GENDIR}")
 target_compile_definitions(game PRIVATE ${DEFS})
 target_compile_options(game PRIVATE ${OPTS})
 
@@ -99,7 +105,7 @@ endforeach()
 add_executable(rlnx_pc ${RT} "${ROOT}/src/common/disc_image.cpp" "${CMAKE_CURRENT_LIST_DIR}/pc_host.cpp"
   "${ROOT}/switch/src/host_switch.cpp" "${ROOT}/switch/src/runtime_switch.cpp" "${ROOT}/switch/src/boot_switch.cpp"
   "${ROOT}/switch/src/menu_switch.cpp" "${ROOT}/switch/src/perfmon_switch.cpp")
-target_include_directories(rlnx_pc PRIVATE ${PCINC} "${ROOT}/src/runtime" "${ROOT}/src/common" "${ROOT}/build-switch/gen" "${ROOT}/build-switch" "${ROOT}/extern/aurora/lib")
+target_include_directories(rlnx_pc PRIVATE ${PCINC} "${ROOT}/src/runtime" "${ROOT}/src/common" "${GENDIR}" "${ROOT}/build-switch" "${ROOT}/extern/aurora/lib")
 target_compile_definitions(rlnx_pc PRIVATE ${DEFS} RL_NX_VERSION="pctest")
 target_compile_options(rlnx_pc PRIVATE ${OPTS})
 target_link_libraries(rlnx_pc PRIVATE -Wl,--start-group game aurora::core aurora::gx aurora::vi aurora::pad -Wl,--end-group xxHash::xxhash

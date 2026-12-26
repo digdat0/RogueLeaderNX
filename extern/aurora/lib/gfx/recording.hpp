@@ -53,6 +53,7 @@ struct Job;
 }
 
 namespace aurora::gx { struct SceneDrawData; } // RL-NX: Leased immutable native packet.
+namespace aurora::gx { struct DrawData; } // RL-NX (Stage186)
 namespace aurora::gfx {
 // RL-NX: Reserve serially on the coordinator; workers only fill these disjoint stable spans.
 bool reserve_scene_constants(const gx::scene::ConstantLayout& layout, std::array<Range,5>& ranges, std::array<gx::scene::ConstantSpan,5>& spans);
@@ -146,6 +147,10 @@ template <typename DrawData>
 void push_draw_command(const DrawData& data); // RL-NX (Stage162): pass by const ref
 template <typename DrawData>
 DrawData* get_last_draw_command();
+#if defined(RL_NX_PCTEST)
+const uint8_t* recorded_bytes(bool storage, uint32_t offset) noexcept; // RL-NX (Stage186): checks only
+#endif
+gx::DrawData* last_gx_draw(bool indicesAtEnd) noexcept; // RL-NX (Stage186): the last command if it is a GX draw, tile and piece draws included
 bool append_tile_part(uint32_t tileRecords, BindGroupRef group, uint32_t texSet, uint32_t first, uint32_t count); // RL-NX (Stage173)
 template <typename PipelineConfig>
 PipelineRef pipeline_ref(const PipelineConfig& config);

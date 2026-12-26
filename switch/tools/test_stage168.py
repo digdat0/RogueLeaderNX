@@ -9,7 +9,11 @@ marks = cut(cp, "constexpr uint32_t kRefSupersededBit", "enum PendingTag")
 reserve = cut(cp, "static inline uint8_t* reserve_pending", "#ifdef __SWITCH__")
 pack = cut(cp, "static bool pack141(", "#endif")
 # RL-NX (Stage175): bp() drops repeated writes; the filter is compiled and exercised with it
-sent = "constexpr uint32_t XfRegCount = 0x58;\n" + cut(cp, "struct SentState {", "static void check_dropped(" if "static void check_dropped(uint32_t kind, uint32_t reg, uint32_t v);" in cp else "void check_dropped(")
+# RL-NX (Stage190): the table of sent registers and its rules live in native_translator.hpp now
+hdr = Path("extern/aurora/lib/gx/native_translator.hpp").read_text(encoding="utf-8")
+sent = "constexpr uint32_t XfRegCount = 0x58;\n" + cut(hdr, "constexpr uint32_t kXfRegs190", "uint32_t pending_bytes()") \
+    .replace("extern SentState sSent;", "SentState sSent;").replace("extern uint64_t sDropped175[4];", "uint64_t sDropped175[4]{};") \
+    .replace("extern const bool sRepeatLive;", "") + cut(cp, "const bool sDropOn175", "void check_dropped(")
 drop = cut(cp, "static inline void drop_repeat(", "void bp(uint32_t v) {")
 bp = cut(cp, "void bp(uint32_t v) {\n  if (sPending", "void cp(uint8_t reg")
 bp = sent + drop + bp
@@ -39,6 +43,7 @@ code = r'''
 #include <random>
 #include <span>
 #include <vector>
+#include "extern/aurora/lib/gx/tile_packet.hpp"
 #define __SWITCH__ 1
 #define __aarch64_test__ 1
 using u8=uint8_t;using s8=int8_t;using u16=uint16_t;using s16=int16_t;using u32=uint32_t;using s32=int32_t;using u64=uint64_t;
@@ -103,13 +108,21 @@ static void nbt(){
   }
   std::printf("nbt: %ld conversions bit-exact\n",n);
 }
-int main(int,char** v){ if(*v[1]=='r')references(); else nbt(); }
+// RL-NX (Stage186): a terrain packet changes texture addresses behind bp(); writing the old address again is then no repeat
+static void tile_address(){
+  const uint32_t a=0x94086340u,b=0x94012345u; struct{rlnx::tiles::Header h;rlnx::tiles::Texture t[2];rlnx::tiles::Tile q[2];} k{};
+  k.h.op=rlnx::tiles::kOpcode; k.h.groups=2; k.h.tiles=2; k.t[0].count=k.t[1].count=1; k.t[1].bp=b;
+  bp(a); bp(a); sPendingStateBytes=0; bp(a); assert(sPendingStateBytes==0);                        // a real repeat goes
+  tiles({reinterpret_cast<const uint8_t*>(&k),sizeof k}); sPendingStateBytes=0; sPendingRef=0;
+  bp(b); assert(sPendingStateBytes==0); bp(a); assert(sPendingStateBytes!=0); sPendingStateBytes=0; std::printf("tile address: kept\n");
+}
+int main(int,char** v){ if(*v[1]=='r')references(); else{tile_address(); nbt();} }
 '''
 gxx = "C:/msys64/ucrt64/bin/g++.exe"
 env = dict(os.environ, PATH="C:/msys64/ucrt64/bin;" + os.environ["PATH"])
 with tempfile.TemporaryDirectory() as d:
     p = Path(d); (p / "t.cpp").write_text(code, encoding="utf8")
-    subprocess.run([gxx, "-std=gnu++20", "-O2", "-w", str(p / "t.cpp"), "-o", str(p / "t.exe")], check=True, env=env)
+    subprocess.run([gxx, "-std=gnu++20", "-O2", "-w", "-I.", str(p / "t.cpp"), "-o", str(p / "t.exe")], check=True, env=env)
     running = [subprocess.Popen([str(p / "t.exe"), k], env=env) for k in "rn"]
     assert not any([r.wait(timeout=55) for r in running])
 print("Stage 168 host checks passed")

@@ -102,6 +102,7 @@ int rlnx_perf_threads(Handle* handles, const char** names, int max) {
 void melee_nx_perf_background_thread(const char* name) { rlPcThread(name); }
 void rlnxBridgeThreadStarted(void) { rlPcThread("gx_bridge"); }
 void rlnxDspThreadStarted(void) { rlPcThread("dsp_mix"); }
+void rlnxDiscThreadStarted(void) { rlPcThread("dvd_read"); }  // RL-NX (Stage187)
 // --- events ----------------------------------------------------------------------------------
 void ueventCreate(UEvent* e, bool autoclear) { e->impl = CreateEventW(nullptr, !autoclear, FALSE, nullptr); }
 void ueventSignal(UEvent* e) { if (e->impl) SetEvent(e->impl); }

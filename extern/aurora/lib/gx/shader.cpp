@@ -1,4 +1,5 @@
 #include "../gfx/hash.hpp"
+#include "piece_batch.hpp" // RL-NX (Stage186)
 #include "../gfx/resources.hpp" // RL-NX (Stage172): StorageBufferSize
 #include "../gfx/types.hpp"
 
@@ -993,6 +994,15 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   } else if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
     vtxXfrAttrsPre += "\n    let in_pnmtxidx = imm.current_pnmtx;";
   }
+  // RL-NX (Stage186): the vertex's piece record; its number inside the piece.
+  if (config.pieces) {
+    vtxXfrAttrsPre += fmt::format(
+        "\n    let piece = piece_word(vidx);"
+        "\n    let piece_vertices = min(abuf[piece + {}u], {}u);"
+        "\n    let piece_vtx = min(vidx - abuf[piece + {}u], 0xffffu);",
+        rlnx::pieces::kVertices, u32(gfx::VertexBufferSize) - 4u, rlnx::pieces::kFirst);
+    vidxAttr = "piece_vtx"sv;
+  }
   // RL-NX (Stage173): vidx = tile << 8 | row << 4 | column (tile_packet.hpp write_indices).
   if (config.tiles) {
     vtxXfrAttrsPre +=
@@ -1766,6 +1776,19 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     Log.info("Generated shader (hash {:x}): {}", hash, shaderSource);
   }
 
+  // RL-NX (Stage186): a piece draw takes every address from the record instead of the draw's immediates.
+  if (config.pieces) {
+    if (!info.mtxPool || config.tiles || config.lineMode != 0) std::abort();
+    const auto swap = [&](std::string_view from, const std::string& to) {
+      for (size_t i = shaderSource.find(from); i != std::string::npos; i = shaderSource.find(from, i + to.size()))
+        shaderSource.replace(i, from.size(), to);
+    };
+    swap("imm.vtx_start", "piece_vertices");
+    for (u32 a = 0; a < 12u; ++a)
+      swap(fmt::format("imm.array_start{}.{}", a / 4u, "xyzw"[a % 4u]),
+           fmt::format("min(abuf[piece + {}u], {}u)", rlnx::pieces::kArrays + a, u32(gfx::StorageBufferSize) - 4u));
+  }
+
   // RL-NX (Stage148): matrix pool. Every ubuf.postex_mtx[e] / ubuf.nrm_mtx[e] becomes a pool read.
   // The min() keeps the fixed-array clamping the old index had (postex 0-20, nrm 0-9).
   if (info.mtxPool) {
@@ -1783,12 +1806,21 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
     };
     // RL-NX (Stage156): pass vidx into pool_postex/pool_nrm so ubuf.mtx_idx[7u].w can point to a
     // per-4-vertex abuf[] matrix-offset table ([slot, word0, word1, ...]) for merged multi-tile draws.
-    route("ubuf.postex_mtx[", "pool_postex(vidx, ");
-    route("ubuf.nrm_mtx[", "pool_nrm(vidx, ");
+    route("ubuf.postex_mtx[", config.pieces ? "pool_postex(piece, " : "pool_postex(vidx, "); // RL-NX (Stage186)
+    route("ubuf.nrm_mtx[", config.pieces ? "pool_nrm(piece, " : "pool_nrm(vidx, ");
     // RL-NX (Stage172): every index is bounded. Two Hoth crashes read abuf[1.0f as u32] (a GPU page fault that ends
     // the game). The table's first word is slot | entries << 8, so a vertex past the table takes the last entry,
     // and no value read from a buffer can leave the storage buffer. A wrong value costs one misplaced draw.
     constexpr u32 kStorageWords = u32(gfx::StorageBufferSize / sizeof(u32));
+    if (config.pieces) // RL-NX (Stage186): vidx is the record here
+      shaderSource += fmt::format(
+          "\nfn piece_word(vidx: u32) -> u32 {{"
+          "\n    return min(abuf[min(imm.tile_records + (vidx >> 2u), {0}u)], {1}u);"
+          "\n}}"
+          "\nfn pool_mtx(vidx: u32, e: u32) -> mat3x4f {{"
+          "\n    let o = min(abuf[vidx + e], {2}u);",
+          kStorageWords - 1u, kStorageWords - rlnx::pieces::kWords, kStorageWords - 12u);
+    else
     shaderSource += fmt::format(
         "\nfn pool_mtx(vidx: u32, e: u32) -> mat3x4f {{"
         "\n    let bb = min(ubuf.mtx_idx[7u].w, {}u);"

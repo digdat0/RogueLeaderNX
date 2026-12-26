@@ -204,12 +204,14 @@ void runDisplayList(u32 addr, u32 size, int depth);
 // RL-NX (9.57/Stage131): a CP register write (opcode 0x08) as it affects command lengths.
 // Only VCD (0x50/0x60) and VAT (0x70..0x97) affect vertex sizes; array base/stride (0xA0..0xBF) and
 // matrix index (0x30) do not, so avoid invalidating s.vsOk on them.
+// RL-NX (Stage190): an equal value leaves the computed sizes standing; the game repeats its formats for nearly every object.
 void cpVtxWrite(VtxState& s, u8 reg, u32 v) {
-    if (reg == 0x50) { s.vcdLo = v; s.vsOk = 0; }
-    else if (reg == 0x60) { s.vcdHi = v; s.vsOk = 0; }
-    else if ((reg & 0xF8) == 0x70) { s.vatA[reg & 7] = v; s.vsOk &= u8(~(1u << (reg & 7))); }
-    else if ((reg & 0xF8) == 0x80) { s.vatB[reg & 7] = v; s.vsOk &= u8(~(1u << (reg & 7))); }
-    else if ((reg & 0xF8) == 0x90) { s.vatC[reg & 7] = v; s.vsOk &= u8(~(1u << (reg & 7))); }
+    const auto put = [&s, v](u32& at, u8 keep) { if (at != v) { at = v; s.vsOk &= keep; } };
+    if (reg == 0x50) put(s.vcdLo, 0);
+    else if (reg == 0x60) put(s.vcdHi, 0);
+    else if ((reg & 0xF8) == 0x70) put(s.vatA[reg & 7], u8(~(1u << (reg & 7))));
+    else if ((reg & 0xF8) == 0x80) put(s.vatB[reg & 7], u8(~(1u << (reg & 7))));
+    else if ((reg & 0xF8) == 0x90) put(s.vatC[reg & 7], u8(~(1u << (reg & 7))));
 }
 
 struct Recent {  // last commands, for desync reports
@@ -572,6 +574,10 @@ void execute(const u8* p, size_t len, int depth) {
 // RL-NX (Stage132): Direct worker-only sink entry point (gx_bridge.cpp) bypasses indirect s_sink + bridgeSink TLS check.
 extern "C" void rlnxOnCommandFast(const u8* cmd, u32 len);
 
+// RL-NX (Stage190): gx_bridge.cpp: this register write changes nothing on either side; it needs no further handling.
+extern "C" bool rlnxRepeatBp(const u8* cmd);
+extern "C" bool rlnxRepeatCp(const u8* cmd);
+extern "C" bool rlnxRepeatXf(const u8* cmd);
 static inline void callSinkFast(const u8* p, u32 len) {
     if (s_gpAsync) [[likely]] rlnxOnCommandFast(p, len);
     else s_sink(p, len);
@@ -649,7 +655,7 @@ void runDisplayList(u32 addr, u32 size, int depth) {
                 const u8 reg = base[pos + 1];
                 if (reg != 0x45 && reg != 0x47 && reg != 0x48) [[likely]] {
                     s_stats.bp++;
-                    callSinkFast(base + pos, 5u);
+                    if (!s_gpAsync || !rlnxRepeatBp(base + pos)) callSinkFast(base + pos, 5u); // RL-NX (Stage190)
                     pos += 5;
                     continue;
                 }
@@ -662,7 +668,7 @@ void runDisplayList(u32 addr, u32 size, int depth) {
                 const size_t len = 5 + 4 * size_t((be32(base + pos + 1) >> 16) + 1);
                 if (len > avail) break;
                 s_stats.xf++;
-                callSinkFast(base + pos, u32(len));
+                if (len != 9 || !s_gpAsync || !rlnxRepeatXf(base + pos)) callSinkFast(base + pos, u32(len)); // RL-NX (Stage190)
                 pos += len;
                 continue;
             }
@@ -670,7 +676,7 @@ void runDisplayList(u32 addr, u32 size, int depth) {
                 if (avail < 6) break;
                 s_stats.cp++;
                 cpVtxWrite(s_vtx, base[pos + 1], be32(base + pos + 2));
-                callSinkFast(base + pos, 6u);
+                if (!s_gpAsync || !rlnxRepeatCp(base + pos)) callSinkFast(base + pos, 6u); // RL-NX (Stage190)
                 pos += 6;
                 continue;
             }
@@ -864,7 +870,7 @@ void parseChunk(const u8* src, size_t n) {
                     const u8 reg = src[pos + 1];
                     if (reg != 0x45 && reg != 0x47 && reg != 0x48) [[likely]] {
                         s_stats.bp++;
-                        callSinkFast(src + pos, 5u);
+                        if (!s_gpAsync || !rlnxRepeatBp(src + pos)) callSinkFast(src + pos, 5u); // RL-NX (Stage190)
                     } else {
                         execute(src + pos, 5u, 0);
                     }
@@ -876,7 +882,7 @@ void parseChunk(const u8* src, size_t n) {
                     const size_t len = 5 + 4 * size_t((be32(src + pos + 1) >> 16) + 1);
                     if (len > avail) break;
                     s_stats.xf++;
-                    callSinkFast(src + pos, u32(len));
+                    if (len != 9 || !s_gpAsync || !rlnxRepeatXf(src + pos)) callSinkFast(src + pos, u32(len)); // RL-NX (Stage190)
                     pos += len;
                     continue;
                 }
@@ -884,7 +890,7 @@ void parseChunk(const u8* src, size_t n) {
                     if (avail < 6) break;
                     s_stats.cp++;
                     cpVtxWrite(s_vtx, src[pos + 1], be32(src + pos + 2));
-                    callSinkFast(src + pos, 6u);
+                    if (!s_gpAsync || !rlnxRepeatCp(src + pos)) callSinkFast(src + pos, 6u); // RL-NX (Stage190)
                     pos += 6;
                     continue;
                 }

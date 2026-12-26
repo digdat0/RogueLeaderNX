@@ -5,6 +5,7 @@
 #include <unordered_map>
 #endif
 #include "tile_packet.hpp" // RL-NX (Stage173)
+#include "piece_batch.hpp" // RL-NX (Stage186)
 #include "stage136.h"
 #include "stage145.h"
 #endif
@@ -53,6 +54,7 @@ namespace {
 std::atomic<bool> s_indexPatterns{false};
 std::atomic<uint64_t> s_indexCalls{0},s_indexBytes{0},s_indexRebased{0},s_indexFallbacks{0};
 }
+#include "shadow_cut.hpp" // RL-NX (Stage189)
 extern "C" void rlnxTerrainWait(const void* data, size_t size); // RL-NX (Stage173): src/runtime/hle_terrain_build.cpp
 extern "C" void rlnxIndexPatternsSet(int on){s_indexPatterns.store(on!=0,std::memory_order_relaxed);}
 extern "C" int rlnxIndexPatternsOn(){return s_indexPatterns.load(std::memory_order_relaxed);}
@@ -316,11 +318,14 @@ struct MaterialSlot {
   MaterialKey key{};
   ShaderInfo info{};
   gfx::PipelineRef pipelineRef{}, uberRef{};
+  gfx::PipelineRef pieceRef{}; // RL-NX (Stage186): the piece version, asked for when two pieces first could share a draw
+  u8 piece = 0;                // 0 not asked for, 1 being built, 2 ready
 };
 constexpr u32 kMaterialSets = 128;
 MaterialSlot sMaterials[kMaterialSets][2];
 struct MaterialTag { u32 hash[2]; } sMaterialTags[kMaterialSets]; // so that only the slot that can match is read
 u8 sMaterialOld[kMaterialSets];                                   // the way to replace
+MaterialSlot* sMaterialNow = nullptr;                              // RL-NX (Stage186): the current pipeline's slot, or null
 const bool sMaterialsOn = [] { const char* e = std::getenv("R2_MATERIAL_MEMO"); return !e || *e != '0'; }();
 const bool sMaterialsVerify = [] { const char* e = std::getenv("R2_STATE_VERIFY"); return e && *e && *e != '0'; }();
 
@@ -1701,7 +1706,52 @@ static inline bool has_fixed_table(const DrawData* d) noexcept {
 }
 static uint64_t sBatch156[10]{}; // RL-NX (Stage156c): [0]=hits [1]=flushes [2]=r_dirty [3]=r_tex [4]=r_nopool [5]=r_mask [6]=r_vtx [7]=r_cap [8]=r_prev [9]=r_other
 
+// RL-NX (Stage186): piece draws (piece_batch.hpp)
+
+const bool sPiecesOn = [] { const char* e = std::getenv("R2_PIECES"); return !e || *e != '0'; }();
+static uint64_t sPieces186[6]{}; // draws, pieces in them, shader not ready, other state differs, no room, lost
+static struct PieceBatch186 {
+  DrawData* draw = nullptr; // the mesh draw a piece may join; null: none
+  bool open = false;        // it is a piece draw already
+  u32 frame = 0, vertices = 0, indices = 0, count = 0;
+  rlnx::pieces::Record records[rlnx::pieces::kMaxPieces];
+  u32 table[(rlnx::pieces::kMaxVertices + 4u) / 4u];
+} sPieces;
+
+static void flush_pieces() noexcept {
+  auto& b = sPieces;
+  const bool open = b.open;
+  b.open = false;
+  if (!open) return;
+  auto* draw = gfx::last_gx_draw(false);
+  g_gxState.dirty |= DirtyUniformMtx; // the uniform block still holds the first piece's matrices
+  if (draw != b.draw) {
+    b.draw = nullptr;
+    if (++sPieces186[5] <= 8) Log.error("piece draw lost: {} pieces", b.count);
+    return;
+  }
+  b.draw = nullptr;
+  const gfx::Range rec = gfx::push_storage_packed(reinterpret_cast<const u8*>(b.records), size_t(b.count) * sizeof(b.records[0]));
+  const u32 entries = (b.vertices + 3u) / 4u;
+  for (u32 i = 0; i < b.count; ++i) {
+    const u32 end = i + 1u < b.count ? b.records[i + 1u].w[rlnx::pieces::kFirst] / 4u : entries;
+    const u32 at = rec.offset / 4u + i * rlnx::pieces::kWords;
+    for (u32 e = b.records[i].w[rlnx::pieces::kFirst] / 4u; e < end; ++e) b.table[e] = at;
+  }
+  const gfx::Range tbl = gfx::push_storage_packed(reinterpret_cast<const u8*>(b.table), size_t(entries) * 4u);
+  if (rec.size != b.count * sizeof(b.records[0]) || tbl.size != entries * 4u) { // room was checked for every piece
+    draw->instanceCount = 0;
+    ++sPieces186[4];
+    gfx::note_dropped_draw();
+    return;
+  }
+  draw->immediateData.tileRecords = tbl.offset / 4u;
+  ++sPieces186[0];
+  sPieces186[1] += b.count;
+}
+
 void flush_mtx_batch() noexcept {
+  if (sPieces.open) flush_pieces(); // RL-NX (Stage186)
   if (!sMtxBatch.active) return;
   auto* draw = gfx::get_last_draw_command<DrawData>();
 #if defined(RL_NX_PCTEST) // RL-NX (Stage175): a batch lost here leaves every tile on the first tile's matrix
@@ -1867,12 +1917,49 @@ static u32 material_hash(const MaterialKey& k) noexcept {
   return static_cast<u32>(h ^ (h >> 32));
 }
 
+#if defined(RL_NX_PCTEST)
+// RL-NX (Stage186): R2_DRAW_DUMP=<first frame>:<every>:<frames>: one line per draw with hashes of each group of state, to see what
+// keeps neighbouring draws apart. For reading only: nothing is decided from these hashes.
+static void dump_draw186(char kind, uint64_t serial, GXVtxFmt fmt, u32 vertices) noexcept {
+  static const std::array<u32, 3> when = [] {
+    std::array<u32, 3> w{0, 0, 0};
+    if (const char* e = std::getenv("R2_DRAW_DUMP")) std::sscanf(e, "%u:%u:%u", &w[0], &w[1], &w[2]);
+    return w;
+  }();
+  if (!when[2]) return;
+  const u32 frame = gfx::current_frame();
+  if (frame < when[0] || (frame - when[0]) % when[1] || (frame - when[0]) / when[1] >= when[2]) return;
+  const auto h = [](const void* p, size_t n, u32 seed = 2166136261u) {
+    const auto* b = static_cast<const u8*>(p);
+    for (size_t i = 0; i < n; ++i) seed = (seed ^ b[i]) * 16777619u;
+    return seed;
+  };
+  const auto& s = g_gxState;
+  MaterialKey key;
+  const bool keyed = material_key(key, s, fmt, 0, false, gfx::get_render_target_layout_key());
+  u32 tex = 2166136261u, arr = 2166136261u;
+  for (u32 i = 0; i < s.numTevStages; ++i) {
+    const u32 m = u32(s.tevStages[i].texMapId);
+    if (m < MaxTextures) tex = h(&s.loadedTextures[m].data, sizeof(void*), tex);
+  }
+  for (u32 m = indexed_attr_mask(s); m != 0; m &= m - 1u) arr = h(&s.arrays[GX_VA_POS + __builtin_ctz(m)].data, sizeof(void*), arr);
+  Log.info("D186 {} {} {} v={} dirty={:02X} mat={:08X} tex={:08X} arr={:08X} cur={} pn={:08X} pnall={:08X} tm={:08X} pt={:08X} reg={:08X} k={:08X} chan={:08X} light={:08X} fog={:08X} blend={} zw={} pnidx={}",
+           frame, kind, serial, vertices, u32(s.dirty), keyed ? material_hash(key) : 0u, tex, arr, s.currentPnMtx,
+           h(&s.pnMtx[std::min<u32>(s.currentPnMtx, MaxPnMtx - 1)], sizeof(PnMtx)), h(s.pnMtx.data(), sizeof(s.pnMtx)),
+           h(s.texMtxs.data(), sizeof(s.texMtxs)), h(s.ptTexMtxs.data(), sizeof(s.ptTexMtxs)), h(s.colorRegs.data(), sizeof(s.colorRegs)),
+           h(s.kcolors.data(), sizeof(s.kcolors)), h(s.colorChannelState.data(), sizeof(s.colorChannelState)),
+           h(s.lights.data(), sizeof(s.lights)), h(&s.fog, sizeof(s.fog)), int(s.blendMode), int(s.depthUpdate),
+           int(s.vtxDesc[GX_VA_PNMTXIDX]));
+}
+#endif
+
 // RL-NX (Stage173): tileRecords != 0 draws terrain tiles. Returns false, with nothing drawn, when their shader is not built
 // yet: the caller then draws the strips, which the ubershader can do.
 static bool push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
                          u32 numIndices, u32 tileRecords = 0) noexcept {
 #ifdef __SWITCH__
   flush_mtx_batch(); // RL-NX (Stage156): finalize any open multi-tile batch before pushing a new draw.
+  sPieces.draw = nullptr; // RL-NX (Stage186)
 #endif
   auto& state = g_gxState;
   auto& cache = sDrawCache;
@@ -1962,6 +2049,7 @@ static bool push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
         const u32 w = sMaterialOld[set];
         slot175 = &sMaterials[set][w];
         slot175->key.n = 0; // never matches until it is complete
+        slot175->piece = 0; // RL-NX (Stage186)
         tag.hash[w] = hash;
         sMaterialOld[set] = static_cast<u8>(w ^ 1u);
       }
@@ -1983,6 +2071,7 @@ static bool push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     cache.configValid = true;
     cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
     }
+    sMaterialNow = slot175; // RL-NX (Stage186)
     cache.tiles = tileRecords != 0;
     // RL-NX (Stage173): the tile shader needs the matrix pool; without it no such shader may be requested.
     if (tileRecords && !cache.shaderInfo.mtxPool) {
@@ -2377,6 +2466,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 #ifdef __SWITCH__
   if (sMtxBatch.active) flush_mtx_batch(); // RL-NX (Stage156): keep legacy merges separate from mtx-batched grids.
 #endif
+#if defined(RL_NX_PCTEST)
+  if (!Grid141) dump_draw186('P', prim, fmt, vtxCount); // RL-NX (Stage186)
+#endif
   const bool cleanState = state_clean_for_cached_draw(g_gxState, sDrawCache) && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
@@ -2504,6 +2596,136 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 // RL-NX (Stage148): unmerged compiled-mesh replay reuse. Threshold in vertex bytes; counters for [pm-148].
 constexpr size_t kMeshReuseMin = 2048;
 std::atomic<uint64_t> sMeshReuseHits{0}, sMeshReuseMisses{0}, sMeshReuseBytes{0};
+// RL-NX (Stage186): where this frame's copy of a mesh's vertices and indices lies (Stage148's table, split out).
+struct MeshRanges { uint64_t serial = 0; u32 frame = UINT32_MAX; gfx::Range v{}, ix{}; };
+static MeshRanges& mesh_ranges(const rlnx::gxmesh::Mesh& mesh) noexcept {
+  static std::array<MeshRanges, 256> table{};
+  return table[(mesh.serial * 0x9e3779b97f4a7c15ull) >> 56];
+}
+
+#ifdef __SWITCH__
+// RL-NX (Stage186): the draw just recorded for this mesh may take more pieces.
+static void start_pieces(const rlnx::gxmesh::Mesh& mesh) noexcept {
+  if (!sPiecesOn || !sDrawCache.shaderInfo.mtxPool || sDrawCache.uniformUber || !sMaterialNow) return;
+  auto* draw = gfx::last_gx_draw(true);
+  if (!draw || draw->vtxCount != mesh.vertexCount || draw->indexCount != mesh.indexCount) return;
+  sPieces.draw = draw;
+  sPieces.frame = gfx::current_frame();
+  sPieces.vertices = draw->vtxCount;
+  sPieces.indices = draw->indexCount;
+}
+
+// RL-NX (Stage186): adds the mesh to the draw before it. False, with nothing changed, when it needs a draw of its own.
+static bool append_piece(const rlnx::gxmesh::Mesh& mesh, GXVtxFmt fmt, size_t storage) noexcept {
+  namespace pc = rlnx::pieces;
+  auto& b = sPieces;
+  auto& s = g_gxState;
+  auto& cache = sDrawCache;
+  if (!b.draw || b.frame != gfx::current_frame()) return false;
+#if defined(RL_NX_PCTEST) // R2_PIECES_FLIP=1: off and on in turns of 64 frames, for pictures of a paused scene
+  static const bool flip = std::getenv("R2_PIECES_FLIP") != nullptr;
+  if (flip && (gfx::current_frame() >> 6 & 1u)) return false;
+#endif
+  auto* draw = gfx::last_gx_draw(true);
+  // a merge or a terrain strip may have grown the first draw: it is no single piece any more
+  if (draw != b.draw || draw->vtxCount != b.vertices || draw->indexCount != b.indices) return false;
+  const u8 used = static_cast<u8>(cache.shaderInfo.sampledTextures.to_ulong() | cache.shaderInfo.sampledIndTextures.to_ulong());
+  if ((s.dirty & (DirtyPipeline | DirtyUniform)) || ((s.dirty & DirtyTextures) && (s.dirtyTexMask & used)) ||
+      !cache.hasPipeline || cache.tiles || cache.uniformUber || cache.lineMode || cache.fmt != fmt || cache.lastDrawFmt != fmt ||
+      !cache.shaderInfo.mtxPool || !sMaterialNow || cache.bindGeneration != texture::current_bind_generation() ||
+      cache.targetLayoutKey != gfx::get_render_target_layout_key() || draw->immediateData.currentPnMtx != s.currentPnMtx ||
+      draw->dstAlpha != s.dstAlpha || draw->instanceCount != 1) {
+    ++sPieces186[3];
+    return false;
+  }
+  auto& m = *sMaterialNow;
+  if (m.piece != 2) {
+    if (!m.piece) {
+      static PipelineConfig config;
+      config = {};
+      populate_pipeline_config(config, s, GX_TRIANGLES, fmt);
+      config.shaderConfig.pieces = true;
+      m.pieceRef = gfx::pipeline_ref(config);
+      m.piece = 1;
+    }
+    if (!gfx::pipeline_ready(m.pieceRef)) {
+      ++sPieces186[2];
+      return false;
+    }
+    m.piece = 2;
+  }
+  const u32 first = (b.vertices + 3u) & ~3u;
+  if (first + mesh.vertexCount > pc::kMaxVertices || (b.open && b.count == pc::kMaxPieces)) return false;
+  // with the draw's records and table, which flush_pieces writes
+  if (!gfx::frame_has_room(mesh.vertices.size() + 65536u, mesh.indices.size() * 2u + 65536u, 65536u,
+                           storage + sizeof b.records + sizeof b.table)) {
+    ++sPieces186[4];
+    return false;
+  }
+  if (!b.open) {
+    const u32* words = pool_words_last();
+    if (!words) return false;
+    auto& r = b.records[0];
+    std::memcpy(r.w + pc::kMatrices, words, 31u * 4u);
+    std::memcpy(r.w + pc::kArrays, draw->immediateData.arrayStart.data(), 12u * 4u);
+    r.w[pc::kVertices] = draw->immediateData.vtxStart;
+    r.w[pc::kFirst] = 0;
+    b.count = 1;
+    b.open = true;
+    draw->pipeline = m.pieceRef;
+    draw->vertRange = {};
+    draw->immediateData.tileRecords = UINT32_MAX; // set by flush_pieces; keeps every other merge away until then
+  }
+  auto& r = b.records[b.count++];
+  std::memcpy(r.w + pc::kMatrices, pool_words_now(), 31u * 4u);
+  std::memset(r.w + pc::kArrays, 0, 12u * 4u);
+  for (u32 a = indexed_attr_mask(s); a != 0; a &= a - 1u) {
+    const u32 i = static_cast<u32>(__builtin_ctz(a));
+    auto& array = s.arrays[GX_VA_POS + i];
+    if (array.cachedRange.size == 0) array.cachedRange = push_storage_dedup(array.data, array.size);
+    r.w[pc::kArrays + i] = array.cachedRange.offset;
+  }
+  auto& e = mesh_ranges(mesh);
+  if (e.serial == mesh.serial && e.frame == b.frame) {
+    sMeshReuseHits.fetch_add(1, std::memory_order_relaxed);
+    sMeshReuseBytes.fetch_add(mesh.vertices.size(), std::memory_order_relaxed);
+  } else {
+    e = {mesh.serial, b.frame, gfx::push_verts(mesh.vertices.data(), mesh.vertices.size(), 4), {}};
+    sMeshReuseMisses.fetch_add(1, std::memory_order_relaxed);
+  }
+  r.w[pc::kVertices] = e.v.offset;
+  r.w[pc::kFirst] = first;
+  gfx::Range ix{};
+  auto* out = reinterpret_cast<u16*>(gfx::reserve_indices(size_t(mesh.indexCount) * 2u, 0, ix));
+  CHECK(out && draw->idxRange.offset + draw->idxRange.size == ix.offset, "piece index append must be contiguous");
+  for (u32 i = 0; i < mesh.indexCount; ++i) out[i] = u16(first + mesh.indices[i]);
+#if defined(RL_NX_PCTEST) // R2_STATE_VERIFY: what the shader will read is the state of this piece
+  if (sMaterialsVerify) {
+    u32 bad = 0;
+    const auto same = [&](u32 slot, const void* want) { bad += std::memcmp(gfx::recorded_bytes(true, r.w[slot] * 4u), want, 48) != 0; };
+    for (u32 i = 0; i < MaxPnMtx; ++i) same(i, &s.pnMtx[i].pos), same(21u + i, &s.pnMtx[i].nrm);
+    for (u32 i = 0; i < MaxTexMtx; ++i) same(10u + i, &s.texMtxs[i]);
+    bad += 100u * (std::memcmp(gfx::recorded_bytes(false, r.w[pc::kVertices]), mesh.vertices.data(), mesh.vertices.size()) != 0);
+    u32 n = 0;
+    for (u32 a = indexed_attr_mask(s); a != 0; a &= a - 1u, ++n) {
+      const u32 i = static_cast<u32>(__builtin_ctz(a));
+      const auto& array = s.arrays[GX_VA_POS + i];
+      // a growing array (Stage173) is copied up to the largest index used so far
+      bad += 1000u * (std::memcmp(gfx::recorded_bytes(true, r.w[pc::kArrays + i]), array.data, std::min<size_t>(array.size, 64)) != 0);
+    }
+    static uint64_t checked = 0, wrong = 0;
+    if (bad && ++wrong <= 20) Log.error("R2_STATE_VERIFY: piece {} of {} differs from the state ({})", b.count, mesh.serial, bad);
+    if ((++checked & 0xFFFFF) == 0) Log.info("piece check: {} pieces, {} wrong", checked, wrong);
+  }
+#endif
+  draw->idxRange.size += ix.size;
+  draw->indexCount = b.indices += mesh.indexCount;
+  draw->vtxCount = b.vertices = first + mesh.vertexCount;
+  s.dirty &= ~(DirtyUniformMtx | DirtyImmediates);
+  return true;
+}
+#endif
+
 static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
  auto& state=g_gxState;auto& cache=sDrawCache;const auto fmt=static_cast<GXVtxFmt>(mesh.format);
  if(state.projType==GX_ORTHOGRAPHIC||state.fillScreen||state.zFreeze||state.cullMode==GX_CULL_ALL||reads_nbt_cache(fmt)||
@@ -2512,6 +2734,9 @@ static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
  if(!layout.valid||layout.posOffset!=plan.posOffset||unsigned(layout.posType)!=plan.posType||
     unsigned(layout.compType)!=plan.compType||layout.cnt!=plan.components||layout.size!=plan.componentSize||
     layout.frac!=plan.frac||layout.mtxIdxOffset!=plan.matrixOffset)return false;
+#if defined(RL_NX_PCTEST)
+ dump_draw186('M',mesh.serial,fmt,mesh.vertexCount); // RL-NX (Stage186)
+#endif
  const auto ps=widescreen_scale(fmt,mesh.vertices.data(),mesh.vertexCount,mesh.stride,GX_TRIANGLES);
  if(ps.x!=state.projXScale||ps.y!=state.projYScale||ps.xOffset!=state.projXOffsetScale||ps.xAdd!=state.projXAdd||ps.yAdd!=state.projYAdd){
   state.projXScale=ps.x;state.projYScale=ps.y;state.projXOffsetScale=ps.xOffset;state.projXAdd=ps.xAdd;state.projYAdd=ps.yAdd;state.dirty|=DirtyUniform;++state.projGen; // RL-NX (Stage129):
@@ -2552,6 +2777,12 @@ static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
    }
   }
  }
+#ifdef __SWITCH__
+ if(!merge&&append_piece(mesh,fmt,storage)){ // RL-NX (Stage186)
+  gfx::detail::increment_merged_draw_count(unsigned(mesh.draws.size()));
+  return true;
+ }
+#endif
 #ifdef __SWITCH__
  if(merge && s136::on(s136::Stage138)){
   const bool indexed=previous->idxRange.size!=0;
@@ -2595,11 +2826,11 @@ static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
   // unique serial and the frame. get_last_draw_command never offers such a draw for merging.
   // Small meshes keep copying: the copy is cheaper than the merge a reused range forgoes.
   if(s136::on(s136::Stage138)&&mesh.vertices.size()>=kMeshReuseMin){
-   struct Reuse{uint64_t serial=0;u32 frame=UINT32_MAX;gfx::Range v{},ix{};};
-   static std::array<Reuse,256> table{};
    const u32 frame=gfx::current_frame();
-   auto& e=table[(mesh.serial*0x9e3779b97f4a7c15ull)>>56];
+   auto& e=mesh_ranges(mesh); // RL-NX (Stage186)
    if(e.serial==mesh.serial&&e.frame==frame){
+    // RL-NX (Stage186): a piece needs only the vertices, and a draw that may take pieces needs its own indices last
+    if(sPiecesOn||!e.ix.size)e.ix=gfx::push_indices(reinterpret_cast<const u8*>(mesh.indices.data()),mesh.indices.size()*2,4);
     sMeshReuseHits.fetch_add(1,std::memory_order_relaxed);
     sMeshReuseBytes.fetch_add(mesh.vertices.size()+mesh.indices.size()*2,std::memory_order_relaxed);
     push_gx_draw(GX_TRIANGLES,fmt,u16(mesh.vertexCount),e.v,e.ix,mesh.indexCount);
@@ -2617,6 +2848,9 @@ static bool draw_compiled_mesh(const rlnx::gxmesh::Mesh& mesh) noexcept {
   const auto ix=gfx::push_indices(reinterpret_cast<const u8*>(mesh.indices.data()),mesh.indices.size()*2,4);
   push_gx_draw(GX_TRIANGLES,fmt,u16(mesh.vertexCount),v,ix,mesh.indexCount);
   }
+#ifdef __SWITCH__
+  start_pieces(mesh); // RL-NX (Stage186)
+#endif
  }
 #ifdef __SWITCH__
  if(s136::on(s136::Stage138)) gfx::detail::increment_merged_draw_count(unsigned(mesh.draws.size())-(merge?0:1));
@@ -3289,6 +3523,12 @@ extern "C" void rlnxGrowingTotals(uint64_t* out) {
   std::memcpy(out, aurora::gx::fifo::sGrowing173, sizeof(aurora::gx::fifo::sGrowing173));
 #endif
 }
+// RL-NX (Stage186): [pm-186]
+extern "C" void rlnxPieceTotals(uint64_t* out) {
+#ifdef __SWITCH__
+  std::memcpy(out, aurora::gx::fifo::sPieces186, sizeof(aurora::gx::fifo::sPieces186));
+#endif
+}
 // RL-NX (Stage172): [pm-172]
 extern "C" void rlnxTables172(uint64_t* out) {
   std::memcpy(out, aurora::gx::fifo::sBatch172, sizeof(aurora::gx::fifo::sBatch172));
@@ -3364,12 +3604,82 @@ namespace immediate { // RL-NX: Stage73 sole preparation-owner implementations.
 void bp(uint32_t v){if(v>>24==0x52)translatorNote(5);fifo::handle_bp(v);if(v>>24==GX_BP_REG_DRAWDONE)fifo::notify_draw_done();}
 void cp(uint8_t reg,uint32_t v){fifo::handle_cp(reg,v);}
 void xf(uint16_t addr,std::span<const uint8_t> words){fifo::handle_xf(addr,words);}
+#ifdef __SWITCH__
+// RL-NX (Stage189): a strip of a ground block drawn again for a shadow (the game thread marks those blocks with BP 7D,
+// hle_hot_culling.cpp): only the part under the shadow picture is drawn, see shadow_cut.hpp. False: draw it as it is.
+static uint64_t sTotals189[4]{}; // strips, of them not drawn, vertices, of them drawn
+static bool draw_shadow_strip189(uint16_t count,std::span<const uint8_t> vertices){
+ namespace cut=rlnx::shadowcut;
+ const auto& s=g_gxState;const auto& a=s.arrays[GX_VA_POS];const auto& pf=s.vtxFmts[0].attrs[GX_VA_POS];
+ // three 16-bit indices: position, normal, colour; the picture projected twice from the camera position, clamped; alpha blended
+ if(count<3||count>256||vertices.size()!=size_t(count)*6||s.vtxDesc[GX_VA_POS]!=GX_INDEX16||s.vtxDesc[GX_VA_NRM]!=GX_INDEX16||
+    s.vtxDesc[GX_VA_CLR0]!=GX_INDEX16||s.vtxFmts[0].attrs[GX_VA_NRM].cnt!=GX_NRM_XYZ||pf.cnt!=GX_POS_XYZ||pf.type!=GX_S16||a.le||!a.data||
+    s.currentPnMtx!=0||s.numTexGens!=2||s.blendMode!=GX_BM_BLEND||s.blendFacSrc!=GX_BL_SRCALPHA||s.blendFacDst!=GX_BL_INVSRCALPHA||
+    s.zFreeze)return false;
+ for(int i=0;i<2;++i){const auto& t=s.tcgs[i];
+  if(t.type!=GX_TG_MTX3x4||t.src!=GX_TG_POS||u32(t.mtx)!=0||t.normalize||u32(t.postMtx)!=(i?88u:85u))return false;}
+ const auto& tex=s.loadedTextures[0];if(tex.wrap_s()!=GX_CLAMP||tex.wrap_t()!=GX_CLAMP)return false;
+ struct Key{Mat3x4<float> camera,first,second;u32 frac;};
+ static Key key{};static cut::Projection p{}; // graphics thread only
+ const auto &camera=s.pnMtx[0].pos,&first=s.ptTexMtxs[7],&second=s.ptTexMtxs[8];
+ if(key.frac!=pf.frac+1u||std::memcmp(&key.camera,&camera,48)||std::memcmp(&key.first,&first,48)||std::memcmp(&key.second,&second,48)){
+  std::memcpy(&key.camera,&camera,48);std::memcpy(&key.first,&first,48);std::memcpy(&key.second,&second,48);key.frac=pf.frac+1u;
+  float m[3][12];std::memcpy(m[0],&camera,48);std::memcpy(m[1],&first,48);std::memcpy(m[2],&second,48);
+  p=cut::compose(m[0],m[1],m[2],1.f/float(1u<<(pf.frac&31u)));
+ }
+ if(!p.ok)return false;
+ const u8* const v=vertices.data();u32 lo=65535u,hi=0;
+ for(u32 i=0;i<count;++i){const u32 n=(u32(v[i*6])<<8)|v[i*6+1];lo=std::min(lo,n);hi=std::max(hi,n);}
+ if(a.stride<6||size_t(hi)*a.stride+6u>a.size)return false;
+ const u8* const base=static_cast<const u8*>(a.data);
+ rlnxTerrainWait(base+size_t(lo)*a.stride,size_t(hi-lo)*a.stride+6u); // the ground's vertices are built by jobs (Stage173)
+ u8 codes[256];
+ for(u32 i=0;i<count;++i){const u8* q=base+size_t((u32(v[i*6])<<8)|v[i*6+1])*a.stride;
+  const auto at=[&](u32 o){return float(s16((u32(q[o])<<8)|q[o+1]));};
+  codes[i]=u8(cut::outside(p,at(0),at(2),at(4)));}
+ cut::Run run=cut::touched(codes,count);
+#if defined(RL_NX_PCTEST)
+ // R2_SHADOW_PAINT=1: every pixel the cut leaves out although the shadow would change it (alpha above 0) is painted magenta;
+ // =2: those of the part that is drawn, the control. Must be none and many.
+ static const int paint=[]{const char* e=std::getenv("R2_SHADOW_PAINT");return e?std::atoi(e):0;}();
+ if(paint){
+  auto& g=g_gxState;const auto cull=g.cullMode;const auto alpha=g.alphaCompare;const auto blend=g.blendMode;const auto regs=g.colorRegs;
+  g.cullMode=GX_CULL_NONE;g.blendMode=GX_BM_NONE;g.alphaCompare={GX_GREATER,0,GX_AOP_AND,GX_ALWAYS,0};
+  for(auto& r:g.colorRegs){r[0]=1.f;r[1]=0.f;r[2]=1.f;}
+  g.dirty|=DirtyPipeline|DirtyUniform;
+  const auto part=[&](u32 from,u32 n){if(n<3)return;ByteReader r{vertices.subspan(size_t(from)*6u,size_t(n)*6u)};
+   fifo::draw_prim(GX_TRIANGLESTRIP,static_cast<GXVtxFmt>(0),u16(n),r);};
+  if(paint==2)part(run.first,run.count);
+  else if(!run.count)part(0,count);
+  else{part(0,run.first?run.first+2u:0u);part(run.first+run.count-2u,count-(run.first+run.count-2u));}
+  g.cullMode=cull;g.alphaCompare=alpha;g.blendMode=blend;g.colorRegs=regs;g.dirty|=DirtyPipeline|DirtyUniform;
+  ++sTotals189[0];sTotals189[2]+=count;sTotals189[3]+=run.count;return true;
+ }
+#endif
+ ++sTotals189[0];sTotals189[2]+=count;sTotals189[3]+=run.count;
+ if(run.count!=count&&!fifo::sRefSuperseded&&!fifo::sZRefSuperseded) // as draw_prim: the strip's last triangle, drawn or not
+  fifo::note_zfreeze_reference(static_cast<GXVtxFmt>(0),v+(count-3u)*6u,6u);
+ if(!run.count){++sTotals189[1];return true;}
+ // the reference triangle above stands: the shorter strip must not replace it
+ const bool was=fifo::sZRefSuperseded;if(run.count!=count)fifo::sZRefSuperseded=true;
+ ByteReader reader{vertices.subspan(size_t(run.first)*6u,size_t(run.count)*6u)};
+ fifo::draw_prim(GX_TRIANGLESTRIP,static_cast<GXVtxFmt>(0),u16(run.count),reader);
+ fifo::sZRefSuperseded=was;
+ return true;
+}
+#endif
 void draw(uint8_t op,uint16_t count,std::span<const uint8_t> vertices){
+#ifdef __SWITCH__
+ if((g_gxState.bpRegCache[0x7D]&1u)&&op==0x98u&&draw_shadow_strip189(count,vertices)){translatorNote(1);return;} // RL-NX (Stage189)
+#endif
  static bool once=false;if(!once){once=true;Module{"gx-translator"}.info("GX TRANSLATOR draw executed: no rewritten FIFO, no Aurora command decoder");}
  translatorNote(1);ByteReader reader{vertices};
  fifo::draw_prim(static_cast<GXPrimitive>(op&GX_OPCODE_MASK),static_cast<GXVtxFmt>(op&7),count,reader);
  AURORA_ASSERT(reader.empty(),"native draw did not consume its original vertex span");
 }
+#ifdef __SWITCH__
+void totals189(uint64_t* out){std::memcpy(out,sTotals189,sizeof(sTotals189));} // RL-NX (Stage189): [pm-189]
+#endif
 // RL-NX: Stage71 input fields are already decoded by the translator; no command interpreter here.
 void indexed_xf(uint32_t slot,uint32_t index,uint16_t dst,uint16_t count){
  AURORA_ASSERT(slot>=12&&slot<16,"native indexed XF slot");const auto& a=g_gxState.arrays[GX_VA_POS+slot];
@@ -3571,28 +3881,29 @@ enum PendingTag : uint8_t {
 // reject it. The bridge sees all writes in order, so it can reject them itself.
 // The graphics thread's own caches (regs.cpp) are changed only by these writes. Registers it also resets on the side (BP 0,
 // CP 30, XF 9/18/3F and the viewport and projection block) or always handles are never held back.
-struct SentState {
-  uint32_t bp[256];
-  uint64_t cp[256], xf[XfRegCount]; // bit 32: known
-  bool maskFull;                    // BP FE has no partial mask waiting for the next write
-  SentState() { forget(); }
-  void forget() {
-    for (uint32_t r = 0; r < 256; ++r) bp[r] = ~(r << 24); // never a value of this register
-    std::memset(cp, 0, sizeof cp);
-    std::memset(xf, 0, sizeof xf);
-    maskFull = false;
-  }
-};
-SentState sSent;
-uint64_t sDropped175[4]{}; // BP, CP, XF, failed checks
-constexpr uint64_t kKnown175 = uint64_t(1) << 32;
-constexpr bool holds_bp(uint32_t r) { return r != 0 && r != 0x45 && r != 0x52 && r != 0x65 && r != 0x66 && r != 0xFE; }
-constexpr bool holds_cp(uint32_t r) { return r != 0x30 && (r & 0xF0u) != 0xA0u; }
-constexpr bool holds_xf(uint32_t r) { return r < XfRegCount && r != 0x09 && r != 0x18 && r != 0x3F && (r < 0x1A || r > 0x26); }
+// RL-NX (Stage190): the table and its rules moved to native_translator.hpp, so the bridge can turn a repeat away before unpacking it.
+using detail::sSent;
+using detail::sDropped175;
+using detail::kKnown175;
+using detail::holds_bp;
+using detail::holds_cp;
+using detail::holds_xf;
+static_assert(XfRegCount == detail::kXfRegs190);
 const bool sDropOn175 = [] { const char* e = std::getenv("R2_STATE_DROP"); return !e || *e != '0'; }();
 const bool sVerify175 = [] { const char* e = std::getenv("R2_STATE_VERIFY"); return e && *e && *e != '0'; }();
 void check_dropped(uint32_t kind, uint32_t reg, uint32_t v);
 } // namespace
+// RL-NX (Stage190)
+namespace detail {
+SentState sSent;
+uint64_t sDropped175[4]{};
+const bool sRepeatLive = [] { // read from the environment again: the order of the constants above is not relied on
+  const char* off = std::getenv("R2_STATE_DROP");
+  const char* verify = std::getenv("R2_STATE_VERIFY");
+  return !(off && *off == '0') && !(verify && *verify && *verify != '0');
+}();
+uint32_t pending_bytes() noexcept { return sPendingStateBytes; }
+} // namespace detail
 
 // RL-NX (Stage140): both standalone barriers and fused draws decode the
 // same immutable state bytes on the FIFO owner.
@@ -3969,6 +4280,15 @@ void grid_strips(std::span<const uint8_t> bytes,uint32_t rows,uint32_t vertices)
 }
 // RL-NX (Stage173)
 void tiles(std::span<const uint8_t> bytes) {
+  // RL-NX (Stage186): the packet writes its groups' texture addresses on the other side, unseen by bp(). Until now a later write
+  // of the address sent before the packet counted as a repeat (found once R2_STATE_VERIFY really reached the check).
+  rlnx::tiles::Header h;
+  std::memcpy(&h, bytes.data(), sizeof h);
+  for (uint32_t g = 0; g < h.groups; ++g) {
+    rlnx::tiles::Texture t;
+    std::memcpy(&t, bytes.data() + sizeof h + g * sizeof t, sizeof t);
+    if (t.bp) sSent.bp[t.bp >> 24] = t.bp;
+  }
   if (pack141(kTagTiles,0,0,bytes)) return;
   mark_reference();
   submit_geometry([](const uint8_t* p,const uint8_t*) { replay_tiles173(p,false); },bytes,1);
@@ -4099,6 +4419,7 @@ void command(const uint8_t* p,uint32_t size){
 } // namespace aurora::gx::native
 
 #ifdef __SWITCH__
+extern "C" void rlnxTotals189(uint64_t* out) { aurora::gx::native::immediate::totals189(out); } // RL-NX (Stage189): [pm-189]
 namespace aurora::gx {
 // RL-NX (Stage173): the commands that select a group's texture
 void fifo::set_tile_texture(const rlnx::tiles::Texture& t) noexcept {

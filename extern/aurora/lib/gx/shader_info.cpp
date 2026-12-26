@@ -831,6 +831,17 @@ u32 pool_push_single_mtx(u32 slot) noexcept {
   return s_poolWord[slot];
 }
 
+// RL-NX (Stage186): the 31 pool word offsets of the last built uniform; null when they are not all in this frame's storage.
+const u32* pool_words_last() noexcept {
+  return s_poolFrame == gfx::current_frame() && s_poolStale == 0u ? s_poolWord.data() : nullptr;
+}
+// RL-NX (Stage186): the same for the matrices as they are now: copies the changed ones to the pool. Preparation owner only.
+const u32* pool_words_now() noexcept {
+  (void)owner_matrices(g_gxState);
+  pool_index(nullptr, gfx::current_frame());
+  return s_poolWord.data();
+}
+
 template<bool OwnerCaches, typename Writer>
 static void fill_material(Writer& buf, const ShaderInfo& info, const GXState& gx,
                           const std::array<Vec4<f32>, MaxTextures>* textureValues) noexcept {

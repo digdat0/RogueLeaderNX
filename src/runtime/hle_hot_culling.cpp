@@ -2124,6 +2124,12 @@ void hle_TerrainGrid1B8CHot(Ctx& c) {
                 c.r[3] = 0u;
                 c.lr = 0x7FCC1BE0u;
                 f_80037BB4(c);
+                // RL-NX (Stage189): the block is drawn again for a shadow (HeightDecalsDraw). BP 7D, a register the console
+                // does not have, tells Aurora to draw only the part under the shadow (shadow_cut.hpp). R2_SHADOW_CUT=0: all.
+                static const bool cut189 = [] { const char* e = std::getenv("R2_SHADOW_CUT"); return !e || *e != '0'; }();
+                const bool shadow = cut189 && savedLr == 0x7FCC5F18u && !g_oracleIo && gxTilePacketsOk();
+                static constexpr u8 kOn189[5] = {0x61, 0x7D, 0, 0, 1}, kOff189[5] = {0x61, 0x7D, 0, 0, 0};
+                if (shadow) gxNativeFifoAppend(kOn189, 5u);
                 u32 lastR3 = c.r[3], lastR4 = c.r[4];
                 u8 buf[256 * 12];
                 while (s32(r25) < s32(r26)) {
@@ -2156,6 +2162,7 @@ void hle_TerrainGrid1B8CHot(Ctx& c) {
                     r25 += r24;
                     r30 += r31;
                 }
+                if (shadow) gxNativeFifoAppend(kOff189, 5u); // RL-NX (Stage189)
                 c.r[1] = sp;
                 c.lr = savedLr;
                 c.r[3] = lastR3;

@@ -1,6 +1,6 @@
 # RL-NX (Stage173): runs the PC test program for a while and stops only it. Output: build-switch/pc/runs/<name>/
 #   py -3 -I run_pc.py <name> <seconds> [KEY=VALUE...]
-import subprocess, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
 root = Path(__file__).resolve().parents[2]; pc = root / 'build-switch/pc'
 # RL-NX (Stage173): the game quietly falls back to 960x720 for a size it does not know ("2" did that to every PC run before 2026-12-23 09:40).
@@ -10,17 +10,28 @@ for a in sys.argv[3:]:
     if a.startswith('R2_RESOLUTION=') and a[14:] not in KEYS: sys.exit(f'{a}: not a size the game knows, use one of {KEYS}')
 name, secs = sys.argv[1], float(sys.argv[2])
 exe = next((a[4:] for a in sys.argv[3:] if a.startswith('EXE=')), 'rlnx_pc.exe')
-opts = [a for a in sys.argv[3:] if not a.startswith('EXE=')]
+# RL-NX (Stage186): WANT=<free bytes the mission reports>: a lost menu press leads to another mission; stop at once then, exit 3
+want = next((a[5:] for a in sys.argv[3:] if a.startswith('WANT=')), None)
+MISSIONS = '10572736 11966176 8693056 15411712 5409920 7460832 8228544 12020416 9786016 14306656 7865664 13972480 10207040 7965792 6037120 8766784'.split()
+opts = [a for a in sys.argv[3:] if not a.startswith(('EXE=', 'WANT=', 'ISO='))]
 out = pc / 'runs' / name; out.mkdir(parents=True, exist_ok=True)
 for f in out.glob('*.ppm'): f.unlink()
-iso = 'E:/ryujinx_test/portable/sdcard/switch/RogueLeader-NX/game.iso'
+iso = next((a[4:] for a in sys.argv[3:] if a.startswith('ISO=')), 'E:/ryujinx_test/portable/sdcard/switch/RogueLeader-NX/game.iso')  # RL-NX (Stage186): ISO=<image>
 with open(out / 'log.txt', 'wb') as log:
     p = subprocess.Popen([str(pc / exe), iso, str(pc / 'base.cfg'), f'R2_SHOT_DIR={out.as_posix()}', *opts],
-                         cwd=pc, stdout=log, stderr=subprocess.STDOUT, creationflags=0x08000000)
+                         cwd=pc, stdout=log, stderr=subprocess.STDOUT, creationflags=0x08000000,
+                         env=dict(os.environ, **dict(a.split('=', 1) for a in opts)))  # RL-NX (Stage186): switches read before main() never saw the arguments (R2_STATE_VERIFY checked nothing in Stage 175)
     t = time.time()
-    while p.poll() is None and time.time() - t < secs: time.sleep(.25)
+    wrong = None
+    while p.poll() is None and time.time() - t < secs and not wrong:
+        time.sleep(.25 if not want else 1)
+        if want:
+            seen = [m for m in re.findall(r'shared data loaded (\d+)', (out / 'log.txt').read_text(errors='replace')) if m in MISSIONS]
+            if seen and seen[0] != want: wrong = seen[0]
+            elif seen: want = None
     code = p.poll()
     if code is None: p.kill(); p.wait()
+if wrong: print(f'WRONG MISSION {wrong}'); sys.exit(3)
 print('stopped after the time limit' if code is None else f'ended by itself, exit code {code & 0xffffffff:#x}', f'{time.time() - t:.0f} s')
 # RL-NX (Stage175): four flights with dropped draws were taken for clean ones because nothing looked for this line
 text = (out / 'log.txt').read_text(errors='replace'); full = text.count('frame buffers full'); wrong = text.count('R2_STATE_VERIFY:')

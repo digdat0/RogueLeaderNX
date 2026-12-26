@@ -37,7 +37,7 @@ if [ "${RL_NX_THINLTO:-0}" = "1" ]; then
         LTO_FLAG=""
         break
         ;;
-      *build-switch/gen/code_*.cpp|*build-switch\\gen\\code_*.cpp|*src/runtime/*.cpp|*src\\runtime\\*.cpp|*runtime_lto_stamp.cpp)
+      *build-switch/gen/code_*.cpp|*build-switch\\gen\\code_*.cpp|*/gen2/code_*.cpp|*/gen2/decomp_*.cpp|*src/runtime/*.cpp|*src\\runtime\\*.cpp|*runtime_lto_stamp.cpp)
         LTO_FLAG="-flto=thin"
         break
         ;;

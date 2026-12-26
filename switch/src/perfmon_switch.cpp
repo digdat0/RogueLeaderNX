@@ -252,6 +252,7 @@ extern "C" void rlnxIndexPatternsTotals(uint64_t*,uint64_t*,uint64_t*,uint64_t*)
 namespace aurora::gx::texture { void copy_invalidation_counts(uint64_t& invalidated, uint64_t& skipped) noexcept; }
 extern "C" void rlnxMatrixPoolTotals(uint64_t* out); // RL-NX (Stage148): shader_info.cpp
 extern "C" void rlnxBurstTotals(uint64_t* out); // RL-NX (Stage149): gx_fifo.cpp burst-path totals
+extern "C" void rlnxPieceTotals(uint64_t* out); // RL-NX (Stage186): command_processor.cpp
 extern "C" void rlnxTileTotals(uint64_t* out); // RL-NX (Stage173): command_processor.cpp
 extern "C" void rlnxGrowingTotals(uint64_t* out);
 extern "C" void rlnxTerrainJobTotals(uint64_t* out); // RL-NX (Stage173)
@@ -262,6 +263,7 @@ extern "C" void rlnxCopies172(uint64_t* out);        // RL-NX (Stage172): record
 extern "C" void rlnxTables172(uint64_t* out);        // RL-NX (Stage172): command_processor.cpp
 extern "C" void rlnxMtxBatchTotals(uint64_t* out);   // RL-NX (Stage156c): command_processor.cpp
 extern "C" void rlnxTotals168(uint64_t* out);   // RL-NX (Stage168): command_processor.cpp
+extern "C" void rlnxTotals189(uint64_t* out);   // RL-NX (Stage189): command_processor.cpp
 extern "C" uint64_t rlnxTileRebased(); // RL-NX (Stage175): command_processor.cpp
 extern "C" void rlnxTotals175(uint64_t* out);   // RL-NX (Stage175): command_processor.cpp
 // RL-NX (Stage150): decline reasons of the GXBegin and SegmentBounds natives (hle_hot_ranks/hle_hot_collision).
@@ -358,8 +360,19 @@ struct Window138 {
             t,(unsigned long long)t168[0],(unsigned long long)t168[1],(unsigned long long)t168[2],(unsigned long long)t168[3],
             (unsigned long long)t168[4],(unsigned long long)t168[5],(unsigned long long)t168[6],(unsigned long long)t168[7],
             (unsigned long long)t168[8],(unsigned long long)t168[9]);
+        // RL-NX (Stage189): cumulative; ground strips drawn again for shadows, of them skipped, their vertices, of them drawn
+        uint64_t t189[4]{};
+        rlnxTotals189(t189);
+        pc_log_line("[pm-189] t=%.1f shadow_strips=%llu skipped=%llu verts=%llu drawn=%llu", t, (unsigned long long)t189[0],
+                    (unsigned long long)t189[1], (unsigned long long)t189[2], (unsigned long long)t189[3]);
         uint64_t t175[8]{}; // RL-NX (Stage175)
         rlnxTotals175(t175);
+        // RL-NX (Stage186): cumulative; piece draws, pieces in them, refused: shader being built, other state, no room; lost draws
+        uint64_t t186[6]{};
+        rlnxPieceTotals(t186);
+        pc_log_line("[pm-186] t=%.1f piece_draws=%llu pieces=%llu not_ready=%llu differs=%llu no_room=%llu lost=%llu", t,
+                    (unsigned long long)t186[0], (unsigned long long)t186[1], (unsigned long long)t186[2], (unsigned long long)t186[3],
+                    (unsigned long long)t186[4], (unsigned long long)t186[5]);
         pc_log_line("[pm-175] t=%.1f drop_bp=%llu drop_cp=%llu drop_xf=%llu drop_bad=%llu materials=%llu known=%llu uniforms=%llu mat_bad=%llu tile_rebased=%llu", t,
                     (unsigned long long)t175[0], (unsigned long long)t175[1], (unsigned long long)t175[2], (unsigned long long)t175[3],
                     (unsigned long long)t175[4], (unsigned long long)t175[5], (unsigned long long)t175[6], (unsigned long long)t175[7], (unsigned long long)rlnxTileRebased());
@@ -804,7 +817,9 @@ void reporter_main() {
     melee_nx_perf_background_thread("perf log");
     while (!g_stop.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (g_resetWant.exchange(false, std::memory_order_acquire)) g_winStartNs = 0;  // rlPmSetEnabled: a fresh window
+        if (g_resetWant.exchange(false, std::memory_order_acquire)) {
+            g_winStartNs = 0;  // rlPmSetEnabled: a fresh window
+        }
         unsigned t = g_tail.load(std::memory_order_relaxed);
         while (t != g_head.load(std::memory_order_acquire)) {
             const FrameRec& r = g_ring[t % kRing];

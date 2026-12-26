@@ -382,6 +382,14 @@ extern "C" void rlnxDspThreadStarted(void) {
     svcSetThreadPriority(threadGetCurHandle(), 0x2B);
 }
 
+// RL-NX (Stage187): the disc reader (hw.cpp), beside the renderer on Core 2 but above it, as the DSP mix is. At 0x2E a full
+// Core 2 left it waiting until the game's 10 s limit (GitHub issue 1). It mostly waits for the card, so it takes little.
+extern "C" void rlnxDiscThreadStarted(void) {
+    melee_nx_perf_background_thread("dvd read");
+    const Result rc = svcSetThreadPriority(threadGetCurHandle(), 0x2B);
+    pc_log_line("THREAD dvd read: priority 0x2B rc %x", rc);
+}
+
 // RL-NX (PERF_HANDOFF 9.53): the GX bridge worker (gx_bridge.cpp), from the thread itself. It takes the highest
 // allowed core - never the game thread's in any policy - beside the render worker, one priority below it (0x2D)
 // so the present path still preempts it, and it is sampled by the profiler as role 5 and listed in [pm-thr].
@@ -396,6 +404,7 @@ extern "C" void rlnxBridgeThreadStarted(void) {
     }
     // RL-NX (Stage119/Lever C): Match fifo/render priority (0x2C) on Core 2 so render (ideal=Core 0, mask=0|2)
     // runs in Core 0's idle gaps instead of preempting gx_bridge on Core 2.
+    // RL-NX (Stage189): 4988 alternated this with 0x2D in one flight: no gain (-1.2 FPS, 95%: -2.7 to +0.3). Stays 0x2C.
     const Result priority_rc = svcSetThreadPriority(handle, 0x2C);
     u64 allowed = 0;
     Result mask_rc = svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);

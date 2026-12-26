@@ -345,8 +345,13 @@ void frame_stats(uint64_t presentNs) {
     const DescriptorStats d = descriptor_stats();
     // freeInside: freed memory malloc holds below its break (with heap_never_used_mib, what is still
     // allocatable); freeChunks: the free chunks it is in, whose growth over a session is fragmentation
-    SfaHeapStats heap;
-    sfa_heap_stats(&heap);
+    // RL-NX (Stage190): mallinfo() visits every block of the heap with its lock held, about 18 ms on this thread (4989 Hoth
+    // profile): one long frame every 30 s. The heap is now read at the first report and then every 5 minutes; the reports between
+    // repeat the last figures in the line below and leave the heap line out.
+    static SfaHeapStats heap;
+    static uint32_t reports = 0;
+    const bool freshHeap = reports++ % 10 == 0;
+    if (freshHeap) sfa_heap_stats(&heap);
     dklog("frames %llu-%llu: %.1f presents/s; per present: frame fence %.2f ms, acquire %.2f ms, record %.2f ms, "
           "submit+present %.2f ms, longest %.2f ms, %.1f submits; command memory max %llu KiB/frame (%llu "
           "overflows), stream max %llu KiB/frame (%llu full); image heap %llu KiB in %llu chunks, blocks %llu KiB, "
@@ -376,7 +381,7 @@ void frame_stats(uint64_t presentNs) {
                                 (unsigned long long)heap.topCaller[k],
                                 double(heap.topCount[k]) * heap.sampleEvery / n));
     }
-    dklog("heap (dlmalloc): %.0f mallocs, %.0f frees per present; in use %zu MiB, footprint %zu MiB, free "
+    if (freshHeap) dklog("heap (dlmalloc): %.0f mallocs, %.0f frees per present; in use %zu MiB, footprint %zu MiB, free "
           "inside %zu KiB in %zu chunks (top %zu KiB); allocation sites per present:%s",
           double(heap.mallocCalls - mallocsAtStats) / n, double(heap.freeCalls - freesAtStats) / n,
           heap.inUse >> 20, heap.footprint >> 20, heap.freeInside >> 10, heap.freeChunks, heap.topFree >> 10,

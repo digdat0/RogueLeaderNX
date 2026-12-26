@@ -73,9 +73,19 @@ set_target_properties(rl_turbojpeg PROPERTIES IMPORTED_LOCATION "${DEVKITPRO}/po
 # Compiled with Clang, as upstream does: devkitA64 GCC rejects the Clang builtins ctx.h relies on
 # (__builtin_rotateleft32, [[clang::always_inline]]) and, worse, ignores __attribute__((naked)),
 # which would silently break rt_setjmp (docs/SWITCH_PORT.md §C.3).
+# RL-NX (Stage185): RL_NX_GENDIR: another folder of generated code (switch/build.sh passes it; a local test build made with the
+# decompilation, never committed). It also turns on R2_DECOMP. Empty = the usual folder.
+set(RL_NX_GENDIR "" CACHE STRING "folder of generated game code instead of build-switch/gen")
+set(RL_GEN "${RL_ROOT}/build-switch/gen")
+if(RL_NX_GENDIR)
+  set(RL_GEN "${RL_NX_GENDIR}")
+  add_compile_definitions(R2_DECOMP=1)
+  message(STATUS "RL-NX: generated code from ${RL_GEN} (R2_DECOMP)")
+endif()
 file(GLOB RL_GEN_SOURCES CONFIGURE_DEPENDS
-  "${RL_ROOT}/build-switch/gen/code_*.cpp"
-  "${RL_ROOT}/build-switch/gen/table.cpp")
+  "${RL_GEN}/code_*.cpp"
+  "${RL_GEN}/decomp_*.cpp"
+  "${RL_GEN}/table.cpp")
 if(NOT RL_GEN_SOURCES)
   message(FATAL_ERROR "No generated game code: run switch/tools/port-census.sh (or build-switch/host/r2recomp.exe) first")
 endif()
@@ -122,7 +132,7 @@ separate_arguments(RL_NX_GAME_OPT_ARG UNIX_COMMAND "${RL_NX_GAME_OPT}")
 separate_arguments(RL_NX_GAME_WRAP_ARG UNIX_COMMAND "${RL_NX_GAME_WRAP}")
 separate_arguments(RL_NX_GAME_PIC_ARG UNIX_COMMAND "${RL_NX_GAME_PIC}")
 add_library(game STATIC ${RL_GEN_SOURCES})
-target_include_directories(game PRIVATE "${RL_ROOT}/src/runtime" "${RL_ROOT}/build-switch/gen")
+target_include_directories(game PRIVATE "${RL_ROOT}/src/runtime" "${RL_GEN}")
 # RL-NX (Stage108): -fno-math-errno lets Clang emit single-instruction fmadd/fsqrt instead of libm bl <fma>/<fmaf>/<sqrt> calls + register spills.
 # RL-NX (Stage169): the fault path (fastmem_entry.S) returns through x18, so no code that can fault may use it.
 target_compile_options(game PRIVATE -ffixed-x18 ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-math-errno -fno-strict-aliasing -fno-stack-protector -w)
@@ -169,7 +179,7 @@ add_library(runtime STATIC ${RL_RUNTIME_SOURCES})
 set_source_files_properties("${RL_ROOT}/src/runtime/hle_reverb.cpp" "${RL_ROOT}/src/runtime/hle_fifo.cpp" "${RL_ROOT}/src/runtime/hle_vectors.cpp" "${RL_ROOT}/src/runtime/hle_hot.cpp" "${RL_ROOT}/src/runtime/hle_hot_collision.cpp" "${RL_ROOT}/src/runtime/hle_hot_culling.cpp" "${RL_ROOT}/src/runtime/hle_hot_drawing.cpp" "${RL_ROOT}/src/runtime/hle_hot_slab.cpp" "${RL_ROOT}/src/runtime/hle_hot_ranks.cpp" "${RL_ROOT}/src/runtime/hle_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_build.cpp" "${RL_ROOT}/src/runtime/hle_scene_terrain.cpp" "${RL_ROOT}/src/runtime/hle_terrain_walk.cpp" "${RL_ROOT}/src/runtime/hle_model_spine.cpp" "${RL_ROOT}/src/runtime/hle_yavin181.cpp" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off") # RL-NX: explicit guest math rounding. RL-NX (Stage160): + model spine.
 target_include_directories(runtime PUBLIC
   "${CMAKE_CURRENT_LIST_DIR}/include"   # RL-NX: execinfo.h / dlfcn.h / sys/prctl.h shims, FIRST
-  "${RL_ROOT}/src/runtime" "${RL_ROOT}/src/common" "${RL_ROOT}/build-switch/gen")
+  "${RL_ROOT}/src/runtime" "${RL_ROOT}/src/common" "${RL_GEN}")
 # RL-NX: TARGET_PC is not a convenience flag. Aurora's dolphin/types.h only defines BOOL under it, and
 # without it s32/u32/s64 are typedef'd to `signed long`/`unsigned long` - which are 64-bit on AArch64,
 # so every Aurora struct a runtime TU sees would disagree with the Aurora we compiled. (The desktop

@@ -12,6 +12,8 @@ gfx::Range build_uniform(const ShaderInfo& info, u32& materialOffset, bool mtxOn
 // RL-NX (Stage156/156c): Owner-only matrix pool helpers for O(1) multi-tile draw batching in append_grid().
 bool pool_capture_header_224(u8 out224[224], u32 slot, u32& outSlotWord) noexcept;
 u32 pool_push_single_mtx(u32 slot) noexcept;
+const u32* pool_words_last() noexcept; // RL-NX (Stage186)
+const u32* pool_words_now() noexcept;  // RL-NX (Stage186)
 // RL-NX: Worker-safe explicit-state serializers. Resolved texture leases must remain immutable/alive.
 void write_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderInfo& info) noexcept;
 void write_uber_uniform(gfx::UniformWriter& writer, const GXState& state, const ShaderConfig& config, const ShaderInfo& info) noexcept;

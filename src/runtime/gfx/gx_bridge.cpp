@@ -3826,8 +3826,10 @@ struct OnCmdEnvFlags {
     bool inited = false;
 };
 OnCmdEnvFlags s_onCmdFlags{};
-inline void ensureOnCmdFlags() {
-    if (!s_onCmdFlags.inited) [[unlikely]] {
+// RL-NX (Stage190): out of line. Inlined, it and onCommandSlow made the dispatcher save and restore 20 registers and a 672-byte
+// frame for every command (6% of the bridge's time in the 4989 Hoth profile).
+[[gnu::noinline, gnu::cold]] void initOnCmdFlags() {
+    {
         s_onCmdFlags.hasOvr = getenv("R2_GX_OVERRIDE") != nullptr;
         s_onCmdFlags.fastDrawOk = !envFlag("R2_DRAW_LOG") && !envFlag("R2_NO_GATES") &&
                                   !envFlag("R2_NO_MERGE") && !envFlag("R2_STRICT") &&
@@ -3838,6 +3840,9 @@ inline void ensureOnCmdFlags() {
         s_onCmdFlags.natActive = native::active();
         s_onCmdFlags.inited = true;
     }
+}
+inline void ensureOnCmdFlags() {
+    if (!s_onCmdFlags.inited) [[unlikely]] initOnCmdFlags();
 }
 
 #ifdef __SWITCH__
@@ -4242,6 +4247,7 @@ extern "C" bool rlnxGridRun(const u8* src, rlnx::grid::Run run) {
     onCommandSlow(p, len);
 }
 inline bool onCommandFastOk() { return s_inFrame && s_dumpAtTb == 0 && !s_dump && s_dumpFrame == ~0ull; }
+[[gnu::noinline]] void onCommandSlow(const u8* p, u32 len); // RL-NX (Stage190): never inlined into the dispatcher, see initOnCmdFlags
 void onCommand(const u8* p,u32 len) {
     // RL-NX (Stage99B/117/133): Hot fast-path for active-frame non-dumping BP/CP/XF/LOAD_INDX/DRAW/INV_VTX commands.
     if (onCommandFastOk()) [[likely]] {
@@ -4268,6 +4274,105 @@ void onCommand(const u8* p,u32 len) {
         }
     }
     onCommandSlow(p,len);
+}
+// RL-NX (Stage190): a register write that repeats the value both sides already hold: gx_fifo.cpp's parser asks before it hands the
+// command on. About 60% of the register writes are repeats (15,000-20,000 a heavy frame) and each went through the parser's sink, the
+// dispatcher, its handler and the sender, which then dropped it (Stage 175).
+// True only when the whole path below would change nothing: the value is compared in full with the bridge's copy (s_bp, s_cp, s_xfMem)
+// and with what was sent (sSent), and the handler has no action of its own for that register.
+constexpr std::array<u8, 256> makeRepeatBpTable() {
+    std::array<u8, 256> t{};
+    for (u32 r = 0; r < 256; ++r) {
+        const bool texture = (r >= 0x80 && r <= 0x9B) || (r >= 0xA0 && r <= 0xBB); // an equal value dirties no slot
+        t[r] = (kSimpleBp[r] || texture) && native::detail::holds_bp(r);
+    }
+    return t;
+}
+constexpr std::array<u8, 256> kRepeatBp = makeRepeatBpTable();
+inline bool repeatLive() {
+    return s_onCmdFlags.natActive && !s_onCmdFlags.hasOvr && onCommandFastOk() && native::detail::sRepeatLive &&
+           fifo::detail::sNativeQueueFast;
+}
+#if defined(RL_NX_PCTEST) && !defined(RL_NX_PCPROFILE)
+// R2_REPEAT_VERIFY=1 (PC program): every write called a repeat still takes the whole path, which must change nothing.
+// =2 is the control: it calls every write a repeat, so the check has to complain.
+u64 s_repeatChecked = 0, s_repeatWrong = 0;
+const int s_repeatVerify = [] { const char* e = getenv("R2_REPEAT_VERIFY"); return e ? atoi(e) : 0; }();
+struct RepeatSnapshot {
+    u32 bp[256], mask, cp[256], xf[0x58], base[16], stride[16], pending, vcdLo, vcdHi, vatA[8], vatB[8], vatC[8], epoch;
+    u8 texDirty;
+    void take() {
+        memset(this, 0, sizeof *this);
+        memcpy(bp, s_bp, sizeof bp); mask = s_bpMask; memcpy(cp, s_cp, sizeof cp); memcpy(xf, s_xfMem + 0x1000, sizeof xf);
+        for (int i = 0; i < 16; ++i) base[i] = s_arrays[i].base ^ (s_arrays[i].sentSize << 1), stride[i] = s_arrays[i].stride;
+        pending = native::detail::pending_bytes(); vcdLo = s_vcdLo; vcdHi = s_vcdHi; epoch = u32(s_texEpoch);
+        memcpy(vatA, s_vatA, sizeof vatA); memcpy(vatB, s_vatB, sizeof vatB); memcpy(vatC, s_vatC, sizeof vatC);
+        texDirty = s_texDirtyMask;
+    }
+};
+bool repeatVerify(const u8* p, u32 len) {
+    static RepeatSnapshot a, b;
+    a.take();
+    onCommand(p, len);
+    b.take();
+    ++s_repeatChecked;
+    if (memcmp(&a, &b, sizeof a) && ++s_repeatWrong <= 20)
+        logf("gfx", "R2_REPEAT_VERIFY: %02X %02X%02X%02X%02X%02X was not a repeat", p[0], p[1], p[2], p[3], p[4], len > 5 ? p[5] : 0);
+    if (s_repeatChecked % 5000000 == 0)
+        logf("gfx", "R2_REPEAT_VERIFY totals: %llu checked, %llu wrong", (unsigned long long)s_repeatChecked, (unsigned long long)s_repeatWrong);
+    return true;
+}
+#define RLNX_REPEAT(p, len) do { if (s_repeatVerify) [[unlikely]] return repeatVerify(p, len); } while (0)
+#define RLNX_REPEAT_ALL(p, len) do { if (s_repeatVerify == 2 && repeatLive()) [[unlikely]] return repeatVerify(p, len); } while (0)
+#else
+#define RLNX_REPEAT(p, len) do {} while (0)
+#define RLNX_REPEAT_ALL(p, len) do {} while (0)
+#endif
+extern "C" bool rlnxRepeatBp(const u8* p) {
+    RLNX_REPEAT_ALL(p, 5);
+    const u32 raw = be32(p + 1), reg = raw >> 24, v = raw & 0xFFFFFF;
+    const auto& sent = native::detail::sSent;
+    if (reg == 0xFE) {
+        if (v != 0xFFFFFF || s_bpMask != 0xFFFFFF || !sent.maskFull || !repeatLive()) return false;
+        RLNX_REPEAT(p, 5);
+        native::source_command();
+        return true;
+    }
+    if (sent.bp[reg] != raw || s_bp[reg] != v || !kRepeatBp[reg] || s_bpMask != 0xFFFFFF || !sent.maskFull ||
+        !s_bpValid[reg] || !repeatLive()) return false;
+    RLNX_REPEAT(p, 5);
+    native::source_command();
+    ++native::detail::sDropped175[0];
+    return true;
+}
+extern "C" bool rlnxRepeatCp(const u8* p) {
+    RLNX_REPEAT_ALL(p, 6);
+    const u32 reg = p[1], v = be32(p + 2);
+    if (s_cp[reg] != v || !s_cpValid[reg]) return false;
+    if (reg >= 0xA0 && reg <= 0xAF) { // array bases stay on the bridge
+        if (s_arrays[reg - 0xA0].base != (v & 0x03FFFFFF) || !repeatLive()) return false;
+        RLNX_REPEAT(p, 6);
+        native::source_command();
+        return true;
+    }
+    if (native::detail::sSent.cp[reg] != (native::detail::kKnown175 | v) || !native::detail::holds_cp(reg) || !repeatLive()) return false;
+    RLNX_REPEAT(p, 6);
+    native::source_command();
+    ++native::detail::sDropped175[1];
+    return true;
+}
+extern "C" bool rlnxRepeatXf(const u8* p) { // one register: len 9
+    RLNX_REPEAT_ALL(p, 9);
+    const u32 addr = be32(p + 1), r = addr - 0x1000u; // the count half of the word is 0 here
+    if (!native::detail::holds_xf(r)) return false;
+    static_assert(0x1000u + native::detail::kXfRegs190 <= kXfShadow);
+    const u32 v = be32(p + 5);
+    if (s_xfMem[addr] != v || native::detail::sSent.xf[r] != (native::detail::kKnown175 | v) || !s_xfBlock[addr] ||
+        s_onCmdFlags.noEmbossFast || !repeatLive()) return false;
+    RLNX_REPEAT(p, 9);
+    native::source_command();
+    ++native::detail::sDropped175[2];
+    return true;
 }
 // RL-NX: The complete original path remains the fallback and OFF implementation.
 void onCommandSlow(const u8* p, u32 len) {

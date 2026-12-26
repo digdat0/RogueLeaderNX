@@ -1303,6 +1303,24 @@ gx::DrawData* get_last_draw_command() {
   return draw;
 }
 
+#if defined(RL_NX_PCTEST)
+const uint8_t* recorded_bytes(bool storage, uint32_t offset) noexcept {
+  const auto& f = current_frame_packet();
+  return (storage ? f.storage : f.verts).data() + offset;
+}
+#endif
+// RL-NX (Stage186): for piece draws, which need only their indices to end at the buffer's end.
+gx::DrawData* last_gx_draw(bool indicesAtEnd) noexcept {
+  if (g_recorder.currentRenderPass >= current_render_passes().size()) return nullptr;
+  auto& commands = current_render_passes()[g_recorder.currentRenderPass].commands;
+  if (commands.empty()) return nullptr;
+  auto& last = commands.back();
+  if (last.type != CommandType::Draw || last.data.draw.encoder != encode_draw<gx::render, gx::DrawData>) return nullptr;
+  auto* draw = &inline_payload<gx::DrawData>(last.data.draw.payload.data());
+  if (indicesAtEnd && draw->idxRange.offset + draw->idxRange.size != current_frame_packet().indices.size()) return nullptr;
+  return draw;
+}
+
 // RL-NX (Stage173): adds a texture and index range to the tile draw just recorded. False: there is none.
 bool append_tile_part(uint32_t tileRecords, BindGroupRef group, uint32_t texSet, uint32_t first, uint32_t count) {
   if (g_recorder.currentRenderPass >= current_render_passes().size()) return false;

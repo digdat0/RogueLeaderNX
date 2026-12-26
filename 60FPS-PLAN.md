@@ -916,3 +916,67 @@ Play Hoth normally at stock clocks with craft 0031. Earlier flight is optional. 
 2. Use minimal frame accounting with `R2_PROFILER=0`, `R2_GPU_TIMING=0` and detailed timing disabled. Measure logging overhead separately. Keep diagnostic runs distinct. Record game updates, presents and elapsed time. Duplicate presents cannot satisfy the game-rate target.
 3. Aim for **59.9–60 game FPS** on each sustained action route, median critical-path work ≤14.5 ms for headroom, p99 work ≤16.67 ms and no recurring missed display deadlines. Exclude intentional pacing sleep from work time. Report worst frame, missed deadlines and longest consecutive miss streak. The [existing histogram](switch/src/perfmon_switch.cpp#L311) alone cannot establish p99 or display cadence. Add lightweight frame and display timestamps where missing.
 4. Verify identical gameplay speed, graphics, cutscenes, sound, controls and saves. Respect the [project safeguards](AGENTS.md) for switchable experiments, oracle comparisons and rollback. Keep stock clocks and full quality throughout. Report unverified cases explicitly before claiming sustained 60 across all missions.
+
+### Stage 185: decompiled game functions, PC trial and Switch test build (2026-12-24; not committed)
+
+Step A of the plan above, tried on the PC only. 7,627 of 7,760 functions come from Red Two's `decomp/`; 133 stay recompiled. **Result: the game thread needs 12% less time in Yavin.**
+
+| Yavin, game thread CPU ms per frame, equal mix of draw counts | old | decomp |
+|---|---|---|
+| PC -O2, 2 pairs (80 s) | 10.91 | 9.64 |
+| PC -O3 with PGO, 2 pairs (74 s) | 10.83 | 9.49 |
+| the same, 14-16k draws | 11.08 | 9.87 |
+| the same, 16-18k draws | 12.30 | 10.53 |
+
+All four pairs agree (-1.0 to -1.7 ms). The render thread did not change beyond noise. The decomp's PGO flight was Strike by mistake, the old one's Yavin, so that comparison is if anything unfair to the decomp. A third PGO pair was dropped: its decomp flight missed Yavin three times. Switch speed is unmeasured (other processor, fastmem, ThinLTO).
+
+- Everything is in `build-switch/decomp/` (ignored; never commit it): `up/` = red_two d0b3a85, `nx/patch.py` makes `nx/decomp_nx.py` (direct calls across units with arguments in host registers; vectorising off, which brought in about 230 more functions), `nx/adapt.py` merges with our gen and writes the `_reg` forms, `nx/decomp_gen.h` maps their memory access to ours, `nx/gen.sh` does it all, `nx/ab.sh` + `nx/ab.py` fly and compare, `nx/pgo.sh` with PGO.
+- `interface.txt` comes from their recompiler (`host/r2recomp-up.exe`) run with our hook list. Our gen has 344 more entries, which stay ours.
+- **`nx/keep.txt`: ten terrain functions must stay recompiled.** Our terrain natives read the registers and stack frames of their callers (`TerrainTile139` reads r18, r27, r28, r30 of 7FCC0A00). Without it most of the ground is missing. Check any new hook that reads r14-r31 or a caller's frame.
+- Constants without a place in the game go to 0x8F190000 (`R2_DECOMP` block in `memory_switch.cpp`; off in normal builds).
+- Mission number 0x16 in the log is Yavin and Strike alike; only Yavin logs `heightmap terrain: room`. Check that line before using a flight.
+- **Switch test build `4985`** (console, SHA-256 `4b29b059e108d673fa00e0dace44ed2ca8387fe3ad95bf4354ddbc123a9dc2a8`, 23,888,726 B, `build-switch/tmp/stage185/pkg/`), installed 2026-12-24 (rollback on the card: `RogueLeader-NX.4983.bak`), flown 2026-12-24 (result below). Game code 9.09 -> 6.65 MB. Exact PGO from decomp flights (Yavin, Kothlis, Strike, Hoth); function order = the 4929 list plus the `d_` names (`stage185/order.py`). Repeat: `stage185/all.sh`.
+- How the Switch build takes it: `RL_NX_GENDIR=<folder>` for `switch/build.sh` (off by default; `R2_DECOMP`). ThinLTO covers it through the `gen2` pattern in `clang-game-cxx.sh`.
+- PC check: all ten main missions and Yavin load and fly with the decomp code, 0 dropped-draw frames, 0 verify errors, pictures looked at (Academy and Strike only briefly, the route fails them early). 25 host tests pass, the 8 known ones fail as before. Every guest load and store form in the finished program is one `rl_fm_slow` decodes (`stage185/scan.py`; the few atomics are host counters, as in 4983). Not run in the emulator.
+
+### Flight result, build 4985 (`LOGS 12242026-213447`, PERF LOG on, profiler off, all 16 missions, 42 minutes)
+
+No crash, 0 undecoded faults, no drop-outs; the user saw nothing wrong. Average FPS: Yavin 58.0 (4983: 56.8), Hoth 58.5 (59.0), Strike 58.4 and 58.7 (55.6 in 4974), Tatooine 57.8, Asteroid 58.5, all others 59.5-59.8. 1,480 of 1,632 action seconds were at 59+ FPS. Seconds at 59+: Yavin 72% (4983: 44-59%), Strike 80-84% (4974: 24%).
+
+Game thread, ms per frame, 4983 -> 4985: Yavin 10-12k draws 16.6 -> 14.6, 14-16k 19.1 -> 17.2, 16k+ 20.1 -> 19.8; Hoth 14-16k 16.0 -> 14.1. FPS at Yavin 14-16k 52.5 -> 55.3, 16k+ 48.1 -> 50.8; at 4983's draw mix 56.9 -> 58.2. Hoth at equal mix 59.0 -> 58.8: Core 2 limits it, so the game-thread gain does not show there.
+
+**Hoth over the soldiers** (user report; t=952-963, 977-980, 1022-1033: 40-53 FPS). Compared with good seconds at 13-15.5k draws: Aurora draws 1,511 -> 2,361 and mesh pieces 360 -> 777 per frame; Core 0 10.8 -> 15.4 ms, Core 1 12.1 -> 15.9, Core 2 13.9 -> 18.4 (bridge 10.0, render 5.9, sound mixing 1.6, terrain jobs 0.9). Core 2 is over budget, and the game waits (up to 8.5 ms a frame as `cpread`/`overlap`, 4-6 ms idle otherwise). That the extra pieces are the soldiers fits the report but is not proven by the log. Tatooine's drops (t=492-497, 41-47 FPS, 6-8k Aurora draws) look like the same kind.
+
+**Bespin fog** (t=1779-1780, about 54 FPS, longest frame 24.5 ms): the graphics card, `fence` 5.6 and 9.2 ms with every core under 10 ms a frame. Death Star Attack t=597 (48.8 FPS, `fence` 11.9) is the same kind.
+
+Next: step C (small repeated model pieces as one packet) targets Hoth and Tatooine, and Yavin; step B then moves object drawing off Core 1 for Yavin. Fog needs GPU TIMING on in Bespin first.
+
+## Stage 186 (2026-12-24): step C, repeated pieces as one draw
+
+Built as 4986, not flown. Hoth soldiers: about 1,740 -> 950 draws a frame on the PC at equal load. Yavin gains little (8-11% fewer draws), so its next step is the game thread or step B. Details: AGENTS.md section 11.
+
+## Stage 187 (2026-12-25): speed switches cannot be lost (GitHub issue 1)
+
+A `settings.cfg` without the speed rows ran the slow paths: render thread 8.7-13.2 ms a frame instead of 1-5, Core 2 full, disc reads starved. Build 4987 fills and repairs the file at boot and runs the disc reader above the renderer. No speed change is expected on a console whose switches are already on. When a player reports low speed, look at the `opts` lines at the top of their log first.
+
+## Stage 188 (2026-12-25): Core 2 order test, speed switches built in
+
+Build 4988, not flown. The Hoth soldier drops start in 4973 (Stage 175), before the decomp code; the GPU is ruled out. With PERF LOG on, this build alternates the GX bridge between equal to and below the render worker on Core 2, so one flight compares both (`[pm-188]`). No gain is claimed. Speed switches now come from the NRO unless the Debug tab is shown. Details: AGENTS.md section 11.
+
+Flown 2026-12-25: the Core 2 order does not help (same or slower), so it goes. Over the soldiers the GPU needs 16.6 ms in the slow seconds against 11.8 in the fast ones, together with many 96x72 texture copies and a longer scene pass; Core 0 is close behind. Next: identify those copies and draws on the PC and cut them. Details: AGENTS.md section 11.
+
+## Stage 189 (2026-12-25): soldier shadows draw only the ground under them
+
+Build 4989. Each soldier shadow redrew up to four whole ground blocks; about 80% of that is now left out, checked on the PC in flight (0 wrong pixels, with a control that shows the test sees shadows). No Switch gain is measured yet; the fit of the 4988 GPU samples suggests about 0.2 ms per visible soldier shadow. Left for later: one pass break and copy per shadow, about 0.13 ms each. Details: AGENTS.md section 11.
+
+Flown 2026-12-25: the GPU limit over the soldiers is gone (16.8 -> 11.5 ms at 10+ copies, no sampled frame over 16 ms). Average 57.3 -> 58.5 FPS, seconds under 55 FPS 20% -> 10%. Above 13,500 draws the CPU still limits: Core 2 19.3 ms a frame, of which the GX bridge is 10.2. Next: cut the bridge work per draw, which Hoth and Yavin share.
+
+## Stage 190 (2026-12-25): repeated register writes stop in the parser
+
+Build 4991, installed and flown 2026-12-25. About 60% of the GX register writes repeat the value already set; the bridge now rejects them at the first look (75 million checked on the PC, 0 wrong) and the dispatcher no longer saves 20 registers per command. PC: bridge about 17% faster at 8,000-12,000 draws. The profile for the compiler was recorded again. Details: AGENTS.md section 11.
+
+Flown on Hoth and Yavin. Hoth: 59.7 FPS avg, no busy second under 55 (4989: 58.4 and 11%). Yavin: 58.3 FPS, 14% under 55, unchanged from 4987, because its limit is Core 1, the game thread (19.5 ms a frame in the slow seconds). Next: profile Yavin and work on the game thread.
+
+## Next: the game thread in Yavin's opening battle (proposed 2026-12-25, not started)
+
+Slow frames take 20.7 ms, the goal is 16.7. Candidates, by measured self time in those frames: object lists (1.9 ms), ground shadows of ships (0.5), light selection and model drawing (2.3), and Core 0's backlog, which the game waits for (2.0). Details: AGENTS.md, Stage 190.
