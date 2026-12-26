@@ -10,14 +10,14 @@ font = set(re.findall(r"\{'(.)', \"[01]{15}\"\}", (root / "switch/deko/pattern.c
 assert {"A", "%", "/", ",", ":"} <= font
 
 rows = re.findall(r"\bk\w+", re.sub(r"//.*", "", menu.split("enum Row {", 1)[1].split("kRowCount", 1)[0]))
-assert rows[-5:] == ["kInvincible", "kInfiniteLives", "kInfiniteBombs", "kSkipLogos", "kSkipCutscenes"]
+assert rows[-6:] == ["kInvincible", "kInfiniteLives", "kInfiniteBombs", "kSkipLogos", "kSkipCutscenes", "kDocked"]  # RL-NX (Stage192): kDocked
 for start in ("kPrefKeys[kRowCount] = {", "kLogNames[kRowCount] = {", "kNames[kRowCount] = {"):
     names = re.findall(r'"([^"]*)"', menu.split(start, 1)[1].split("};", 1)[0])
     assert len(names) == len(rows), (start, len(names), len(rows))  # a short table prints a null name
     if start.startswith("kNames"):
         assert all(set(n) <= font and len(n) <= 18 for n in names), names
 help_ = re.findall(r'help = "([^"]*)"', menu)
-assert len(help_) == 9 and all(set(t) <= font and len(t) <= 35 for t in help_), help_
+assert len(help_) == 10 and all(set(t) <= font and len(t) <= 35 for t in help_), help_
 keys = re.findall(r'"(R2_STICK_\w+)"', menu.split("void savePrefs()", 1)[1].split("\nvoid apply(", 1)[0])
 assert keys == ["R2_STICK_SENSITIVITY", "R2_STICK_DEADZONE", "R2_STICK_CURVE"]  # not kept twice in the file
 

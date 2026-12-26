@@ -2,7 +2,7 @@
 //
 // libnx normally creates the default window in its own __nx_win_init. This file replaces that function
 // (and __nx_win_exit / nwindowGetDefault) so the port keeps the ViDisplay handle, which it needs to get the
-// display's vsync event. The window is fixed at 1280x720; the system scales it when docked.
+// display's vsync event. The window is 1280x720 (the system scales it when docked); RL-NX (Stage192): 1920x1080 docked with DOCKED 1080P.
 //
 // rlVsyncWait is called from VIWaitForRetrace (port/src/vi_shim.c) when the game runs at 60 fps. Waiting
 // on the real vsync event instead of a sleep timer keeps each game frame aligned with a display refresh,

@@ -4,6 +4,12 @@ Newest: **Stage 184 (4983, repeated scattered objects reuse the pass of the one 
 
 **Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working.
 
+## Stage 191: 1920x1080 wide as a test choice (build 4993, flown docked)
+
+For docked play; the 1280x720 wide target does not change. The question it answers: does the GPU hold 60 at 2.25 times the pixels with the docked clock? Estimate about 14.5 ms typical and 18.5 ms in heavy scenes. Fly the same mission docked at both sizes. Details: AGENTS.md, Stage 191.
+
+Answer (4993 flown docked): almost. Hoth 59.1, Death Star 59.2, Yavin 58.4 FPS at 1080p; the GPU takes 13-14 ms on average and goes over 16.7 ms in 2-10% of the sampled frames. Stage 192 (build 4994) makes it the DOCKED row and lets the game notice docking.
+
 ## Yavin at 14k+ draws: the big step (proposal, 2026-12-24, nothing built)
 
 Heavy Yavin on 4983 (14-16k draws, 103 s, 52.5 FPS): Core 0 13.5 ms, **Core 1 19.1 (100% busy, no waiting)**, Core 2 14.2. 16k+: 15.6 / 20.1 / 16.1. The slow frames in the profile (464, 21.3 ms) have no hot spot: about 45% of the average frame's work is recompiled functions, each under 0.3 ms. So single natives are finished; a step must take a whole kind of work.

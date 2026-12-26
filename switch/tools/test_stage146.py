@@ -16,7 +16,7 @@ def rows(start):
 game = rows("int kGameRows[] = {")
 debug = rows("int kDebugRows[] = {")
 extra = rows("int kExtraRows[] = {")  # RL-NX (Stage176)
-assert game == ["kFrameRate", "kInvertFlight", "kRumble", "kHdTextures", "kGameLog", "kUpdate"]
+assert game == ["kFrameRate", "kInvertFlight", "kRumble", "kHdTextures", "kDocked", "kGameLog", "kUpdate"]  # RL-NX (Stage192): DOCKED, asked for by the user
 assert debug[:3] == ["kPerfLog", "kProfiler", "kResolution"]
 assert debug[-2:] == ["kInputRecord", "kInputReplay"]
 assert len(set(game + extra + debug)) == len(game + extra + debug)

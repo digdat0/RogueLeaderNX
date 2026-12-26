@@ -210,6 +210,14 @@ int rlUpdaterState(int* percent, char* tag, size_t n) { if (percent) *percent = 
 void rlUpdaterMessage(char* out, size_t n) { if (out && n) *out = 0; }
 void rlnxClockInit(void) {}
 void rlnxPresentBars(int) {}
+void aurora_switch_set_docked_res(int) {}  // RL-NX (Stage191)
+// RL-NX (Stage192): R2_DOCK_EVERY=<seconds> docks and undocks the PC program again and again, starting docked; 0 = handheld
+int rlnxDocked(void) {
+    static const int every = getenv("R2_DOCK_EVERY") ? atoi(getenv("R2_DOCK_EVERY")) : 0;
+    static const uint64_t t0 = rlPcTick();
+    return every > 0 && (rlPcTick() - t0) / 19200000u / unsigned(every) % 2 == 0;
+}
+int rlnxDockedPoll(void) { return rlnxDocked(); }
 int rlnxRelaunchRequested(void) { return 0; }
 void rlnxRelaunchTeardown(void) { fflush(stdout); _exit(0); }
 // SD card paths live in the build folder

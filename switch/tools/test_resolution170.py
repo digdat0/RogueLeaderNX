@@ -26,6 +26,12 @@ int main() {
         env("R2_RESOLUTION", o.key); env("R2_RENDER_HEIGHT", "480");
         assert(fromEnvironment() == i);                  // the saved row wins over the old key
     }
+    // Stage192: 1080p only docked and only when asked for; a RESOLUTION saved by test build 4993 falls back to the default
+    assert(find("1920x1080") == -1);
+    for (int i = 0; i < kCount; i++) {
+        assert(&effective(i, false, false) == &kOptions[i] && &effective(i, false, true) == &kOptions[i] && &effective(i, true, false) == &kOptions[i]);
+        assert(effective(i, true, true).height == 1080 && effective(i, true, true).width == 1920 && effective(i, true, true).wide);
+    }
     env("R2_RESOLUTION", nullptr); assert(fromEnvironment() == 0);
     env("R2_RENDER_HEIGHT", "720"); assert(fromEnvironment() == kDefault);
     env("R2_RENDER_HEIGHT", nullptr); assert(fromEnvironment() == kDefault);
@@ -50,4 +56,16 @@ with tempfile.TemporaryDirectory() as d:
     labels = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split("\n")
 assert all(set(x.strip()) <= font for x in labels)
 assert 'R2_RESOLUTION=%s' in menu and '"R2_RESOLUTION=", 14' in menu
+# Stage191: only a picture taller than 720 lines asks for the 1080p window, and every change of the row says so
+bridge = (root / "src/runtime/gfx/gx_bridge.cpp").read_text(encoding="utf8")
+apply = bridge[bridge.index("void resolutionApply() {"):bridge.index("// Game thread: apply the menu's request")]
+assert "aurora_switch_set_docked_res(o.height > 720 ? 2 : 0);" in apply
+# Stage192: the running game asks the system for the dock state itself (libnx's copy never changes without appletMainLoop)
+device = (root / "switch/deko/device.cpp").read_text(encoding="utf8")
+assert device.count("appletGetOperationMode()") == 1 and "appletGetServiceSession_CommonStateGetter(), 5, mode" in device
+assert "appletGetOperationMode()" not in (root / "switch/src/perfmon_switch.cpp").read_text(encoding="utf8")
+vb = bridge[bridge.index("\nvoid vblank() {"):]
+assert vb.index("dockedCheck();") < vb.index("pending || resolutionDue()") < vb.index("bridgeApplyWanted();")
+check = bridge[bridge.index("void dockedCheck() {"):bridge.index("bool resolutionDue() {")]
+assert "rlnxDockedPoll()" in check and "s_resolutionWant.compare_exchange_strong" in check
 print("resolution170 PASS")

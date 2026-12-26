@@ -26,6 +26,11 @@ inline constexpr Option kOptions[] = {
 inline constexpr int kCount = int(sizeof kOptions / sizeof kOptions[0]);
 inline constexpr int kDefault = 5;  // RL-NX (Stage176): 1280x720 wide (960x720 from Stage 169 to 175)
 
+// RL-NX (Stage192): the Game tab's DOCKED row (R2_DOCKED_1080). 1080P counts only while the console is docked; handheld is
+// always the choice above, never more than the 1280x720 screen.
+inline constexpr Option kTv{"1920x1080", "1080P", 1920, 1080, true, false};
+inline const Option& effective(int i, bool docked, bool tv1080) { return docked && tv1080 ? kTv : kOptions[i]; }
+
 inline int find(const char* key) {
     for (int i = 0; key && i < kCount; i++)
         if (strcmp(key, kOptions[i].key) == 0) return i;

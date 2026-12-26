@@ -35,7 +35,7 @@ sdmc:/switch/RogueLeader-NX/<your Rogue Leader disc>.rvz      (any name; one ima
 
 - **Optimized settings (automatic):** On first boot, if `config/settings.cfg` does not exist yet, RL-NX automatically writes its verified optimized settings.
 - **Pre-compiled shader cache (`initial_cache.bin`):** On launch, RL-NX automatically extracts `initial_cache.bin` once into `cache/seed/` and pre-loads the seeded Maxwell shaders and pipelines, eliminating almost all in-mission shader compilation stutter.
-- **Picture:** The game draws at 1280x720 widescreen by default.
+- **Picture:** The game draws at 1280x720 widescreen by default. On the TV you can choose 1920x1080 (**DOCKED** in the `-` menu).
 
 The game creates these folders itself:
 
@@ -66,6 +66,7 @@ game sees no controller input.
 | INVERT FLIGHT | flips the stick's up/down while you are flying a craft (off by default) |
 | RUMBLE | controller vibration on or off (on by default) |
 | HD TEXTURES | uses the HD texture pack, if one is installed (below). Turns itself on the first time the game finds a pack |
+| DOCKED | the picture on the TV: 720P (default) or 1080P. Handheld always uses 720p, and the game switches by itself when you dock or undock |
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
 | UPDATE | looks for a newer release on GitHub and installs it |
 
@@ -107,6 +108,9 @@ The game's own maximum is 60 FPS. Pauses and loading are left out.
 | *Bonus:* Triumph of the Empire | 59.9 |
 | *Bonus:* Revenge on Yavin | 59.1 |
 | *Bonus:* Endurance | 59.8 |
+
+**Docked at 1080p:** performance may be slower than at 720p, with short drops in big battles. A slight overclock can help
+reduce that. For the smoothest play, leave **DOCKED** on 720P.
 
 ## HD textures
 

@@ -121,6 +121,9 @@ extern "C" void rlnxBridgeThreadStarted(void);
 // RL-NX (Stage 12): Aurora's texture counters (lib/gx/texture.hpp, which needs abseil): declared here as mods.cpp does
 #if defined(__SWITCH__)
 extern "C" void rlnxPresentBars(int on);  // RL-NX (Stage170): switch/deko/backend_present.cpp
+extern "C" void aurora_switch_set_docked_res(int value);  // RL-NX (Stage191): switch/deko/device.cpp (0 720p, 2 1080p)
+extern "C" int rlnxDocked(void);      // RL-NX (Stage192): switch/deko/device.cpp, 1 on the TV
+extern "C" int rlnxDockedPoll(void);  // the same, asked anew from the system
 #endif
 namespace aurora::gx {
 struct TextureStats {
@@ -1080,6 +1083,22 @@ void hdStart() {
 // idle, half a second after the last press, so stepping through the list does not build every size on the way.
 std::atomic<int> s_resolution{rlnx::resolution::kDefault}, s_resolutionWant{-1};
 std::atomic<u64> s_resolutionAskedTb{0};
+// RL-NX (Stage192): the DOCKED row, and the dock state the current size was chosen for. The system is asked twice a second:
+// libnx's own copy only changes in appletMainLoop, which the running game never calls, so a build before this one kept the
+// start's state for good (4993 stayed at 1080p after undocking).
+std::atomic<bool> s_docked1080{false};
+bool s_dockedApplied = false;  // game thread
+void dockedCheck() {
+    static unsigned n = 0;
+    if (++n % 30 != 0) return;
+    const bool docked = rlnxDockedPoll() != 0;
+    if (docked == s_dockedApplied) return;
+    s_dockedApplied = docked;
+    logf("gfx", "dock: now %s", docked ? "docked" : "handheld");
+    if (!s_docked1080.load(std::memory_order_relaxed)) return;  // the same size in both modes
+    int none = -1;
+    s_resolutionWant.compare_exchange_strong(none, s_resolution.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
 bool resolutionDue() {
     return s_resolutionWant.load(std::memory_order_relaxed) >= 0 &&
            tbNow() - s_resolutionAskedTb.load(std::memory_order_relaxed) > kTbClock / 2;
@@ -1091,7 +1110,7 @@ void resolutionApply() {
     if (!resolutionDue()) return;
     const int i = s_resolutionWant.exchange(-1, std::memory_order_relaxed);
     if (i < 0 || i >= rlnx::resolution::kCount) return;
-    const auto& o = rlnx::resolution::kOptions[i];
+    const auto& o = rlnx::resolution::effective(i, s_dockedApplied, s_docked1080.load(std::memory_order_relaxed));  // RL-NX (Stage192)
     bridgeDrain(RLPM_DRAIN_MENU);
     settings::get().aspect = o.wide ? settings::Aspect::R16_9 : settings::Aspect::R4_3;  // HUD at the edges, menu tiling
     s_shadowMtx = o.wide && !s_hudAnchored;  // RL-NX (Stage171)
@@ -1100,6 +1119,7 @@ void resolutionApply() {
     AuroraSetLetterboxFill(o.wide);  // cinematics fill the screen; 4:3 keeps the original framing
     setGameAspect(o.wide ? double(o.width) / double(o.height) : 4.0 / 3.0);
     rlnxPresentBars(o.bars ? 1 : 0);
+    aurora_switch_set_docked_res(o.height > 720 ? 2 : 0);  // RL-NX (Stage191): 1080p TV output; the swapchain follows at the next present
     s_resolution.store(i, std::memory_order_relaxed);
     logf("gfx", "resolution: now %s (%ux%u%s)", o.key, o.width, o.height, o.wide ? ", 16:9 view" : o.bars ? ", 4:3 with bars" : ", 4:3 view stretched");
 }
@@ -5053,7 +5073,9 @@ bool switchInit() {
     // The rest of a widescreen or bars setting needs the running game: bridgeApplyWanted at the first vblank.
     {
         const int i = rlnx::resolution::fromEnvironment();
-        const auto& o = rlnx::resolution::kOptions[i];
+        s_docked1080.store(envFlag("R2_DOCKED_1080"), std::memory_order_relaxed);  // RL-NX (Stage192)
+        s_dockedApplied = rlnxDocked() != 0;
+        const auto& o = rlnx::resolution::effective(i, s_dockedApplied, s_docked1080.load(std::memory_order_relaxed));
         cfg.surface.width = o.width;
         cfg.surface.height = o.height;
         s_resolution.store(i, std::memory_order_relaxed);
@@ -5155,6 +5177,7 @@ void vblank() {
                    s_avWant.load(std::memory_order_relaxed) >= 0;
 #if defined(__SWITCH__)
     pending = pending || s_hdWant.load(std::memory_order_relaxed) >= 0 || s_hdLimitWant.load(std::memory_order_relaxed) >= 0;
+    dockedCheck();  // RL-NX (Stage192)
     pending = pending || resolutionDue();  // RL-NX (Stage170)
 #endif
     const bool lite = s_asyncVblank && s_workerUp && s_async.load(std::memory_order_relaxed) && !pending && !menuOpen();
@@ -5230,6 +5253,12 @@ void setResolution(int i) {
     s_resolutionAskedTb.store(tbNow(), std::memory_order_relaxed);
     s_resolutionWant.store(i, std::memory_order_relaxed);
 }
+// RL-NX (Stage192): the - menu's DOCKED row, applied half a second later like RESOLUTION
+void setDocked1080(bool on) {
+    s_docked1080.store(on, std::memory_order_relaxed);
+    setResolution(resolutionIndex());
+}
+bool docked1080On() { return s_docked1080.load(std::memory_order_relaxed); }
 int resolutionIndex() {
     const int want = s_resolutionWant.load(std::memory_order_relaxed);
     return want >= 0 ? want : s_resolution.load(std::memory_order_relaxed);

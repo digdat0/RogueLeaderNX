@@ -3,6 +3,7 @@
 #include "../deko/stage136.h"
 #include "../deko/stage145.h"
 extern "C" uint64_t rlReplayProgress145();
+extern "C" int rlnxDocked(void);  // RL-NX (Stage192): switch/deko/device.cpp
 #include <algorithm>
 #endif
 // RL-NX: the PERF LOG reporter (PERF_HANDOFF 10.x, "Step 1: log everything"). Switched from the - menu's
@@ -492,7 +493,7 @@ void threads_snapshot() {
     }
 }
 
-const char* mode_name() { return appletGetOperationMode() == AppletOperationMode_Console ? "dock" : "hh"; }
+const char* mode_name() { return rlnxDocked() ? "dock" : "hh"; }  // RL-NX (Stage192): the live state
 
 uint64_t io_sum(const uint64_t* now, const uint64_t* then) {
     uint64_t n = 0;

@@ -115,7 +115,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height, 
           const char *rows[1] = {line};
           static const float kFg[] = {1.0f, 1.0f, 1.0f, 1.0f};
           static const float kBg[] = {0.0f, 0.0f, 0.0f, 0.6f};
-          constexpr int kScale = 4;  // 3x5 font: 4 window pixels a font pixel, 28 px tall
+          const int kScale = int(swdk::R.height) / 180;  // 3x5 font: 4 window pixels a font pixel at 720p; RL-NX (Stage191): 6 at 1080p
           const int width = (int(std::strlen(line)) * 4 + 1) * kScale;
           swdk::draw_text(std::max(0, (int(swdk::R.width) - width) / 2), 8, kScale, rows, 1, kFg, kBg);
         }

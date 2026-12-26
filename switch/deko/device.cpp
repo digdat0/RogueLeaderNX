@@ -197,11 +197,33 @@ int docked_res() {
     return v;
 }
 
-// the window size for the current operation mode (libnx keeps appletGetOperationMode up to date from
-// AppletMessage_OperationModeChanged in the main thread's appletMainLoop)
+// RL-NX (Stage192): is the console docked? libnx's appletGetOperationMode is a copy that only appletMainLoop renews, and the
+// running game never calls that, so it kept the state of the start. rlnxDockedPoll asks the system itself (ICommonStateGetter
+// GetOperationMode, the call libnx makes at start; no applet message is taken). The game thread does that twice a second
+// (gx_bridge.cpp dockedCheck); everybody else reads the result.
+std::atomic<int> g_docked{-1};
+} // namespace
+extern "C" int rlnxDocked(void) {
+    const int v = g_docked.load(std::memory_order_relaxed);
+    return v >= 0 ? v : appletGetOperationMode() == AppletOperationMode_Console ? 1 : 0;
+}
+extern "C" int rlnxDockedPoll(void) {
+    u8 mode = 0;
+    const Result rc = serviceDispatchOut(appletGetServiceSession_CommonStateGetter(), 5, mode);
+    if (R_SUCCEEDED(rc)) {
+        g_docked.store(mode == AppletOperationMode_Console ? 1 : 0, std::memory_order_relaxed);
+    } else {
+        static bool said = false;
+        if (!said) dklog("operation mode: the system did not answer (rc 0x%x), keeping %d", unsigned(rc), rlnxDocked());
+        said = true;
+    }
+    return rlnxDocked();
+}
+namespace {
+// the window size for the current operation mode
 void window_wanted(uint32_t& w, uint32_t& h) {
     const WindowConfig& c = window_config();
-    const int docked = appletGetOperationMode() == AppletOperationMode_Console ? 1 : 0;
+    const int docked = rlnxDocked();  // RL-NX (Stage192)
     if (docked != g_opMode) {
         dklog("operation mode: %s", docked ? "docked (TV)" : "handheld");
         g_opMode = docked;
@@ -1904,7 +1926,7 @@ extern "C" void aurora_switch_set_docked_res(int value) {
 // window_wanted's logging (that state belongs to the presenting thread).
 extern "C" int aurora_switch_frame_size(int* outW, int* outH, int* renderW, int* renderH) {
     const int res = docked_res();
-    if (res == 0 || window_config().mode == 2 || appletGetOperationMode() != AppletOperationMode_Console) {
+    if (res == 0 || window_config().mode == 2 || !rlnxDocked()) {
         return 0;
     }
     *outW = 1920;

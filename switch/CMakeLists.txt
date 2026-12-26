@@ -5,7 +5,7 @@
 # Dawn Null backend with no picture. The deko3d renderer is then switched on with -DRL_NX_DEKO=ON,
 # which needs switch/deko ported to this Aurora's gfx::present/window seams (see §D.3).
 cmake_minimum_required(VERSION 3.25)
-project(rl-nx LANGUAGES C CXX ASM VERSION 1.0.2)
+project(rl-nx LANGUAGES C CXX ASM VERSION 1.0.3)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -277,6 +277,9 @@ set(RL_NX_SECTION_ORDER "" CACHE STRING "path to GNU ld --section-ordering-file"
 if(RL_NX_SECTION_ORDER AND EXISTS "${RL_NX_SECTION_ORDER}")
   target_link_options(rl-nx PRIVATE "LINKER:--section-ordering-file=${RL_NX_SECTION_ORDER}")
   message(STATUS "RL-NX: linker section ordering enabled (${RL_NX_SECTION_ORDER})")
+elseif(RL_NX_SECTION_ORDER)
+  # RL-NX (Stage192): a missing file was skipped without a word, and the hot functions were scattered
+  message(FATAL_ERROR "RL-NX: section order file is missing: ${RL_NX_SECTION_ORDER}")
 endif()
 set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group ${MELEE_GFX_LINK_LIBS} -lstdc++ -lnx -lm -lz -Wl,--end-group" CACHE STRING "" FORCE)
 

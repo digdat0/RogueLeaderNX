@@ -94,6 +94,7 @@ static constexpr const char kDefaultSettingsCfg[] =
     "R2_CP_LAG=1\n"
     "R2_HD_TEXTURES=0\n"
     "R2_RESOLUTION=1280x720\n"  // RL-NX (Stage176): wide
+    "R2_DOCKED_1080=0\n"  // RL-NX (Stage192): 720p on the TV too, until the player asks for 1080p
     "R2_ASYNC_VBLANK=1\n"
     "R2_DSP_FAST=1\n"
     "R2_DSP_THREAD=1\n"
