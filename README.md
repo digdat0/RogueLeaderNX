@@ -101,7 +101,7 @@ The game's own maximum is 60 FPS. Pauses and loading are left out.
 | Imperial Academy Heist | 59.8 |
 | Raid on Bespin | 59.5 |
 | Battle of Endor | 59.8 |
-| Strike at the Core | 55.6 |
+| Strike at the Core | 59.9 |
 | *Bonus:* Death Star Escape | 59.8 |
 | *Bonus:* Asteroid Field | 59.5 |
 | *Bonus:* Triumph of the Empire | 59.9 |
