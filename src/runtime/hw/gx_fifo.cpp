@@ -2152,12 +2152,7 @@ u16 gxCpRead(u32 off) {
         gxGpKick();
         // RL-NX (Stage 6): raw mode - the read pointer below is past lists only the worker has read; let it run them
         // before the game can conclude it may rewrite them (~6 CP reads a second in level, 13:54 [pm-mem] cp_rd)
-        // RL-NX (Stage193): the read pointer itself (0x38/0x3A) is the exception to CP LAG. The game reads it only to save
-        // the FIFO before it switches to another one (view changes, screens, loading) and writes it back later. A pointer
-        // that lagged by the last burst came back 32 bytes early: that burst ran twice, the stream lost its place, and
-        // when a garbage "draw" swallowed the frame's draw-done the game stood still (Slave I's targeting view, 1 tap in 10).
-        const bool savesFifo = (off == 0x38 || off == 0x3A) && s_gpRaw && s_gpDrainBridge;
-        if (cpLagActive() && !savesFifo) {
+        if (cpLagActive()) {
             gxGpPoll();  // RL-NX (Stage 11): CP LAG - no wait, the pointers below are the worker's progress
         } else if (s_gpRaw && s_gpDrainBridge) {
             s_gpDrainBridge();
@@ -2165,6 +2160,12 @@ u16 gxCpRead(u32 off) {
         }
     } else if (s_syncHook) s_syncHook();
     const u32 rpSeen = cpLagActive() ? cpLagRp() : s_cpRp;  // RL-NX (Stage 11): the read pointer the game sees
+    // RL-NX (Stage197): the read pointer itself (0x38/0x3A) and the distance read with it (0x30/0x32) never lag. The game
+    // saves them before it switches to another FIFO and writes the pointer back later; a lagging one came back 32 bytes
+    // early, that burst ran twice and the picture could freeze (Stage193: Slave I's targeting view). Stage193 waited for the
+    // worker here, but the end of every frame reads the pointer too (80031628, for the write pointer), and that cost 1.4-5 ms
+    // a frame. s_cpRp is the value the wait ended with. The memory stays safe: writing the FIFO's base or read pointer
+    // waits (gxCpWrite), and "idle" in the status register still means the worker has read everything.
     switch (off) {
     case 0x00: {  // status: overflow, underflow, read idle, command idle, breakpoint
         // A GP halted at a breakpoint with commands still behind it is not idle: before moving
@@ -2180,13 +2181,13 @@ u16 gxCpRead(u32 off) {
     case 0x02: return s_cpCr;
     case 0x30: case 0x32: {  // read-write distance: what is still unread (behind a breakpoint)
         const u32 size = s_cpEnd + 32 - s_cpBase;
-        const u32 d = s_cpWp >= rpSeen ? s_cpWp - rpSeen : s_cpWp + size - rpSeen;  // RL-NX (Stage 11): rpSeen
+        const u32 d = s_cpWp >= s_cpRp ? s_cpWp - s_cpRp : s_cpWp + size - s_cpRp;  // RL-NX (Stage197): was rpSeen
         return off == 0x30 ? u16(d) : u16(d >> 16);
     }
     case 0x34: return u16(s_cpWp);
     case 0x36: return u16(s_cpWp >> 16);
-    case 0x38: return u16(rpSeen);  // RL-NX (Stage 11): rpSeen
-    case 0x3A: return u16(rpSeen >> 16);
+    case 0x38: return u16(s_cpRp);  // RL-NX (Stage197): was rpSeen
+    case 0x3A: return u16(s_cpRp >> 16);
     default: return s_cpReg[off / 2];
     }
 }

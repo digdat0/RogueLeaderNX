@@ -19,6 +19,8 @@ void aurora_switch_dk_release_all(void);      // switch/deko/device.cpp: frees a
 int kartpad_end_threads(void);                // clang_tls_switch.c: waits for the threads made through pthread, returns how many remain
 __attribute__((noreturn)) void kartpad_exit_to_loader(void);
 int rlProfThreadsStarted(void);               // prof_switch.cpp: libnx threads nothing can end
+void rlHeapCheck(const char* where);          // RL-NX (Stage196): heap_check_switch.c
+void rl_heap_begin_exit(void);                // RL-NX (Stage196): malloc_switch.c
 void rlPmShutdown(void);                      // RL-NX (Stage 13): perfmon_switch.cpp - the PERF LOG reporter thread
 }
 void rlnxNativeJobsShutdown(); // RL-NX: no worker may retain caller-owned arrays.
@@ -28,17 +30,23 @@ void hotNativeTotals(const char*); // RL-NX: Stage 41.
 void eventsShutdown();                        // events.cpp: the timer thread
 namespace input { void inputShutdown(); }     // input.cpp: the joystick thread
 namespace audio { void shutdown(); }          // audio_switch.cpp: the audio-out thread and audout
+void discReaderShutdown();                    // RL-NX (Stage196): hw/hw.cpp - the disc reading thread
 void musyxDspShutdown();                      // RL-NX (Stage 13): hw/musyx_dsp.cpp - the DSP THREAD worker
 }  // namespace rt
 
 // RL-NX: flushed step marker, so a freeze in the teardown names its step in the log
-#define STEP(m) do { pc_log_line("[rl-nx] leaving: " m); melee_nx_log_flush(); } while (0)
+// RL-NX (Stage196): and checks the heap first, so the log names the step that damages it
+#define STEP(m) do { rlHeapCheck("before " m); pc_log_line("[rl-nx] leaving: " m); melee_nx_log_flush(); } while (0)
 extern "C" __attribute__((noreturn)) void rlnxRelaunchTeardown(void) {
     const bool relaunch = rlRelaunchPending() != 0;
     pc_log_line("[rl-nx] leaving: %s", relaunch ? "relaunching through hbloader" : "ending the process");
+    // RL-NX (Stage196): 1.0.3 crashed in here (LOGS 12302026-204546): freeing the texture list walked a free block that something
+    // had written into. The whole heap goes away with this program, so from here on nothing is given back to it or taken from it.
+    rl_heap_begin_exit();
     rt::hotNativeTotals("exit"); // RL-NX: Stage 41.
     STEP("input"); rt::input::inputShutdown();   // before SDL goes: it calls SDL_UpdateJoysticks
     STEP("events"); rt::eventsShutdown();
+    STEP("disc reader"); rt::discReaderShutdown(); // RL-NX (Stage196)
     STEP("dsp"); rt::musyxDspShutdown();          // RL-NX (Stage 13): after events, so no new list is handed over
     STEP("perf log"); rlPmShutdown();             // RL-NX (Stage 13): the reporter thread
     STEP("audio"); rt::audio::shutdown();

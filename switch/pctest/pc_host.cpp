@@ -219,8 +219,26 @@ int rlnxDocked(void) {
     return every > 0 && (rlPcTick() - t0) / 19200000u / unsigned(every) % 2 == 0;
 }
 int rlnxDockedPoll(void) { return rlnxDocked(); }
-int rlnxRelaunchRequested(void) { return 0; }
-void rlnxRelaunchTeardown(void) { fflush(stdout); _exit(0); }
+// RL-NX (Stage196): R2_RELAUNCH=<seconds>: ends the program with the console restart's own steps (relaunch_switch.cpp)
+int rlnxRelaunchRequested(void) {
+    static const int after = getenv("R2_RELAUNCH") ? atoi(getenv("R2_RELAUNCH")) : 0;
+    static const uint64_t t0 = rlPcTick();
+    return after > 0 && (rlPcTick() - t0) / 19200000u >= unsigned(after);
+}
+void aurora_shutdown(void); void rlPmShutdown(void);
+}
+namespace rt { void discReaderShutdown(); void eventsShutdown(); void musyxDspShutdown(); namespace input { void inputShutdown(); } }
+extern "C" {
+void rlnxRelaunchTeardown(void) {
+    const auto step = [](const char* m) { printf("[rl-nx] leaving: %s\n", m); fflush(stdout); };
+    step("input"); rt::input::inputShutdown();
+    step("events"); rt::eventsShutdown();
+    step("disc reader"); rt::discReaderShutdown();
+    step("dsp"); rt::musyxDspShutdown();
+    step("perf log"); rlPmShutdown();
+    step("aurora"); aurora_shutdown();
+    step("aurora ended"); _exit(0);
+}
 // SD card paths live in the build folder
 static std::string sdPath(const char* p) {
     static const char kSd[] = "sdmc:/switch/RogueLeader-NX/";

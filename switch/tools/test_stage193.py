@@ -1,5 +1,5 @@
-"""RL-NX Stage 193: a read of the CP read pointer (the game saving its FIFO) waits for the worker and reports the true pointer,
-other CP reads do not wait; and the time base starts at the console's local time."""
+"""RL-NX Stage 193: a read of the CP read pointer (the game saving its FIFO) reports the true pointer, and since Stage 197 it
+does so without waiting for the worker; and the time base starts at the console's local time."""
 from pathlib import Path
 import datetime
 import subprocess
@@ -14,7 +14,7 @@ def cut(s, a, b):
     return s[i:s.index(b, i)]
 read = cut(ff, "u16 gxCpRead(u32 off) {", "void gxCpWrite(u32 off, u16 v) {")
 secs = cut(cpu, "s64 secondsOf(", "}  // namespace")
-assert "TEMP193" not in ff
+assert "TEMP193" not in ff and "TEMP197" not in ff
 assert main.index("rt::eventsInit();") < main.index("rt::clockInit();") < main.index("rt::tableInit();")
 days = [datetime.datetime(2000, 1, 1), datetime.datetime(2000, 2, 29, 23, 59, 59), datetime.datetime(2026, 12, 30, 12), datetime.datetime(2028, 3, 1, 6), datetime.datetime(2100, 3, 1)]
 epoch = datetime.datetime(1970, 1, 1)
@@ -42,9 +42,11 @@ int main() {
     if (drains) return 2;
     const u32 lo = gxCpRead(0x38), hi = gxCpRead(0x3A);
     if ((hi << 16 | lo) != s_cpWp) return 3;     // saved 32 bytes early before Stage 193
-    if (!drains) return 4;
-    behind = true;
-    return u32(gxCpRead(0x3A) << 16 | gxCpRead(0x38)) == s_cpWp ? 0 : 5;
+    if (drains) return 4;                        // Stage 197: no wait, it is read once a frame
+    if (gxCpRead(0x30) || gxCpRead(0x32)) return 5;  // the distance saved with it agrees with it
+    if (gxCpRead(0x00) & 4) return 6;            // and the status still says the worker is behind
+    lag = false;                                 // CP LAG off: every read waits
+    return u32(gxCpRead(0x3A) << 16 | gxCpRead(0x38)) == s_cpWp && drains ? 0 : 7;
 }
 """
 with tempfile.TemporaryDirectory() as d:

@@ -55,6 +55,116 @@ static MLOCK_T malloc_global_mutex = 0;  // dlmalloc's global lock (initialisati
 
 #include "dlmalloc/malloc-2.8.6.c"
 
+// ---- the restart after an update (RL-NX Stage196) ----------------------------------------------------
+// From rl_heap_begin_exit on, a block that is freed stays where it is and new ones come from fresh memory (sbrk), so
+// neither can follow a damaged free list. The blocks carry dlmalloc's own size word: dlmalloc_usable_size reads them.
+static unsigned char sHeapExit;
+static Mutex sExitLock;
+static uintptr_t sExitAt, sExitEnd;
+static inline int heap_exiting(void) { return __builtin_expect(__atomic_load_n(&sHeapExit, __ATOMIC_ACQUIRE), 0); }
+__attribute__((noinline)) static void* exit_alloc(size_t align, size_t n) {
+  if (align < 16) align = 16;
+  if ((align & (align - 1)) != 0 || n > ((size_t)1 << 40) || align > ((size_t)1 << 30)) { errno = ENOMEM; return NULL; }
+  const size_t body = ((n + 15) & ~(size_t)15) + 16;  // usable: body - 8
+  mutexLock(&sExitLock);
+  uintptr_t p = (sExitAt + 16 + align - 1) & ~(uintptr_t)(align - 1);
+  if (sExitAt == 0 || p + body > sExitEnd) {
+    const size_t want = (body + align + 32 + ((size_t)16 << 20) - 1) & ~(((size_t)16 << 20) - 1);
+    void* more = sbrk((ptrdiff_t)want);
+    if (more == (void*)-1) { mutexUnlock(&sExitLock); errno = ENOMEM; return NULL; }
+    sExitAt = ((uintptr_t)more + 15) & ~(uintptr_t)15;
+    sExitEnd = (uintptr_t)more + want;
+    p = (sExitAt + 16 + align - 1) & ~(uintptr_t)(align - 1);
+  }
+  sExitAt = p + body - 16;
+  mutexUnlock(&sExitLock);
+  ((size_t*)p)[-1] = body | 3;  // PINUSE | CINUSE
+  return (void*)p;
+}
+static void* hx_malloc(size_t n) { return heap_exiting() ? exit_alloc(16, n) : dlmalloc(n); }
+static void hx_free(void* p) { if (!heap_exiting()) dlfree(p); }
+static void* hx_memalign(size_t a, size_t n) { return heap_exiting() ? exit_alloc(a, n) : dlmemalign(a, n); }
+static void* hx_calloc(size_t c, size_t s) {
+  if (!heap_exiting()) return dlcalloc(c, s);
+  if (s != 0 && c > (size_t)-1 / s) { errno = ENOMEM; return NULL; }
+  void* p = exit_alloc(16, c * s);
+  if (p != NULL) memset(p, 0, c * s);
+  return p;
+}
+static void* hx_realloc(void* p, size_t n) {
+  if (!heap_exiting()) return dlrealloc(p, n);
+  void* q = exit_alloc(16, n);
+  if (q != NULL && p != NULL) {
+    const size_t had = dlmalloc_usable_size(p);
+    memcpy(q, p, had < n ? had : n);
+  }
+  return q;
+}
+static int hx_posix_memalign(void** out, size_t a, size_t n) {
+  if (!heap_exiting()) return dlposix_memalign(out, a, n);
+  void* p = exit_alloc(a, n);
+  if (p == NULL) return ENOMEM;
+  *out = p;
+  return 0;
+}
+static void* hx_valloc(size_t n) { return hx_memalign(4096, n); }
+
+// Walks every block and looks at what the allocator itself keeps in the free ones (sizes and links), the only bytes a stray
+// write can be told by. Returns the number of blocks, or -1 with the first damaged one in `bad`:
+// [0] its address [1] its size word [2] what is wrong (1 size, 2 the size kept behind it, 3 the flag behind it, 4.. link n - 4)
+// [3..10] its first 64 bytes [11] the block before it [12] that one's size word [13..16] its first 32 bytes of data
+long rl_heap_check(uint64_t bad[17]) {
+  long blocks = 0;
+  memset(bad, 0, 17 * sizeof(uint64_t));
+  if (PREACTION(gm)) return 0;
+  const uintptr_t lo = (uintptr_t)gm->least_addr;
+  if (is_initialized(gm)) {
+    for (msegmentptr s = &gm->seg; s != 0 && blocks >= 0; s = s->next) {
+      const uintptr_t end = (uintptr_t)s->base + s->size;
+      mchunkptr q = align_as_chunk(s->base), before = 0;
+      while (segment_holds(s, q) && q != gm->top && q->head != FENCEPOST_HEAD) {
+        const size_t sz = chunksize(q);
+        int wrong = 0;
+        if (sz < MIN_CHUNK_SIZE || (sz & 15) != 0 || sz > end - (uintptr_t)q) wrong = 1;
+        else if (!is_inuse(q)) {
+          const mchunkptr after = next_chunk(q);
+          if (after->prev_foot != sz) wrong = 2;
+          else if (pinuse(after)) wrong = 3;
+          else if (q != gm->dv) {  // the spare block is in no list: its links are not kept
+            const uintptr_t* link = (const uintptr_t*)&q->fd;  // fd, bk; and in large ones child 0, 1, parent
+            const int links = is_small(sz) ? 2 : 5;
+            for (int i = 0; i < links && !wrong; ++i) {
+              const uintptr_t v = link[i];
+              const int own = v >= (uintptr_t)gm && v < (uintptr_t)gm + sizeof(*gm);  // a list's head
+              if (!own && !(v == 0 && i >= 2) && (v < lo || v >= end || (v & 15) != 0)) wrong = 4 + i;
+            }
+          }
+        }
+        if (wrong) {
+          bad[0] = (uint64_t)(uintptr_t)q; bad[1] = q->head; bad[2] = (uint64_t)wrong;
+          memcpy(&bad[3], q, 64);
+          if (before) { bad[11] = (uint64_t)(uintptr_t)before; bad[12] = before->head; memcpy(&bad[13], chunk2mem(before), chunksize(before) >= 48 ? 32 : 16); }
+          blocks = -1;
+          break;
+        }
+        ++blocks;
+        before = q;
+        q = next_chunk(q);
+      }
+    }
+  }
+  POSTACTION(gm);
+  return blocks;
+}
+#define dlmalloc hx_malloc
+#define dlfree hx_free
+#define dlmemalign hx_memalign
+#define dlcalloc hx_calloc
+#define dlrealloc hx_realloc
+#define dlposix_memalign hx_posix_memalign
+#define dlvalloc hx_valloc
+#define dlpvalloc hx_valloc
+
 // ---- statistics for the "[dk] heap" line ------------------------------------------------------------
 // Relaxed counters: a few ns per call, read every 30 s.
 static uint64_t sMallocCalls;
@@ -184,6 +294,16 @@ static inline void rl_tcache_free(void* p) {
     }
   }
   dlfree(p);
+}
+
+// RL-NX (Stage196): see "the restart after an update" above. The calling thread's own cache is emptied and shut as well.
+void rl_heap_begin_exit(void) {
+  struct RlTcache* tc = t_tcache;
+  if (tc != NULL) {
+    memset(tc->head, 0, sizeof(tc->head));
+    for (int i = 0; i < TCACHE_BINS; ++i) tc->count[i] = TCACHE_MAX_BIN;
+  }
+  __atomic_store_n(&sHeapExit, 1, __ATOMIC_RELEASE);
 }
 
 // Counts one allocation made for `caller` (also used by the operator new replacements).

@@ -28,6 +28,7 @@ extern "C" void pc_log_line(const char* fmt, ...);
 // RL-NX (2026-11-27): the updater asks the game to leave at its next frame boundary (gx_bridge.cpp ensureFrame ->
 // relaunch_switch.cpp), which returns to hbloader when a relaunch was requested and ends the process otherwise.
 static bool g_quitGo = false;
+extern "C" void rlHeapCheck(const char* where);  // RL-NX (Stage196): heap_check_switch.c
 extern "C" int rlnxRelaunchRequested(void) { return g_quitGo ? 1 : 0; }
 
 // Set by CMake from PROJECT_VERSION; the fallback only keeps the file compiling on its own.
@@ -194,6 +195,7 @@ bool newer(const std::string& latest, const std::string& current) {
 // Worker thread for "check": fetches the latest release, keeps its RL-NX.nro asset, and decides between
 // up to date, available, or failed.
 void check_worker() {
+    rlHeapCheck("update check"); // RL-NX (Stage196)
     if (!net_init()) {
         set_state(kFailed, "No network");
         g_busy.store(false);
@@ -352,6 +354,7 @@ void download_worker() {
     for (const Asset& asset : assets) {
         g_totalSize += asset.size;
     }
+    rlHeapCheck("update download"); // RL-NX (Stage196)
     std::string why;
     for (const Asset& asset : assets) {
         if (!download_one(asset, &why)) {
@@ -363,6 +366,7 @@ void download_worker() {
         g_doneSize += asset.size;
     }
     set_state(kReady, tag + " downloaded");
+    rlHeapCheck("update downloaded"); // RL-NX (Stage196)
     g_busy.store(false);
 }
 

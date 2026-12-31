@@ -297,6 +297,7 @@ struct DiAsyncReader {
     bool pending = false;
     bool ready = false;
     bool ok = false;
+    bool quit = false, ended = false; // RL-NX (Stage196)
     u64 off = 0;
     u32 len = 0;
     std::vector<u8> buf;
@@ -313,7 +314,8 @@ struct DiAsyncReader {
                 u32 reqLen = 0;
                 {
                     std::unique_lock lk(mu);
-                    reqCv.wait(lk, [this] { return pending; });
+                    reqCv.wait(lk, [this] { return pending || quit; });
+                    if (quit) { ended = true; lk.unlock(); doneCv.notify_all(); return; } // RL-NX (Stage196): the restart after an update
                     reqOff = off;
                     reqLen = len;
                 }
@@ -342,6 +344,16 @@ struct DiAsyncReader {
         pending = true;
         lk.unlock();
         reqCv.notify_one();
+    }
+
+    // RL-NX (Stage196): the restart after an update needs every thread gone; this one had no way out (since v0.2.1), so the
+    // restart always gave up. A read in progress is finished first.
+    bool stop() {
+        std::unique_lock lk(mu);
+        if (!started) return true;
+        quit = true;
+        reqCv.notify_all();
+        return doneCv.wait_for(lk, std::chrono::seconds(5), [this] { return ended; });
     }
 
     // RL-NX (Stage135): Non-blocking consume for onDi(); if the async SD read is still in flight on Core 0,
@@ -1699,4 +1711,7 @@ void hwLoadState(state::Reader& r) {
     s_aiDue = r.time(s_aiDue);
     piUpdate();
 }
+// RL-NX (Stage196): relaunch_switch.cpp
+void discReaderShutdown() { logf("disc", "disc reader %s", s_diAsync.stop() ? "ended" : "did not end in 5 s"); }
+
 }  // namespace rt

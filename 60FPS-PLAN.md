@@ -4,7 +4,7 @@ Newest: **Stage 184 (4983, repeated scattered objects reuse the pass of the one 
 
 **Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working.
 
-Stage 193 (build 4999, flown; released in 1.0.4) fixes a hang and the clock; no speed change intended. The read-pointer reads that now wait happen only at FIFO changes; check Hoth once against 1.0.3 all the same. Details: AGENTS.md.
+Stage 193 (build 4999, flown; released in 1.0.4) fixes a hang and the clock; no speed change intended. **Wrong assumption, found 2026-12-31: the read-pointer reads that now wait happen about once a frame and cost 1.4-5 ms (see Stage 196 in AGENTS.md); fixed in Stage 197, build 5003, flown (Hoth 58.9 FPS), released in 1.0.5.** Details: AGENTS.md.
 
 ## Stage 191: 1920x1080 wide as a test choice (build 4993, flown docked)
 
