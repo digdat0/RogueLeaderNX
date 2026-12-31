@@ -466,6 +466,7 @@ int main(int argc, char** argv) {
     rt::gfx::menuApplyBootPrefs();  // RL-NX: saved PROFILER / PERF LOG / GPU TIMING rows
 
     rt::eventsInit();
+    rt::clockInit();  // RL-NX (Stage193): time of day in missions (Imperial Academy Heist, Tatooine)
     if (!rt::memInit()) rt::fatal("could not reserve the guest address space");
     rt::tableInit();
 

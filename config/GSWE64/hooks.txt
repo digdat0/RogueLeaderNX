@@ -68,6 +68,7 @@ hle     AreaTriggerUpdate
 hle     MawShieldPanelHit
 # Cheat: all craft in the hangars (the craft passcodes and the medal checks, for the craft list only)
 hle     CraftMask
+hle     UpgradeLevel
 hle     AllMissionsMedal
 hle     MissionMedal
 

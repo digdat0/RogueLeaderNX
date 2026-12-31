@@ -20,7 +20,7 @@ inline constexpr std::string_view kMarker = "R2_SETTINGS_REPAIR";
 inline constexpr std::string_view kPlayerRows[] = {
     "R2_DEBUG_MENU", "R2_FPS", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_HD_TEXTURES", "R2_GAME_LOG", "R2_RESOLUTION",
     "R2_DOCKED_1080",  // RL-NX (Stage192)
-    "R2_INVINCIBLE", "R2_INFINITE_LIVES", "R2_INFINITE_BOMBS", "R2_SKIP_LOGOS", "R2_SKIP_CUTSCENES",
+    "R2_INVINCIBLE", "R2_INFINITE_LIVES", "R2_INFINITE_BOMBS", "R2_TECH_UPGRADES" /* RL-NX (Stage195) */, "R2_SKIP_LOGOS", "R2_SKIP_CUTSCENES",
     "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING", "R2_SETTINGS_REPAIR"};
 inline bool playerRow(std::string_view key) {
     for (std::string_view p : kPlayerRows) if (p == key) return true;

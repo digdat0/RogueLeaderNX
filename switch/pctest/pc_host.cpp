@@ -21,6 +21,7 @@
 #include "rl_boot.h"
 #include "runtime.h"
 #include "savestate.h"
+#include "settings.h"  // RL-NX (Stage193)
 #include "table.h"
 #include "native_jobs.h"
 #include "tex_jobs.h"
@@ -338,6 +339,8 @@ int main(int argc, char** argv) {
     rt::meterInit(); rt::detInit(); rt::oracleInit();
     rt::gfx::menuApplyBootPrefs();
     rt::eventsInit();
+    rt::clockInit();  // RL-NX (Stage193)
+    if (const char* e = getenv("R2_ALL_CRAFT"); e && *e == '1') rt::settings::get().allCraft = true;  // RL-NX (Stage193): every craft in the hangar (tests)
     if (!rt::memInit()) rt::fatal("could not reserve the guest address space");
     rt::tableInit();
     if (!rt::discOpen(argv[1])) rt::fatal("cannot open the disc image %s", argv[1]);

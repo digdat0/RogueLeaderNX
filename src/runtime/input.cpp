@@ -824,6 +824,10 @@ void poll() {
         if (speed) rlPcSpeed((mode & 0xFFu) == 5u || (mode & 0xFFu) == 6u ? 1u : unsigned(atoi(speed)));
 #endif
     }
+#if defined(RL_NX_PCTEST) // RL-NX (Stage193): R2_HANGAR=<HangarCraft>: getting into any ship in the hangar takes that one
+    static const char* const forced = getenv("R2_HANGAR");
+    if (const u32 hangar = forced ? rd32(0x80095F8Cu) : 0; hangar && int(rd32(hangar + 0xBC)) >= 0) wr32(hangar + 0xBC, u32(atoi(forced)));
+#endif
     for (Step& r : route)
         if (!r.done && r.mode == (lastMode & 0xFFu) && u64(scriptTime) - modeSince >= r.at) {
             r.done = true;

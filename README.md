@@ -77,6 +77,8 @@ game sees no controller input.
 | INVINCIBILITY | your ship cannot be destroyed |
 | INFINITE LIVES | losing a ship does not cost a life |
 | INFINITE BOMBS | bombs, torpedoes, missiles and the other secondary weapons do not run out |
+| ALL TECH UPGRADES | every ship has every tech upgrade at its best, from the next mission. Off by default, also with a 100% save; your save is not changed |
+| MISSION TIME | Tatooine Training and Imperial Academy Heist change with the time of day. SYSTEM TIME (default) uses the console's clock; MORNING, DAY, EVENING and NIGHT pick a version from the next mission start. Back to SYSTEM TIME at every launch |
 | SKIP LOGOS | runs quickly through the notices and logos at start, from the next launch |
 | SKIP CUTSCENES | press **B** in a cutscene or the opening crawl to run through it to the next gameplay |
 | STICK SENSITIVITY | 50% to 200%: how soon the stick reaches a full turn (100% by default) |

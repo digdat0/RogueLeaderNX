@@ -1,6 +1,7 @@
 // CPU helpers called by recompiled code: SPRs, cache ops, paired-single quantization,
 // estimates, indirect dispatch.
 #include <algorithm>
+#include <atomic>  // RL-NX (Stage194)
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -13,6 +14,10 @@
 #include "table.h"
 #include "hw/gx_fifo.h"
 #include "perfmon.h"  // RL-NX: PERF LOG counters (quantized psq, locked cache DMA)
+#include <ctime>  // RL-NX (Stage193)
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST)
+#include <switch.h>  // RL-NX (Stage193): the time zone
+#endif
 #include <string>
 
 namespace rt {
@@ -372,8 +377,82 @@ void mtspr(Ctx& c, u32 spr, u32 v) {
     }
 }
 
-u32 mftb(Ctx&, u32 which) {
-    const u64 t = g_oracleIo ? g_oracleTb : tbNow() + s_tbOffset;  // RL-NX (9.55): frozen inside an oracle probe
+// RL-NX (Stage193): the console's clock (upstream Red Two issue 49: Tatooine and Imperial Academy Heist always at night).
+// On the GameCube the IPL sets the time base to the RTC's local time before the game starts, and the game reads the time of
+// day from it (OSGetTime). Ours counted from 0 at every start: 2000-01-01 00:00, midnight. It now starts at the console's
+// local time. R2_CLOCK=<hh>[:<mm>] (tests): today at that time.
+namespace {
+constexpr s64 kEpoch2000 = 946684800;  // 2000-01-01 00:00 UTC in Unix seconds
+s64 s_localBias = 0;                   // local wall clock minus UTC, seconds (+ R2_CLOCK's shift)
+
+s64 secondsOf(s64 y, int mon, int day, int h, int m, int s) {  // since 1970, of a wall clock read as UTC (mon 1..12)
+    y -= mon <= 2;
+    const s64 era = y / 400, yoe = y - era * 400;
+    const s64 doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    return (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) * 86400 + h * 3600 + m * 60 + s;
+}
+}  // namespace
+
+void clockInit() {
+    if (envFlag("R2_DETERMINISTIC")) return;  // those runs need the same clock every time
+    const time_t now = time(nullptr);
+    int y, mon, day, h, m, s;
+    const char* from = "local time";
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST)
+    TimeCalendarTime ct{};
+    TimeCalendarAdditionalInfo info{};
+    if (R_SUCCEEDED(timeToCalendarTimeWithMyRule(u64(now), &ct, &info))) {
+        y = ct.year; mon = ct.month; day = ct.day; h = ct.hour; m = ct.minute; s = ct.second;
+    } else
+#endif
+    {
+        tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &now);
+#else
+        localtime_r(&now, &lt);
+#endif
+        y = lt.tm_year + 1900; mon = lt.tm_mon + 1; day = lt.tm_mday; h = lt.tm_hour; m = lt.tm_min; s = lt.tm_sec;
+#if defined(__SWITCH__) && !defined(RL_NX_PCTEST)
+        from = "the time zone could not be read";
+#endif
+    }
+    if (const char* c = getenv("R2_CLOCK"); c && *c) {
+        int th = 0, tm = 0;
+        if (sscanf(c, "%d:%d", &th, &tm) >= 1) { h = th; m = tm; s = 0; from = "R2_CLOCK"; }
+    }
+    const s64 wall = secondsOf(y, mon, day, h, m, s);
+    if (wall < kEpoch2000) {  // a clock that was never set
+        logf("clock", "the console's clock is before 2000: the game keeps 2000-01-01 00:00");
+        return;
+    }
+    s_localBias = wall - s64(now);
+    s_tbOffset = u64(wall - kEpoch2000) * kTbClock - tbNow();
+    logf("clock", "the console's clock: %04d-%02d-%02d %02d:%02d (%s)", y, mon, day, h, m, from);
+}
+
+u32 rtcSeconds() { return u32(s64(time(nullptr)) + s_localBias - kEpoch2000); }  // RL-NX (Stage193): local, as on the console
+
+// RL-NX (Stage194): Debug tab, MISSION TIME. The game looks at the hour in one place, when a mission starts
+// (BriefingFirstPart 7FD8057C: Tatooine 6/10/16/20 h, Academy 6/18 h), through OSGetTime called with this return address.
+// Only that call gets another hour (half past, far from any edge); the running clock and its timers never move.
+constexpr u32 kMissionTimeLr = 0x7FD805A0u;
+static std::atomic<int> s_forcedHour{-1};
+void clockForceHour(int hour) { s_forcedHour.store(hour >= 0 && hour < 24 ? hour : -1, std::memory_order_relaxed); }
+int clockForcedHour() { return s_forcedHour.load(std::memory_order_relaxed); }
+static u64 missionTime(u64 t) {
+    const int hour = clockForcedHour();
+    const u64 day = u64(86400) * kTbClock;
+    if (hour >= 0) t = t / day * day + u64(hour * 3600 + 1800) * kTbClock;
+    static int s_last = -2;  // guest thread only
+    const int now = int(t % day / (u64(3600) * kTbClock));
+    if (now != s_last) logf("clock", "mission time: %02d h (%s)", s_last = now, hour >= 0 ? "MISSION TIME row" : "the console's clock");
+    return t;
+}
+
+u32 mftb(Ctx& c, u32 which) {
+    u64 t = g_oracleIo ? g_oracleTb : tbNow() + s_tbOffset;  // RL-NX (9.55): frozen inside an oracle probe
+    if (c.lr == kMissionTimeLr && !g_oracleIo) [[unlikely]] t = missionTime(t);  // RL-NX (Stage194)
     return which == 269 ? u32(t >> 32) : u32(t);
 }
 

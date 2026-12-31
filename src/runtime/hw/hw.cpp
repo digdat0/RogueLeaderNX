@@ -649,7 +649,7 @@ u8 iplReadByte() {
     const u32 a = (s_ipl.cmd & 0x7FFFFFFF) >> 6;
     u8 v = 0;
     if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000000) {  // RTC
-        const u32 secs = u32(time(nullptr) - 946684800);  // since 2000-01-01
+        const u32 secs = rtcSeconds();  // since 2000-01-01; RL-NX (Stage193): local time, not UTC
         v = u8(secs >> (24 - 8 * (s_ipl.pos & 3)));
     } else if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000100) {  // SRAM
         v = s_sram[s_ipl.pos & 63];

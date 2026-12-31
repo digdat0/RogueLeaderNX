@@ -2152,7 +2152,12 @@ u16 gxCpRead(u32 off) {
         gxGpKick();
         // RL-NX (Stage 6): raw mode - the read pointer below is past lists only the worker has read; let it run them
         // before the game can conclude it may rewrite them (~6 CP reads a second in level, 13:54 [pm-mem] cp_rd)
-        if (cpLagActive()) {
+        // RL-NX (Stage193): the read pointer itself (0x38/0x3A) is the exception to CP LAG. The game reads it only to save
+        // the FIFO before it switches to another one (view changes, screens, loading) and writes it back later. A pointer
+        // that lagged by the last burst came back 32 bytes early: that burst ran twice, the stream lost its place, and
+        // when a garbage "draw" swallowed the frame's draw-done the game stood still (Slave I's targeting view, 1 tap in 10).
+        const bool savesFifo = (off == 0x38 || off == 0x3A) && s_gpRaw && s_gpDrainBridge;
+        if (cpLagActive() && !savesFifo) {
             gxGpPoll();  // RL-NX (Stage 11): CP LAG - no wait, the pointers below are the worker's progress
         } else if (s_gpRaw && s_gpDrainBridge) {
             s_gpDrainBridge();

@@ -1082,6 +1082,24 @@ static void unlocksFrame() {
     s_flagsKnown.store(true, std::memory_order_relaxed);
 }
 
+// RL-NX (Stage195): ALL TECH UPGRADES (Extras tab, off by default). UpgradeLevel (0x7FD57FF0) is the only code that reads the
+// cheat word's 0x2; it gets the row's value there. A 100% save carries that flag: neither the word nor the save is changed.
+u32 techUpgradeWord(u32 cheats) {
+    const bool on = settings::get().techUpgrades;
+    static int s_last = -1;
+    if (const int now = on * 2 + ((cheats & 2u) != 0); now != s_last)
+        logf("craft", "all tech upgrades %s (the save's own flag: %s)", on ? "on" : "off", (s_last = now) & 1 ? "on" : "off");
+    return on ? cheats | 2u : cheats & ~2u;
+}
+#ifndef R2_DECOMP  // the recompiled function (hooks.txt); the other generated code calls techUpgradeWord itself
+void hle_UpgradeLevel(Ctx& c) {
+    const u32 v = rd32(kCheatFlags), nv = techUpgradeWord(v);
+    if (nv != v) wr32(kCheatFlags, nv);
+    f_7FD57FF0_orig(c);
+    if (nv != v) wr32(kCheatFlags, v);
+}
+#endif
+
 // All craft (settings): CraftMask (0x7FCB9544; mission r3, game mode r4) builds the hangar's
 // craft for a mission from the craft passcodes' unlock bits (+0x658: 0x400 .. 0x40000, 0x200000;
 // copied to a mask at r13-19980) and the pilot's medals (AllMissionsMedal 0x7FCB9458: every

@@ -120,6 +120,10 @@ void schedule(int id, u64 atTb);   // (re)arm event id at time base value
 void unschedule(int id);
 bool scheduled(int id);
 void eventsInit();
+void clockInit();   // RL-NX (Stage193): the guest clock starts at the local time (cpu.cpp); after eventsInit, before the guest
+void clockForceHour(int hour);  // RL-NX (Stage194): the hour a mission starts at, -1 = the console's clock (cpu.cpp)
+int clockForcedHour();
+u32 rtcSeconds();   // RL-NX (Stage193): the RTC: local time, seconds since 2000-01-01
 void runDueEvents();               // on the guest thread: fire every due event
 void wakeGuest();                  // from any host thread: make the guest poll
 void gxGpPoll();                   // RL-NX (9.57): hw/gx_fifo.h - apply PE events the GP thread posted

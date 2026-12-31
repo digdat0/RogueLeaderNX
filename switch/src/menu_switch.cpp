@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>  // RL-NX (Stage194)
 #include <string>  // RL-NX: savePrefs keeps the file's other lines
 #include <sys/stat.h>  // RL-NX: mkdir for config/
 
@@ -37,6 +38,7 @@
 #include "native_jobs.h" // RL-NX: independent native array workers.
 #include "tex_jobs.h"  // RL-NX:
 
+namespace rt { void clockForceHour(int hour); int clockForcedHour(); }  // RL-NX (Stage194): runtime.h
 namespace rt {
 void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx.h (Clang only)
 bool cinematicSkip();  // RL-NX (Stage176): a cutscene is being skipped (hle_game.cpp)
@@ -191,11 +193,19 @@ extern "C" void rlnxGxPreparedSet(int); extern "C" int rlnxGxPreparedOn(); // RL
 extern "C" void rlnxGxDecodedSet(int); extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67.
 extern "C" void rlnxFifoLightBlockSet(int); extern "C" int rlnxFifoLightBlockOn(); // RL-NX: Stage 64.
 extern "C" void rlnxLightCacheSet(int); extern "C" int rlnxLightCacheOn();
-enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kDocked, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay, kResolution, kStickSensitivity, kStickDeadzone, kStickCurve }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kDocked, kTechUpgrades, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay, kResolution, kStickSensitivity, kStickDeadzone, kStickCurve, kMissionTime /* RL-NX (Stage194) */ }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+// RL-NX (Stage194; Stage195: in Extras, for players): MISSION TIME: one choice for each version of the Tatooine training (6-10, 10-16, 16-20, 20-6 h);
+// Imperial Academy Heist is the day mission in the first two, the night mission in the others. Not saved: every start is SYSTEM TIME.
+struct MissionTime { int hour; const char* label; };
+constexpr MissionTime kMissionTimes[] = {{-1, "SYSTEM TIME"}, {8, "MORNING 08:00"}, {12, "DAY 12:00"}, {18, "EVENING 18:00"}, {0, "NIGHT 00:00"}};
+int missionTimeIndex() {
+    for (int i = 0; i < int(std::size(kMissionTimes)); i++) if (kMissionTimes[i].hour == rt::clockForcedHour()) return i;
+    return 0;
+}
 // RL-NX: Stage 146 changes presentation only. Keep row IDs and persisted keys stable.
 constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kDocked, /* RL-NX (Stage192) */ kGameLog, kUpdate};
 // RL-NX (Stage176): cheats, skips and the stick, on a tab of their own. All off (stick: as before) until the player changes them.
-constexpr int kExtraRows[] = {kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kStickSensitivity, kStickDeadzone, kStickCurve};
+constexpr int kExtraRows[] = {kInvincible, kInfiniteLives, kInfiniteBombs, kTechUpgrades, /* RL-NX (Stage193) */ kMissionTime, /* RL-NX (Stage195): from the Debug tab */ kSkipLogos, kSkipCutscenes, kStickSensitivity, kStickDeadzone, kStickCurve};
 constexpr int kDebugRows[] = {kPerfLog, kProfiler, kResolution, /* RL-NX (Stage176): from the Game tab, 1280x720 wide is the default */ kUniformSplit, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138,
                               kS136Detail, kQueueTiming, kStatsLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw,
                               kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast, kDspThread, kFmRoAlias, kFmDirtyFill, kVmCheck,
@@ -278,6 +288,7 @@ bool* extraSwitch(int row) {
     case kInvincible: return &s.invincible;
     case kInfiniteLives: return &s.infiniteLives;
     case kInfiniteBombs: return &s.infiniteAmmo;
+    case kTechUpgrades: return &s.techUpgrades;  // RL-NX (Stage195): a setting of its own, off by default whatever the save holds
     case kSkipLogos: return &s.skipLogos;
     case kSkipCutscenes: return &s.skipCutscenes;
     default: return nullptr;
@@ -297,6 +308,7 @@ void syncStick() {
 // panel started every row at OFF, so the first A on a card with R2_STATS=1 "turned on" what was already on.
 void syncRows() {
     for (int row = kInvincible; row <= kSkipCutscenes; ++row) s_on[row].store(*extraSwitch(row), std::memory_order_relaxed);  // RL-NX (Stage176)
+    s_on[kTechUpgrades].store(*extraSwitch(kTechUpgrades), std::memory_order_relaxed);  // RL-NX (Stage195)
     syncStick();
     s_on[kFrameRate].store(swdk::overlay_fps_enabled(), std::memory_order_relaxed);
     s_on[kStatsLog].store(envOn("R2_STATS"), std::memory_order_relaxed);
@@ -378,7 +390,7 @@ void syncRows() {
 // Delete it to go back to the defaults. PROFILER has no plain form without a time limit
 // (R2_PROFILE=<seconds>), so it is saved as R2_PROFILER and switched on from boot by menuApplyBootPrefs.
 constexpr const char* kPrefKeys[kRowCount] = {"R2_FPS", "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING",
-                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_DSP_THREAD", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_FM_RO_ALIAS", "R2_FM_DIRTY_FILL", "R2_VM_CHECK", "R2_FM_PROBE", "R2_STALL_TRACE", "R2_BRIDGE_TIMING", "R2_FM_VM_ALIAS", "R2_VTX_LAYOUT_CACHE", "R2_TEX_JOBS", "R2_NATIVE_GX", "R2_REGCALL", "R2_NATIVE_CACHE", "R2_VM_FRAME", "R2_NATIVE_REVERB", "R2_NATIVE_JOBS", "R2_NATIVE_FIFO", "R2_NATIVE_VECTORS", "R2_QPS_LOOP", "R2_UNIFORM_DIRECT", "R2_INDEX_PATTERNS", "R2_TERRAIN_TIMING", "R2_NATIVE_TERRAIN", "R2_INPUT_OWNER", "R2_LIGHT_CACHE", "R2_QPS_37DC", "R2_QPS_33C4", "R2_SLOW_LEAF", "R2_HOT_NATIVES", "R2_HOT_LIGHTS", "R2_HOT_COLLISION", "R2_HOT_CULLING", "R2_HOT_OBJECTS", "R2_HOT_DRAWING", "R2_HOT_RANKS", "R2_HOT_TERRAIN", "R2_HOT_LARGE", "R2_BRIDGE_BP_FAST", "R2_FIFO_LIGHT_BLOCK", "R2_GX_DECODED", "R2_GX_PREPARED", "R2_GX_TRANSLATOR", "R2_GX_SCHEDULED", "R2_GX_MESHES", "R2_NATIVE_SCENE", "R2_136_DETAIL", "R2_136_SPLIT", "R2_136_QUEUE", "R2_136_FAST", "R2_136_WAKE", "R2_136_CORE2", "R2_137_PACK", "R2_STAGE138", "R2_INVINCIBLE", "R2_INFINITE_LIVES", "R2_INFINITE_BOMBS", "R2_SKIP_LOGOS", "R2_SKIP_CUTSCENES", "R2_DOCKED_1080"}; // RL-NX: // RL-NX: REG CALL preference // RL-NX: NATIVE GX preference  // RL-NX (Stage 16c): R2_FM_RO_ALIAS; (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
+                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_DSP_THREAD", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_FM_RO_ALIAS", "R2_FM_DIRTY_FILL", "R2_VM_CHECK", "R2_FM_PROBE", "R2_STALL_TRACE", "R2_BRIDGE_TIMING", "R2_FM_VM_ALIAS", "R2_VTX_LAYOUT_CACHE", "R2_TEX_JOBS", "R2_NATIVE_GX", "R2_REGCALL", "R2_NATIVE_CACHE", "R2_VM_FRAME", "R2_NATIVE_REVERB", "R2_NATIVE_JOBS", "R2_NATIVE_FIFO", "R2_NATIVE_VECTORS", "R2_QPS_LOOP", "R2_UNIFORM_DIRECT", "R2_INDEX_PATTERNS", "R2_TERRAIN_TIMING", "R2_NATIVE_TERRAIN", "R2_INPUT_OWNER", "R2_LIGHT_CACHE", "R2_QPS_37DC", "R2_QPS_33C4", "R2_SLOW_LEAF", "R2_HOT_NATIVES", "R2_HOT_LIGHTS", "R2_HOT_COLLISION", "R2_HOT_CULLING", "R2_HOT_OBJECTS", "R2_HOT_DRAWING", "R2_HOT_RANKS", "R2_HOT_TERRAIN", "R2_HOT_LARGE", "R2_BRIDGE_BP_FAST", "R2_FIFO_LIGHT_BLOCK", "R2_GX_DECODED", "R2_GX_PREPARED", "R2_GX_TRANSLATOR", "R2_GX_SCHEDULED", "R2_GX_MESHES", "R2_NATIVE_SCENE", "R2_136_DETAIL", "R2_136_SPLIT", "R2_136_QUEUE", "R2_136_FAST", "R2_136_WAKE", "R2_136_CORE2", "R2_137_PACK", "R2_STAGE138", "R2_INVINCIBLE", "R2_INFINITE_LIVES", "R2_INFINITE_BOMBS", "R2_SKIP_LOGOS", "R2_SKIP_CUTSCENES", "R2_DOCKED_1080", "R2_TECH_UPGRADES"}; // RL-NX: // RL-NX: REG CALL preference // RL-NX: NATIVE GX preference  // RL-NX (Stage 16c): R2_FM_RO_ALIAS; (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
 constexpr const char* kPrefDir = "sdmc:/switch/RogueLeader-NX/config";
 constexpr const char* kPrefPath = "sdmc:/switch/RogueLeader-NX/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
 constexpr const char* kPrefTmp = "sdmc:/switch/RogueLeader-NX/config/settings.cfg.tmp";
@@ -436,7 +448,7 @@ void savePrefs() {
 
 void apply(int row, bool on) {
     switch (row) {
-    case kInvincible: case kInfiniteLives: case kInfiniteBombs: case kSkipLogos: case kSkipCutscenes:  // RL-NX (Stage176): at once
+    case kInvincible: case kInfiniteLives: case kInfiniteBombs: case kTechUpgrades: case kSkipLogos: case kSkipCutscenes:  // RL-NX (Stage176): at once
         *extraSwitch(row) = on;
         break;
     case kQps37: rt::setPsq37(on); break; // RL-NX:
@@ -524,7 +536,7 @@ void apply(int row, bool on) {
     s_on[row].store(on, std::memory_order_relaxed);
     savePrefs();  // RL-NX: remembered for the next boot (config/settings.cfg)
     static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "dsp thread", "invert flight", "rumble", "game logging", "fm ro alias", "fm dirty fill", "vm check", "fm probe", "stall trace", "bridge timing", "fm vm alias",
-        "vertex layout cache", "tex jobs", "native gx", "reg call", "native cache", "vm frame", "native reverb", "native jobs", "native fifo", "native vectors", "qps loop", "uniform direct", "index patterns", "terrain timing", "native terrain", "input owner", "light cache", "qps 37dc", "qps 33c4", "slow leaf", "hot natives", "hot lights", "hot collision", "hot culling", "hot objects", "hot drawing", "hot ranks", "hot terrain", "hot large", "bridge bp fast", "fifo light block", "gx decoded", "gx prepared", "gx translator", "gx scheduled", "gx meshes", "native scene", "136 detail", "ubo split", "queue timing", "queue fast", "queue wake", "render core2", "optimization pack", "stage 142", "invincible", "infinite lives", "infinite bombs", "skip logos", "skip cutscenes", "docked 1080p"}; // RL-NX: // RL-NX: // RL-NX: complete the row log names through NATIVE GX.  // RL-NX (Stage 16c): fm ro alias  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
+        "vertex layout cache", "tex jobs", "native gx", "reg call", "native cache", "vm frame", "native reverb", "native jobs", "native fifo", "native vectors", "qps loop", "uniform direct", "index patterns", "terrain timing", "native terrain", "input owner", "light cache", "qps 37dc", "qps 33c4", "slow leaf", "hot natives", "hot lights", "hot collision", "hot culling", "hot objects", "hot drawing", "hot ranks", "hot terrain", "hot large", "bridge bp fast", "fifo light block", "gx decoded", "gx prepared", "gx translator", "gx scheduled", "gx meshes", "native scene", "136 detail", "ubo split", "queue timing", "queue fast", "queue wake", "render core2", "optimization pack", "stage 142", "invincible", "infinite lives", "infinite bombs", "skip logos", "skip cutscenes", "docked 1080p", "all tech upgrades"}; // RL-NX: // RL-NX: // RL-NX: complete the row log names through NATIVE GX.  // RL-NX (Stage 16c): fm ro alias  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
     rt::logf("menu", "perf: %s %s", kLogNames[row], on ? "on" : "off");
 }
 
@@ -587,6 +599,10 @@ void pollPad() {
             setResolution((resolutionIndex() + 1) % rlnx::resolution::kCount);
             savePrefs();
             rt::logf("menu", "resolution %s", rlnx::resolution::kOptions[resolutionIndex()].key);
+        }
+        else if (rows[sel] == kMissionTime) {  // RL-NX (Stage194): A steps through the times
+            rt::clockForceHour(kMissionTimes[(missionTimeIndex() + 1) % std::size(kMissionTimes)].hour);
+            rt::logf("menu", "mission time %s", kMissionTimes[missionTimeIndex()].label);
         }
         else if (isStickRow(rows[sel])) changeStick(rows[sel], 1, true);  // RL-NX (Stage176): A goes round
         else if (rows[sel] == kInputRecord || rows[sel] == kInputReplay)
@@ -651,12 +667,13 @@ void menuLoadPrefs() {
 void menuApplyBootPrefs() {
     {  // RL-NX (Stage176): the Extras tab. Off, and the stick as it always was, unless settings.cfg says otherwise
         for (int row = kInvincible; row <= kSkipCutscenes; ++row) *extraSwitch(row) = envOn(kPrefKeys[row]);
+        *extraSwitch(kTechUpgrades) = envOn(kPrefKeys[kTechUpgrades]);  // RL-NX (Stage195)
         rt::settings::Settings& s = rt::settings::get();
         s.stickSensitivity = rlnx::stick::parse(rlnx::stick::kSensitivity, getenv("R2_STICK_SENSITIVITY"));
         s.stickDeadzone = s.cStickDeadzone = rlnx::stick::parse(rlnx::stick::kDeadzone, getenv("R2_STICK_DEADZONE"));
         s.stickCurve = rt::settings::StickCurve(rlnx::stick::parseCurve(getenv("R2_STICK_CURVE")));
-        rt::logf("opts", "extras: invincible %d lives %d bombs %d skip logos %d cutscenes %d; stick sensitivity %d deadzone %d curve %s", s.invincible,
-                 s.infiniteLives, s.infiniteAmmo, s.skipLogos, s.skipCutscenes, s.stickSensitivity, s.stickDeadzone, rlnx::stick::kCurveKeys[int(s.stickCurve)]);
+        rt::logf("opts", "extras: invincible %d lives %d bombs %d tech upgrades %d skip logos %d cutscenes %d; stick sensitivity %d deadzone %d curve %s", s.invincible,
+                 s.infiniteLives, s.infiniteAmmo, s.techUpgrades, s.skipLogos, s.skipCutscenes, s.stickSensitivity, s.stickDeadzone, rlnx::stick::kCurveKeys[int(s.stickCurve)]);
     }
     rt::setPsq37(envOn("R2_QPS_37DC")); // RL-NX: Stage 39 default off until an explicit A/B.
     rt::setPsq33(envOn("R2_QPS_33C4")); // RL-NX:
@@ -767,7 +784,7 @@ extern "C" bool rl_nx_menu_draw() {
     static const float kBg[4] = {0.02f, 0.04f, 0.09f, 1.0f};
     static const float kBgRow[4] = {0.10f, 0.16f, 0.30f, 1.0f};
     static const float kLine[4] = {0.30f, 0.42f, 0.70f, 1.0f};
-    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142", "INVINCIBILITY", "INFINITE LIVES", "INFINITE BOMBS", "SKIP LOGOS", "SKIP CUTSCENES", "DOCKED"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
+    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142", "INVINCIBILITY", "INFINITE LIVES", "INFINITE BOMBS", "SKIP LOGOS", "SKIP CUTSCENES", "DOCKED", "ALL TECH UPGRADES"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
 
     const bool debug = s_debug.load(std::memory_order_relaxed);
     const int tab = s_tab.load(std::memory_order_relaxed);
@@ -849,7 +866,7 @@ extern "C" bool rl_nx_menu_draw() {
         const int rowY = y + k * lineH;
         if (here) swdk::draw_rect(cx - pad / 2, rowY - 2, contentW + pad, lineH, kBgRow);
         char buf[40];
-        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : r == kResolution ? "RESOLUTION" : r == kStickSensitivity ? "STICK SENSITIVITY" : r == kStickDeadzone ? "STICK DEADZONE" : r == kStickCurve ? "STICK RESPONSE" : kNames[r]);
+        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : r == kResolution ? "RESOLUTION" : r == kMissionTime ? "MISSION TIME" : r == kStickSensitivity ? "STICK SENSITIVITY" : r == kStickDeadzone ? "STICK DEADZONE" : r == kStickCurve ? "STICK RESPONSE" : kNames[r]);
         const char* lines[1] = {buf};
         swdk::draw_text(cx, rowY, scale, lines, 1, here ? kGold : kText, here ? kBgRow : kBg);
         if (r == kInputRecord || r == kInputReplay) { // RL-NX: atomic status for the render worker.
@@ -859,6 +876,11 @@ extern "C" bool rl_nx_menu_draw() {
         }
         if (r == kResolution) {  // RL-NX (Stage170)
             const char* val[1] = {rlnx::resolution::kOptions[resolutionIndex()].label};
+            swdk::draw_text(cx + 16 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
+            continue;
+        }
+        if (r == kMissionTime) {  // RL-NX (Stage194)
+            const char* val[1] = {kMissionTimes[missionTimeIndex()].label};
             swdk::draw_text(cx + 16 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
             continue;
         }
@@ -905,6 +927,8 @@ extern "C" bool rl_nx_menu_draw() {
     case kInfiniteLives: help = "LOST SHIPS DO NOT COUNT"; break;
     case kInfiniteBombs: help = "BOMBS, TORPEDOES, MISSILES REFILL"; break;
     case kDocked: help = "TV ONLY, HANDHELD IS ALWAYS 720P"; break;  // RL-NX (Stage192)
+    case kTechUpgrades: help = "ALL SHIPS, FROM THE NEXT MISSION"; break;  // RL-NX (Stage193)
+    case kMissionTime: help = "TATOOINE, ACADEMY: NEXT START"; break;  // RL-NX (Stage194)
     case kSkipLogos: help = "FAST START, FROM THE NEXT LAUNCH"; break;
     case kSkipCutscenes: help = "PRESS B IN A CUTSCENE TO SKIP IT"; break;
     case kStickSensitivity: help = "HIGHER: FULL TURN COMES SOONER"; break;

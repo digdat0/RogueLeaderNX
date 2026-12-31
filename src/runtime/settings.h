@@ -95,6 +95,7 @@ struct Settings {
     // cheats
     bool invincible = false;
     bool infiniteLives = false;
+    bool techUpgrades = false;  // RL-NX (Stage195): every tech upgrade at its best; decides instead of the save's passcode flag (hle_game.cpp)
     bool infiniteAmmo = false;  // secondary weapons: torpedoes, bombs, missiles
     bool perfectStats = false;  // mission results: 0:01, every enemy, 100%, nothing lost (hle_game.cpp)
     bool allCraft = false;      // every craft a mission allows in its hangar (passcodes and medals; hle_game.cpp)

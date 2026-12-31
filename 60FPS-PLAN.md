@@ -4,6 +4,8 @@ Newest: **Stage 184 (4983, repeated scattered objects reuse the pass of the one 
 
 **Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working.
 
+Stage 193 (build 4999, flown; released in 1.0.4) fixes a hang and the clock; no speed change intended. The read-pointer reads that now wait happen only at FIFO changes; check Hoth once against 1.0.3 all the same. Details: AGENTS.md.
+
 ## Stage 191: 1920x1080 wide as a test choice (build 4993, flown docked)
 
 For docked play; the 1280x720 wide target does not change. The question it answers: does the GPU hold 60 at 2.25 times the pixels with the docked clock? Estimate about 14.5 ms typical and 18.5 ms in heavy scenes. Fly the same mission docked at both sizes. Details: AGENTS.md, Stage 191.
