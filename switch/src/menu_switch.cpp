@@ -21,8 +21,10 @@
 // also the modifier of the save-state hotkeys (Minus + RB / LB / d-pad), which must not open the panel.
 #include <switch.h>
 
+#include <algorithm>  // RL-NX (Stage202)
 #include <atomic>
 #include <cctype>
+#include <cmath>  // RL-NX (Stage202)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,8 +39,12 @@
 #include "gfx/bridge_timing.h"  // RL-NX: the worker timing switch.
 #include "native_jobs.h" // RL-NX: independent native array workers.
 #include "tex_jobs.h"  // RL-NX:
+#include "menu_font.h"  // RL-NX (Stage202): the game's own fonts
+#include "menu_paint.h"  // RL-NX (Stage202): how the menu looks
+#include "../deko/pixel_font.h"  // RL-NX (Stage202)
 
 namespace rt { void clockForceHour(int hour); int clockForcedHour(); }  // RL-NX (Stage194): runtime.h
+namespace rt::mission { bool retryAvailable(); void retry(); }  // RL-NX (Stage200): runtime.h
 namespace rt {
 void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx.h (Clang only)
 bool cinematicSkip();  // RL-NX (Stage176): a cutscene is being skipped (hle_game.cpp)
@@ -143,6 +149,10 @@ void draw_text(int left, int top, int scale, const char* const* lines, int count
                const float bg[4]);
 void draw_rect(int left, int top, int width, int height, const float color[4]);
 void surface_size(int* w, int* h);  // RL-NX: swapchain pixels
+enum { kPictureMenu = 0, kPictureFps = 1, kPictureBoot = 2 };                            // RL-NX (Stage203)
+void menu_picture_changed(int which, int x0, int y0, int x1, int y1);  // RL-NX (Stage202): pattern.cpp
+void menu_picture_draw(int which, const uint32_t* pixels, int w, int h, int left, int top);
+void menu_picture_release(int which);
 bool overlay_fps_enabled();     // the top-middle "FPS N" counter (frames actually presented), R2_FPS
 void overlay_fps_set(bool on);  // switched by the FRAME RATE row
 }  // namespace swdk
@@ -193,7 +203,7 @@ extern "C" void rlnxGxPreparedSet(int); extern "C" int rlnxGxPreparedOn(); // RL
 extern "C" void rlnxGxDecodedSet(int); extern "C" int rlnxGxDecodedOn(); // RL-NX: Stage 67.
 extern "C" void rlnxFifoLightBlockSet(int); extern "C" int rlnxFifoLightBlockOn(); // RL-NX: Stage 64.
 extern "C" void rlnxLightCacheSet(int); extern "C" int rlnxLightCacheOn();
-enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kDocked, kTechUpgrades, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay, kResolution, kStickSensitivity, kStickDeadzone, kStickCurve, kMissionTime /* RL-NX (Stage194) */ }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kDspThread, kInvertFlight, kRumble, kGameLog, kFmRoAlias, kFmDirtyFill, kVmCheck, kFmProbe, kStallTrace, kBridgeTiming, kFmVmAlias, kVertexLayoutCache, kTexJobs, kNativeGx, kRegCall, kNativeCache, kVmFrame, kNativeReverb, kNativeJobs, kNativeFifo, kNativeVectors, kPsqLoop, kUniformDirect, kIndexPatterns, kTerrainTiming, kNativeTerrain, kInputOwner, kLightCache, kQps37, kQps33, kSlowLeaf, kHotMaster, kHotLights, kHotCollision, kHotCulling, kHotObjects, kHotDrawing, kHotRanks, kHotTerrain, kHotLarge, kBridgeBpFast, kFifoLightBlock, kGxDecoded, kGxPrepared, kGxTranslator, kGxScheduled, kGxMeshes, kNativeScene, kS136Detail, kUniformSplit, kQueueTiming, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138, kInvincible, kInfiniteLives, kInfiniteBombs, kSkipLogos, kSkipCutscenes, kDocked, kTechUpgrades, kRowCount, kUpdate = kRowCount, kInputRecord, kInputReplay, kResolution, kStickSensitivity, kStickDeadzone, kStickCurve, kMissionTime /* RL-NX (Stage194) */, kRetryMission /* RL-NX (Stage200) */ }; // RL-NX: actions are never persisted. // RL-NX: NATIVE GX  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
 // RL-NX (Stage194; Stage195: in Extras, for players): MISSION TIME: one choice for each version of the Tatooine training (6-10, 10-16, 16-20, 20-6 h);
 // Imperial Academy Heist is the day mission in the first two, the night mission in the others. Not saved: every start is SYSTEM TIME.
 struct MissionTime { int hour; const char* label; };
@@ -203,9 +213,11 @@ int missionTimeIndex() {
     return 0;
 }
 // RL-NX: Stage 146 changes presentation only. Keep row IDs and persisted keys stable.
-constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kDocked, /* RL-NX (Stage192) */ kGameLog, kUpdate};
-// RL-NX (Stage176): cheats, skips and the stick, on a tab of their own. All off (stick: as before) until the player changes them.
-constexpr int kExtraRows[] = {kInvincible, kInfiniteLives, kInfiniteBombs, kTechUpgrades, /* RL-NX (Stage193) */ kMissionTime, /* RL-NX (Stage195): from the Debug tab */ kSkipLogos, kSkipCutscenes, kStickSensitivity, kStickDeadzone, kStickCurve};
+// RL-NX (Stage202): one Game tab with everything on one page (asked for by the user): the former Extras (Stage176: cheats, skips, the stick) follow
+// the former Game rows in the same order. Sixteen options in two columns, top to bottom, then RETRY MISSION above UPDATE.
+constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kDocked, /* RL-NX (Stage192) */ kGameLog, kSkipLogos, kSkipCutscenes,
+                             kInvincible, kInfiniteLives, kInfiniteBombs, kTechUpgrades, /* RL-NX (Stage193) */ kMissionTime, /* RL-NX (Stage195) */ kStickSensitivity, kStickDeadzone, kStickCurve,
+                             kRetryMission, /* RL-NX (Stage200) */ kUpdate};
 constexpr int kDebugRows[] = {kPerfLog, kProfiler, kResolution, /* RL-NX (Stage176): from the Game tab, 1280x720 wide is the default */ kUniformSplit, kQueueFast, kQueueWake, kRenderCore2, kPack, kStage138,
                               kS136Detail, kQueueTiming, kStatsLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw,
                               kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast, kDspThread, kFmRoAlias, kFmDirtyFill, kVmCheck,
@@ -248,19 +260,42 @@ constexpr int kDebugRows[] = {kPerfLog, kProfiler, kResolution, /* RL-NX (Stage1
                               kInputRecord, kInputReplay, // RL-NX: Up wraps to replay in Debug.
 };
 constexpr int kGameN = int(sizeof kGameRows / sizeof kGameRows[0]), kDebugN = int(sizeof kDebugRows / sizeof kDebugRows[0]);
-constexpr int kExtraN = int(sizeof kExtraRows / sizeof kExtraRows[0]);
-// RL-NX (Stage176): shown as GAME, EXTRAS, DEBUG. The Debug tab keeps number 1 (the replay tool reads it from the log).
-enum Tab { kTabGame = 0, kTabDebug = 1, kTabExtras = 2 };
-constexpr int kTabOrder[] = {kTabGame, kTabExtras, kTabDebug};
-constexpr const int* tabRows(int tab) { return tab == kTabDebug ? kDebugRows : tab == kTabExtras ? kExtraRows : kGameRows; }
-constexpr int tabCount(int tab) { return tab == kTabDebug ? kDebugN : tab == kTabExtras ? kExtraN : kGameN; }
+static_assert(kGameN == rlnx::menu_paint::kOptions + rlnx::menu_paint::kBars);  // RL-NX (Stage202): all of them fit
+// RL-NX (Stage201): the CONTROLS tab: what the buttons do in flight, to read only. The names are the Switch's: its SDL driver gives A, B, X, Y by
+// name, and the game's own map is CraftInputSetUp. RL-NX (Stage202): all on one page, each with its button drawn, so nothing is selected there.
+using rlnx::menu_paint::Control;  // RL-NX (Stage202)
+constexpr Control kControls[] = {
+    {"LEFT STICK", "STEER", "INVERT FLIGHT IS IN THE GAME TAB"},
+    {"A", "LASERS", "HOLD IT TO KEEP FIRING"},
+    {"B", "SPECIAL WEAPON", "TORPEDOES, MISSILES, BOMBS, CABLE"},
+    {"ZR", "FULL SPEED", "ALSO THE BOOST, OR MOVES THE WINGS"},
+    {"L + ZR", "SPEED ONLY", "FASTER WITHOUT THE BOOST OR WINGS"},
+    {"ZL", "FULL BRAKE", "ALSO TIGHT TURNS, OPENS THE WINGS"},
+    {"L", "GENTLE BRAKE", "SLOWS DOWN A LITTLE"},
+    {"R", "ROLL", "HOLD IT AND MOVE THE LEFT STICK"},
+    {"X", "COCKPIT VIEW", "SWITCHES BETWEEN INSIDE AND OUTSIDE"},
+    {"Y", "TARGETING", "THE TARGETING COMPUTER"},
+    {"RIGHT STICK", "LOOK AROUND", "FROM OUTSIDE IT MOVES THE CAMERA"},
+    {"D-PAD", "WINGMEN", "SHOWS THE ORDERS, THEN GIVES ONE"},
+    {"PLUS", "PAUSE", "THE GAME'S OWN PAUSE SCREEN"},
+    {"MINUS", "THIS MENU", "OPENS AND CLOSES IT"},
+};
+constexpr int kControlN = int(std::size(kControls));
+// RL-NX (Stage202): GAME and CONTROLS; DEBUG (R2_DEBUG_MENU=1) comes last, because it is not always there, and keeps number 1 (the replay tool reads it
+// from the log).
+enum Tab { kTabGame = 0, kTabDebug = 1, kTabControls = 3 };
+constexpr int kTabOrder[] = {kTabGame, kTabControls, kTabDebug};
+constexpr const int* tabRows(int tab) { return tab == kTabDebug ? kDebugRows : kGameRows; }
+constexpr int tabCount(int tab) { return tab == kTabDebug ? kDebugN : kGameN; }
 constexpr bool isStickRow(int row) { return row == kStickSensitivity || row == kStickDeadzone || row == kStickCurve; }
 
 namespace {
 
 // The panel's state: written by the guest thread (menuDraw), read by the render worker (rl_nx_menu_draw).
 std::atomic<bool> s_open{false};
+std::atomic<bool> s_retryAsk{false};  // RL-NX (Stage200): RETRY MISSION was pressed once, the next A does it
 std::atomic<int> s_sel{0};
+int s_column = 0;                  // RL-NX (Stage202): guest thread: the Game tab's column the cursor was in last
 std::atomic<int> s_tab{0};         // RL-NX: enum Tab
 std::atomic<int> s_stick[3];       // RL-NX (Stage176): what the stick rows show: sensitivity, deadzone, curve
 std::atomic<bool> s_skipping{false};  // RL-NX (Stage176): SKIPPING is shown while a cutscene runs flat out
@@ -560,6 +595,7 @@ void pollPad() {
         s_sel.store(0, std::memory_order_relaxed);
         s_tab.store(0, std::memory_order_relaxed);
         s_open.store(open, std::memory_order_relaxed);
+        s_retryAsk.store(false, std::memory_order_relaxed);  // RL-NX (Stage200)
         rt::logf("menu", "perf: panel %s", open ? "open" : "closed");
     }
     // Presses made while the panel is closed are consumed here too, so none fires on the frame it opens.
@@ -569,13 +605,16 @@ void pollPad() {
     const bool left = hotkeys::padEdge(hotkeys::PadLeft), right = hotkeys::padEdge(hotkeys::PadRight);
     const bool tabL = hotkeys::padEdge(hotkeys::PadL), tabR = hotkeys::padEdge(hotkeys::PadR);
     if (!s_open.load(std::memory_order_relaxed)) return;
+    if (up || down || left || right || tabL || tabR || !rt::mission::retryAvailable()) s_retryAsk.store(false, std::memory_order_relaxed);  // RL-NX (Stage200)
     int tab = s_tab.load(std::memory_order_relaxed);
-    const int here = tabRows(tab)[s_sel.load(std::memory_order_relaxed) % tabCount(tab)];
+    const int here = tab == kTabControls ? -1 : tabRows(tab)[s_sel.load(std::memory_order_relaxed) % tabCount(tab)];
     if (isStickRow(here) && left != right) {
         changeStick(here, right ? 1 : -1, false);
         return;
     }
-    if (const int dir = int(right || tabR) - int(left || tabL); dir != 0) {
+    // RL-NX (Stage202): L and R change tabs everywhere; left and right only where there are no columns to move between
+    const bool columns = tab == kTabGame;
+    if (const int dir = int(tabR || (right && !columns)) - int(tabL || (left && !columns)); dir != 0) {
         const int shown = s_debug.load(std::memory_order_relaxed) ? 3 : 2;
         int at = 0;
         while (at < shown - 1 && kTabOrder[at] != tab) ++at;
@@ -584,12 +623,16 @@ void pollPad() {
         s_sel.store(0, std::memory_order_relaxed);
         return;
     }
+    if (tab == kTabControls) return;  // only to read
     const int n = tabCount(tab);
     const int* rows = tabRows(tab);
     int sel = s_sel.load(std::memory_order_relaxed);
     if (sel >= n) sel = 0;
-    if (up) sel = (sel + n - 1) % n;
-    if (down) sel = (sel + 1) % n;
+    if (columns) sel = rlnx::menu_paint::moveCursor(sel, s_column, int(right) - int(left), int(down) - int(up));
+    else {
+        if (up) sel = (sel + n - 1) % n;
+        if (down) sel = (sel + 1) % n;
+    }
     // RL-NX: let remote replay confirm the actual selection before sending A.
     if (up || down) rt::logf("menu", "navigation tab=%d replay=%d", tab, int(rows[sel] == kInputReplay));
     s_sel.store(sel, std::memory_order_relaxed);
@@ -603,6 +646,14 @@ void pollPad() {
         else if (rows[sel] == kMissionTime) {  // RL-NX (Stage194): A steps through the times
             rt::clockForceHour(kMissionTimes[(missionTimeIndex() + 1) % std::size(kMissionTimes)].hour);
             rt::logf("menu", "mission time %s", kMissionTimes[missionTimeIndex()].label);
+        }
+        else if (rows[sel] == kRetryMission) {  // RL-NX (Stage200): the second A closes the panel and starts the mission over
+            if (!rt::mission::retryAvailable()) return;
+            if (!s_retryAsk.exchange(true, std::memory_order_relaxed)) return;
+            s_retryAsk.store(false, std::memory_order_relaxed);
+            s_open.store(false, std::memory_order_relaxed);
+            rt::logf("menu", "retry mission");
+            rt::mission::retry();
         }
         else if (isStickRow(rows[sel])) changeStick(rows[sel], 1, true);  // RL-NX (Stage176): A goes round
         else if (rows[sel] == kInputRecord || rows[sel] == kInputReplay)
@@ -628,6 +679,7 @@ void menuDraw() {
             rt::logf("menu", "perf: panel open at start (R2_MENU_OPEN)");
         }
     }
+    rlnx::menu_font::capture();  // RL-NX (Stage202)
     pollPad();
     s_skipping.store(rt::cinematicSkip(), std::memory_order_relaxed);  // RL-NX (Stage176)
 }
@@ -758,14 +810,236 @@ void menuApplyBootPrefs() {
 }  // namespace rt::gfx
 
 // The panel, drawn into the bound swapchain image by the present path (deko/device.cpp) on the render worker.
-// Returns whether it recorded anything (the caller then restores the frame's viewport). The 3x5 font is 4x6
-// pixels per cell at scale 1. RL-NX (2026-11-27): the panel is centred on the screen with a double border, a
-// title (and the Game / Debug tabs when Debug is shown) above, the rows, and a footer naming the buttons.
-// The scale is fitted to the screen (4-5 at 720p); every text line is one draw_text, well inside the
-// text pass's 768-cell budget. The panel's fills are opaque so the layered rectangles do not tint each other.
+// Returns whether it recorded anything (the caller then restores the frame's viewport).
+// RL-NX (Stage202): menu_paint.h paints it into memory, in the game's own fonts; only what changed is painted and sent again. While the panel
+// is open the game behind it is darkened.
+namespace rt::gfx {
+namespace {
+
+namespace paint = rlnx::menu_paint;
+
+// Until the game has loaded its fonts (the first second): the 3x5 pixel font, with the same measures as theirs.
+const rlnx::menu_font::Font& pixelFont() {
+    static rlnx::menu_font::Font f;
+    if (f.width == 0) {
+        constexpr int kDot = 6;
+        f.width = 128 * 3 * kDot, f.height = 5 * kDot, f.lineHeight = 46;
+        f.cover.assign(size_t(f.width) * size_t(f.height), 0);
+        for (int ch = 32; ch < 127; ch++) {
+            const uint32_t bits = swdk::glyph_bits(char(toupper(ch)));
+            f.glyphs[ch] = {int16_t(ch * 3 * kDot), 0, 3 * kDot, 5 * kDot, 5 * kDot, 0, kDot, 3 * kDot, true};
+            for (int y = 0; y < 5 * kDot; y++)
+                for (int x = 0; x < 3 * kDot; x++)
+                    if (bits >> (14 - y / kDot * 3 - x / kDot) & 1) f.cover[size_t(y) * size_t(f.width) + size_t(ch * 3 * kDot + x)] = 255;
+        }
+    }
+    return f;
+}
+
+const char* rowName(int r) {
+    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142", "INVINCIBILITY", "INFINITE LIVES", "INFINITE BOMBS", "SKIP LOGOS", "SKIP CUTSCENES", "DOCKED", "ALL TECH UPGRADES"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
+    switch (r) {
+    case kInputRecord: return "INPUT RECORD";
+    case kInputReplay: return "INPUT REPLAY";
+    case kUpdate: return "UPDATE";
+    case kResolution: return "RESOLUTION";
+    case kMissionTime: return "MISSION TIME";
+    case kRetryMission: return "RETRY MISSION";
+    case kStickSensitivity: return "STICK SENSITIVITY";
+    case kStickDeadzone: return "STICK DEADZONE";
+    case kStickCurve: return "STICK RESPONSE";
+    default: return kNames[r];
+    }
+}
+
+// What a row shows on its right side. `here`: it is the selected one.
+void fillItem(paint::Item& it, int r, bool here, paint::State& s) {
+    snprintf(it.label, sizeof it.label, "%s", rowName(r));
+    const auto value = [&](const char* text, paint::Tone tone) { snprintf(it.value, sizeof it.value, "%s", text); it.tone = tone; };
+    if (r == kInputRecord || r == kInputReplay) return value(rt::input::tapeStatus(r == kInputReplay), paint::kValue);  // RL-NX: atomic status for the render worker.
+    if (r == kResolution) return value(rlnx::resolution::kOptions[resolutionIndex()].label, paint::kValue);              // RL-NX (Stage170)
+    if (r == kMissionTime) return value(kMissionTimes[missionTimeIndex()].label, paint::kValue);                          // RL-NX (Stage194)
+    if (r == kRetryMission) {  // RL-NX (Stage200)
+        const bool can = rt::mission::retryAvailable(), ask = s_retryAsk.load(std::memory_order_relaxed);
+        return value(!can ? "NOT FLYING" : ask ? "ARE YOU SURE?" : "START OVER", !can ? paint::kOff : ask ? paint::kAsk : paint::kValue);
+    }
+    if (isStickRow(r)) {  // RL-NX (Stage176)
+        char num[24];
+        const int v = s_stick[r - kStickSensitivity].load(std::memory_order_relaxed);
+        if (r == kStickCurve) snprintf(num, sizeof num, here ? "< %s >" : "%s", rlnx::stick::kCurveLabels[v]);
+        else snprintf(num, sizeof num, here ? "< %d%% >" : "%d%%", v);
+        return value(num, paint::kValue);
+    }
+    if (r == kUpdate) {  // RL-NX: the updater's state as short text (A does the next step)
+        int pct = 0;
+        char tag[32] = {}, text[24] = {};
+        const int st = rlUpdaterState(&pct, tag, sizeof tag);
+        s.progress = st == 4 ? pct : -1;
+        switch (st) {  // updater_switch.cpp State: 0 idle 1 checking 2 up to date 3 available 4 downloading 5 ready 6 failed
+        case 0: return value("CHECK NOW", paint::kValue);
+        case 1: return value("CHECKING...", paint::kValue);
+        case 2: return value("UP TO DATE", paint::kOn);
+        case 3: snprintf(text, sizeof text, "GET %.16s", tag); return value(text, paint::kAsk);
+        case 4: snprintf(text, sizeof text, "DOWNLOADING %d%%", pct); return value(text, paint::kValue);
+        case 5: return value("RESTART NOW", paint::kAsk);
+        default: return value("FAILED", paint::kOff);
+        }
+    }
+    const bool on = s_on[r].load(std::memory_order_relaxed);
+    if (r == kDocked) return value(on ? "1080P" : "720P", paint::kValue);  // RL-NX (Stage192)
+    value(on ? "ON" : "OFF", on ? paint::kOn : paint::kOff);
+}
+
+// One line on what the selected row does
+const char* rowHelp(int r) {
+    switch (r) {
+    case kFrameRate: return "SHOWS THE FRAMES PER SECOND";
+    case kInvertFlight: return "SWAPS UP AND DOWN WHEN YOU FLY";
+    case kRumble: return "THE CONTROLLER SHAKES WITH THE ACTION";
+    case kHdTextures: return "SHARPER PICTURES FROM THE MODS/HD FOLDER";
+    case kGameLog: return "MORE DETAIL IN THE LOG, FOR PROBLEM REPORTS";
+    case kInvincible: return "YOUR SHIP CANNOT BE DESTROYED";
+    case kInfiniteLives: return "LOST SHIPS DO NOT COUNT";
+    case kInfiniteBombs: return "BOMBS, TORPEDOES, MISSILES REFILL";
+    case kDocked: return "TV ONLY, HANDHELD IS ALWAYS 720P";  // RL-NX (Stage192)
+    case kTechUpgrades: return "ALL SHIPS, FROM THE NEXT MISSION";  // RL-NX (Stage193)
+    case kMissionTime: return "TATOOINE, ACADEMY: NEXT START";  // RL-NX (Stage194)
+    case kRetryMission: return s_retryAsk.load(std::memory_order_relaxed) ? "PRESS A AGAIN TO START OVER" : "FROM THE START, WITH 3 LIVES";  // RL-NX (Stage200)
+    case kSkipLogos: return "FAST START, FROM THE NEXT LAUNCH";
+    case kSkipCutscenes: return "PRESS B IN A CUTSCENE TO SKIP IT";
+    case kStickSensitivity: return "HIGHER: FULL TURN COMES SOONER";
+    case kStickDeadzone: return "RAISE IT IF YOUR SHIP DRIFTS";
+    case kStickCurve: return "SMOOTH IS GENTLE NEAR THE CENTRE";
+    case kUpdate: return "GETS THE NEWEST VERSION FROM GITHUB";
+    default: return "FOR TESTING";
+    }
+}
+
+void fillState(paint::State& s, int width, int height, bool fonts) {
+    s.clear();
+    const bool debug = s_debug.load(std::memory_order_relaxed);
+    const int tab = s_tab.load(std::memory_order_relaxed), sel = s_sel.load(std::memory_order_relaxed);
+    s.width = width, s.height = height, s.fonts = fonts;
+    s.tabs = debug ? 3 : 2;
+    while (s.tab < s.tabs - 1 && kTabOrder[s.tab] != tab) ++s.tab;
+    s.page = tab == kTabControls ? paint::kPageControls : tab == kTabDebug ? paint::kPageList : paint::kPageGame;
+    s.sel = -1;
+    const char* help = "WHAT THE BUTTONS DO IN FLIGHT";
+    char message[64] = {};
+    if (tab != kTabControls) {
+        const int n = tabCount(tab), at = sel % n;
+        const int* rows = tabRows(tab);
+        s.total = n;
+        s.count = tab == kTabDebug ? std::min(n, paint::kListRows) : n;
+        static int first = 0;  // render worker only: the Debug tab's first row shown
+        if (at < first) first = at;
+        if (at >= first + s.count) first = at - s.count + 1;
+        first = std::clamp(first, 0, n - s.count);
+        s.first = first;
+        s.sel = at - first;
+        for (int i = 0; i < s.count; i++) fillItem(s.items[i], rows[first + i], i == s.sel, s);
+        help = rowHelp(rows[at]);
+        if (rows[at] == kUpdate) {
+            int pct = 0;
+            char tag[32];
+            if (rlUpdaterState(&pct, tag, sizeof tag) == 6) rlUpdaterMessage(message, sizeof message);  // why it failed
+            if (*message) help = message;
+        }
+    }
+    snprintf(s.help, sizeof s.help, "%s", help);
+    for (char* q = s.help; *q; ++q) *q = char(toupper(static_cast<unsigned char>(*q)));
+    const char* label = rl_nx_version_label;  // "v1.0.5 5008" (main_switch.cpp; the build number counts build.sh runs)
+    const char* space = strchr(label, ' ');
+    if (*label == 'v' && space) snprintf(s.version, sizeof s.version, "VERSION %.*s   BUILD %s", int(space - label - 1), label + 1, space + 1);
+    else snprintf(s.version, sizeof s.version, "%s", label);
+}
+
+// What the render worker keeps between frames while the panel is open
+struct Shown {
+    paint::Canvas canvas;
+    paint::State state;
+    bool valid = false;
+    unsigned frame = 0;
+};
+Shown s_shown;
+
+void repaint(Shown& v, const paint::State& s, const paint::Rect& part, float glow, bool fonts) {
+    if (part.empty()) return;
+    using namespace rlnx::menu_font;
+    v.canvas.clip = part;
+    paint::paint(v.canvas, s, kControls, kControlN, fonts ? g_fonts[kTitle] : pixelFont(), fonts ? g_fonts[kText] : pixelFont(), glow);
+    swdk::menu_picture_changed(swdk::kPictureMenu, part.x0, part.y0, part.x1, part.y1);
+}
+
+bool gameFonts() {
+#if defined(RL_NX_PCTEST)
+    if (getenv("R2_MENU_PIXEL_FONT")) return false;  // as in the first second, for a picture of it
+#endif
+    return rlnx::menu_font::g_fonts[0].ready.load(std::memory_order_acquire) && rlnx::menu_font::g_fonts[1].ready.load(std::memory_order_acquire);
+}
+
+}  // namespace
+}  // namespace rt::gfx
+
+// RL-NX (Stage204): the loading screen (deko/device.cpp), on the thread that starts the game; it has ended before anything else here draws.
+// The name is painted once, after that only what is under it.
+static rt::gfx::paint::Canvas s_bootCanvas;
+extern "C" void rl_nx_boot_draw(float fraction, const char* detail, const char* hint) {
+    using namespace rt::gfx;
+    static int width = 0, height = 0;
+    paint::Canvas& c = s_bootCanvas;
+    int w = 0, h = 0;
+    swdk::surface_size(&w, &h);
+    if (w <= 0 || h <= 0) return;
+    const bool fonts = gameFonts();
+    const auto& font = [&](int which) -> const rlnx::menu_font::Font& { return fonts ? rlnx::menu_font::g_fonts[which] : pixelFont(); };
+    if (w != width || h != height || c.px.empty()) {
+        paint::placeBoot(c, w, h);
+        width = w, height = h;
+    } else c.clip = {0, paint::bootChanging(c, h), c.w, c.h};
+    paint::paintBoot(c, h, fraction, detail, hint, font(rlnx::menu_font::kTitle), font(rlnx::menu_font::kText));
+    swdk::menu_picture_changed(swdk::kPictureBoot, c.clip.x0, c.clip.y0, c.clip.x1, c.clip.y1);
+    swdk::menu_picture_draw(swdk::kPictureBoot, c.px.data(), c.w, c.h, c.left, c.top);
+}
+
+extern "C" void rl_nx_boot_end() {
+    if (s_bootCanvas.px.empty()) return;
+    s_bootCanvas = {};
+    swdk::menu_picture_release(swdk::kPictureBoot);
+}
+
+// RL-NX (Stage203): the FPS counter in the menu's font. Render worker, inside the present pass (backend_present.cpp). Painted and sent again
+// only when the number, the font or the screen's size changes.
+extern "C" void rl_nx_fps_draw(int fps) {
+    using namespace rt::gfx;
+    static paint::Canvas c;
+    static int width = 0, height = 0, shown = -1;
+    static bool shownFonts = false;
+    int w = 0, h = 0;
+    swdk::surface_size(&w, &h);
+    if (w <= 0 || h <= 0) return;
+    const bool fonts = gameFonts();
+    if (w != width || h != height) {
+        paint::placeFps(c, w, h);
+        width = w, height = h, shown = -1;
+    }
+    if (fps != shown || fonts != shownFonts) {
+        paint::paintFps(c, h, fps, fonts ? rlnx::menu_font::g_fonts[rlnx::menu_font::kTitle] : pixelFont());
+        swdk::menu_picture_changed(swdk::kPictureFps, 0, 0, c.w, c.h);
+        shown = fps, shownFonts = fonts;
+    }
+    swdk::menu_picture_draw(swdk::kPictureFps, c.px.data(), c.w, c.h, c.left, c.top);
+}
+
 extern "C" bool rl_nx_menu_draw() {
     using namespace rt::gfx;
+    Shown& v = s_shown;
     if (!s_open.load(std::memory_order_relaxed)) {
+        if (v.valid) {  // just closed: the memory goes back
+            v.valid = false;
+            v.canvas = {};
+            swdk::menu_picture_release(swdk::kPictureMenu);
+        }
         // RL-NX (Stage176): nothing else is drawn while a cutscene is skipped, so say what is going on
         if (!s_skipping.load(std::memory_order_relaxed)) return false;
         static const float kFg[4] = {1.0f, 0.85f, 0.35f, 1.0f}, kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -777,172 +1051,45 @@ extern "C" bool rl_nx_menu_draw() {
         swdk::draw_text((w - (8 * 4 + 1) * sc) / 2, (h - 6 * sc) / 2, sc, text, 1, kFg, kBlack);
         return true;
     }
-    static const float kGold[4] = {1.0f, 0.85f, 0.35f, 1.0f};
-    static const float kText[4] = {0.92f, 0.95f, 1.0f, 1.0f};
-    static const float kDim[4] = {0.55f, 0.60f, 0.72f, 1.0f};
-    static const float kGreen[4] = {0.45f, 1.0f, 0.55f, 1.0f};
-    static const float kBg[4] = {0.02f, 0.04f, 0.09f, 1.0f};
-    static const float kBgRow[4] = {0.10f, 0.16f, 0.30f, 1.0f};
-    static const float kLine[4] = {0.30f, 0.42f, 0.70f, 1.0f};
-    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "DSP THREAD", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "FM RO ALIAS", "FM DIRTY FILL", "VM CHECK", "FM PROBE", "STALL TRACE", "BRIDGE TIMING", "FM VM ALIAS", "VTX LAYOUT CACHE", "TEX JOBS", "NATIVE GX", "REG CALL", "NATIVE CACHE", "VM FRAME", "NATIVE REVERB", "NATIVE JOBS", "NATIVE FIFO", "NATIVE VECTORS", "QPS LOOP", "UNIFORM DIRECT", "INDEX PATTERNS", "TERRAIN TIMING", "NATIVE TERRAIN", "INPUT OWNER", "LIGHT CACHE", "QPS 37DC", "QPS 33C4", "SLOW LEAF", "HOT NATIVES", "HOT LIGHTS", "HOT COLLISION", "HOT CULLING", "HOT OBJECTS", "HOT DRAWING", "HOT RANKS", "HOT TERRAIN", "HOT LARGE", "BRIDGE BP FAST", "FIFO LIGHT BLOCK", "GX DECODED", "GX PREPARED", "GX TRANSLATOR", "GX SCHEDULED", "GX MESHES", "NATIVE SCENE", "136 DETAIL", "UBO SPLIT", "QUEUE TIMING", "QUEUE FAST", "QUEUE WAKE", "RENDER CORE2", "OPT PACK", "STAGE 142", "INVINCIBILITY", "INFINITE LIVES", "INFINITE BOMBS", "SKIP LOGOS", "SKIP CUTSCENES", "DOCKED", "ALL TECH UPGRADES"}; // RL-NX: // RL-NX: // RL-NX: NATIVE GX debug label  // RL-NX (Stage 16c): FM RO ALIAS
-
-    const bool debug = s_debug.load(std::memory_order_relaxed);
-    const int tab = s_tab.load(std::memory_order_relaxed);
-    const int n = tabCount(tab);
-    const int* rows = tabRows(tab);
-    const int sel = s_sel.load(std::memory_order_relaxed);
-
     int sw = 0, sh = 0;
     swdk::surface_size(&sw, &sh);
     if (sw <= 0 || sh <= 0) return false;
-    // RL-NX (2026-11-27): large text: scale 6 at 720p (24x36 px cells' worth of letters), 8 at 1080p. The Game tab fits whole; the Debug tab's
-    // 16 rows do not, so it shows as many rows as fit and scrolls with the selection (its range is printed on the tab line).
-    int scale = sh / 120;
-    if (scale < 3) scale = 3;
-    if (scale > 8) scale = 8;
-    const int fs = scale - 1;                   // the footer's scale
-    const int cw = 4 * scale, lineH = 6 * scale + 4;
-    const int rule = 2 * scale;                 // a divider line's gap
-    const int border = 2 * scale, frame = scale;  // the gold border, then the thin inner frame
-    const int pad = 5 * scale;
-    const int inset = border + 2 + frame + 2 + pad;  // panel edge to content
-    const int contentW = 30 * cw;
-    const int footH = 6 * fs + 7;
-    const int nFoot = 3;                        // the button lines, then the version line (RL-NX Stage176: the tabs are always shown)
-    const int fixedH = 2 * inset + 2 * lineH + 2 * rule + nFoot * footH;
-    int vis = (sh * 94 / 100 - fixedH) / lineH;
-    if (vis > n) vis = n;
-    if (vis < 3) vis = 3;
-    static int off = 0;                         // render worker only: first row shown
-    if (sel < off) off = sel;
-    if (sel >= off + vis) off = sel - vis + 1;
-    if (off + vis > n) off = n - vis;
-    if (off < 0) off = 0;
-    const int W = contentW + 2 * inset;
-    const int H = fixedH + vis * lineH;
-    const int x0 = (sw - W) / 2, y0 = (sh - H) / 2;
-    const auto box = [&](int d, const float* c) { swdk::draw_rect(x0 + d, y0 + d, W - 2 * d, H - 2 * d, c); };
-    box(0, kGold);
-    box(border, kBg);
-    box(border + 2, kLine);
-    box(border + 2 + frame, kBg);
-
-    const int cx = x0 + inset;
-    int y = y0 + inset;
-    const auto centred = [&](const char* t, int sc, int yy, const float* fg, const float* bg) {
-        const int w = (int(strlen(t)) * 4 + 1) * sc;
-        const char* lines[1] = {t};
-        swdk::draw_text(x0 + (W - w) / 2, yy, sc, lines, 1, fg, bg);
-    };
-    centred(debug ? "ROGUELEADER-NX DEBUG OPTIONS" : "ROGUELEADER-NX OPTIONS", scale, y, kGold, kBg);
-    y += lineH;
-    {  // RL-NX (Stage176): GAME, EXTRAS and (R2_DEBUG_MENU=1) DEBUG. From the left edge when the row range needs the room.
-        static const char* const kTabNames[] = {" GAME ", " DEBUG ", " EXTRAS "};  // by enum Tab
-        const int shown = debug ? 3 : 2, gap = 3 * scale;
-        int total = gap * (shown - 1);
-        for (int i = 0; i < shown; i++) total += (int(strlen(kTabNames[kTabOrder[i]])) * 4 + 1) * scale;
-        int tx = debug ? cx : x0 + (W - total) / 2;
-        for (int i = 0; i < shown; i++) {
-            const int id = kTabOrder[i];
-            const char* t[1] = {kTabNames[id]};
-            swdk::draw_text(tx, y, scale, t, 1, tab == id ? kGold : kDim, tab == id ? kBgRow : kBg);
-            tx += (int(strlen(t[0])) * 4 + 1) * scale + gap;
-        }
-        if (vis < n) {  // scrolled: which rows are on show
-            char rng[24];
-            const int rs = fs - 1;
-            snprintf(rng, sizeof rng, "%d-%d/%d", off + 1, off + vis, n);
-            const char* rl[1] = {rng};
-            swdk::draw_text(x0 + W - inset - (int(strlen(rng)) * 4 + 1) * rs, y + (lineH - 6 * rs) / 2, rs, rl, 1, kDim, kBg);
-        }
-        y += lineH;
+    const bool fonts = gameFonts();
+    static paint::State now;  // render worker only
+    fillState(now, sw, sh, fonts);
+    const float k = float(sh) / 720.0f;
+    const float glow = 0.5f - 0.5f * cosf(float(v.frame % 66) * (6.2831853f / 66.0f));  // about once a second, as the game's title menu
+    v.frame++;
+    if (!v.valid || now.width != v.state.width || now.height != v.state.height) {
+        paint::place(v.canvas, sw, sh);
+        v.valid = false;
     }
-    swdk::draw_rect(cx, y, contentW, scale, kLine);
-    y += rule;
-    for (int k = 0; k < vis; k++) {
-        const int i = off + k;
-        const bool here = i == sel;
-        const int r = rows[i];
-        const int rowY = y + k * lineH;
-        if (here) swdk::draw_rect(cx - pad / 2, rowY - 2, contentW + pad, lineH, kBgRow);
-        char buf[40];
-        snprintf(buf, sizeof buf, "%c %s", here ? '>' : ' ', r == kInputRecord ? "INPUT RECORD" : r == kInputReplay ? "INPUT REPLAY" : r == kUpdate ? "UPDATE" : r == kResolution ? "RESOLUTION" : r == kMissionTime ? "MISSION TIME" : r == kStickSensitivity ? "STICK SENSITIVITY" : r == kStickDeadzone ? "STICK DEADZONE" : r == kStickCurve ? "STICK RESPONSE" : kNames[r]);
-        const char* lines[1] = {buf};
-        swdk::draw_text(cx, rowY, scale, lines, 1, here ? kGold : kText, here ? kBgRow : kBg);
-        if (r == kInputRecord || r == kInputReplay) { // RL-NX: atomic status for the render worker.
-            const char* val[1] = {rt::input::tapeStatus(r == kInputReplay)};
-            swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
-            continue;
-        }
-        if (r == kResolution) {  // RL-NX (Stage170)
-            const char* val[1] = {rlnx::resolution::kOptions[resolutionIndex()].label};
-            swdk::draw_text(cx + 16 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
-            continue;
-        }
-        if (r == kMissionTime) {  // RL-NX (Stage194)
-            const char* val[1] = {kMissionTimes[missionTimeIndex()].label};
-            swdk::draw_text(cx + 16 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
-            continue;
-        }
-        if (isStickRow(r)) {  // RL-NX (Stage176)
-            char num[12];
-            const int v = s_stick[r - kStickSensitivity].load(std::memory_order_relaxed);
-            snprintf(num, sizeof num, "%d%%", v);
-            const char* val[1] = {r == kStickCurve ? rlnx::stick::kCurveLabels[v] : num};
-            swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, kGreen, here ? kBgRow : kBg);
-            continue;
-        }
-        if (r == kUpdate) {  // RL-NX: the updater's state as short text (A does the next step)
-            int pct = 0;
-            char tag[32] = {}, msg[64] = {}, txt[20] = {};
-            const int st = rlUpdaterState(&pct, tag, sizeof tag);
-            rlUpdaterMessage(msg, sizeof msg);
-            switch (st) {  // updater_switch.cpp State: 0 idle 1 checking 2 up to date 3 available 4 downloading 5 ready 6 failed
-            case 0: snprintf(txt, sizeof txt, "A: CHECK"); break;
-            case 1: snprintf(txt, sizeof txt, "CHECKING..."); break;
-            case 2: snprintf(txt, sizeof txt, "UP TO DATE"); break;
-            case 3: snprintf(txt, sizeof txt, "A: GET %s", tag); break;
-            case 4: snprintf(txt, sizeof txt, "GETTING %d%%", pct); break;
-            case 5: snprintf(txt, sizeof txt, "A: RESTART"); break;
-            default: snprintf(txt, sizeof txt, "%s", msg); break;
-            }
-            for (char* p = txt; *p; ++p) *p = char(toupper(static_cast<unsigned char>(*p)));
-            if (strlen(txt) > 15) txt[15] = '\0';
-            const char* val[1] = {txt};
-            swdk::draw_text(cx + 9 * cw, rowY, scale, val, 1, st == 6 ? kDim : kGreen, here ? kBgRow : kBg);
-            continue;
-        }
-        const bool on = s_on[r].load(std::memory_order_relaxed);
-        const char* val[1] = {r == kDocked ? (on ? "1080P" : "720P") : on ? "ON" : "OFF"};  // RL-NX (Stage192)
-        swdk::draw_text(cx + 21 * cw, rowY, scale, val, 1, on || r == kDocked ? kGreen : kDim, here ? kBgRow : kBg);
+    const paint::Rect all{0, 0, v.canvas.w, v.canvas.h};
+    const auto itemRect = [&](int i) { return paint::pixels(v.canvas, paint::itemBox(now, i), k); };
+    if (!v.valid || now.page != v.state.page || now.tabs != v.state.tabs || now.first != v.state.first || now.fonts != v.state.fonts || now.count != v.state.count) {
+        repaint(v, now, all, glow, fonts);
+    } else if (memcmp(static_cast<const void*>(&now), static_cast<const void*>(&v.state), sizeof now) != 0) {
+        for (int i = 0; i < now.count; i++)
+            if (memcmp(&now.items[i], &v.state.items[i], sizeof now.items[i]) != 0 || (now.sel != v.state.sel && (i == now.sel || i == v.state.sel)) ||
+                (now.progress != v.state.progress && i == paint::kOptions + 1))
+                repaint(v, now, itemRect(i), glow, fonts);
+        if (strcmp(now.help, v.state.help) != 0) repaint(v, now, paint::pixels(v.canvas, paint::footBox(), k), glow, fonts);
+    } else if (now.sel >= 0 && v.frame % 3 == 0) {
+        repaint(v, now, itemRect(now.sel), glow, fonts);  // the selected one glows
     }
-    y += vis * lineH;
-    swdk::draw_rect(cx, y, contentW, scale, kLine);
-    y += rule;
-    // RL-NX (Stage176): the first line says what the selected extra does, 35 characters at most
-    const char* help = "UP/DOWN MOVE   A SWITCH   - CLOSE";
-    const int now = rows[sel % n];
-    switch (now) {
-    case kInvincible: help = "YOUR SHIP CANNOT BE DESTROYED"; break;
-    case kInfiniteLives: help = "LOST SHIPS DO NOT COUNT"; break;
-    case kInfiniteBombs: help = "BOMBS, TORPEDOES, MISSILES REFILL"; break;
-    case kDocked: help = "TV ONLY, HANDHELD IS ALWAYS 720P"; break;  // RL-NX (Stage192)
-    case kTechUpgrades: help = "ALL SHIPS, FROM THE NEXT MISSION"; break;  // RL-NX (Stage193)
-    case kMissionTime: help = "TATOOINE, ACADEMY: NEXT START"; break;  // RL-NX (Stage194)
-    case kSkipLogos: help = "FAST START, FROM THE NEXT LAUNCH"; break;
-    case kSkipCutscenes: help = "PRESS B IN A CUTSCENE TO SKIP IT"; break;
-    case kStickSensitivity: help = "HIGHER: FULL TURN COMES SOONER"; break;
-    case kStickDeadzone: help = "RAISE IT IF YOUR SHIP DRIFTS"; break;
-    case kStickCurve: help = "SMOOTH IS GENTLE NEAR THE CENTRE"; break;
-    default: break;
-    }
-    centred(help, fs, y, kText, kBg);
-    centred(isStickRow(now) ? "LEFT/RIGHT: CHANGE   L/R: TABS" : "L/R OR LEFT/RIGHT: TABS", fs, y + footH, kText, kBg);
-    {  // RL-NX (2026-11-27): version and build, e.g. V0.1.0 4561 (main_switch.cpp; the build number counts build.sh runs)
-        char ver[48];
-        snprintf(ver, sizeof ver, "%s", rl_nx_version_label);
-        for (char* q = ver; *q; ++q) *q = char(toupper(static_cast<unsigned char>(*q)));
-        centred(ver, fs, y + nFoot * footH - footH, kDim, kBg);
-    }
+    memcpy(static_cast<void*>(&v.state), static_cast<const void*>(&now), sizeof now);
+    v.valid = true;
+    static const float kShade[4] = {0.0f, 0.0f, 0.0f, 0.5f};  // the game behind it, as dark as behind its own pause screen
+    swdk::draw_rect(0, 0, sw, sh, kShade);
+    swdk::menu_picture_draw(swdk::kPictureMenu, v.canvas.px.data(), v.canvas.w, v.canvas.h, v.canvas.left, v.canvas.top);
     return true;
 }
+
+#if defined(RL_NX_PCTEST)
+// RL-NX (Stage202): the PC test program prints what the menu shows after each press (pc_host.cpp)
+extern "C" void rl_nx_menu_print(void) {
+    const rt::gfx::paint::State& s = rt::gfx::s_shown.state;
+    printf("[menu-draw] tab %d of %d sel %d first %d total %d | %s | %s\n", s.tab, s.tabs, s.sel, s.first, s.total, s.help, s.version);
+    for (int i = 0; i < s.count; i++) printf("[menu-draw] %c %s = %s (%d)\n", i == s.sel ? '>' : ' ', s.items[i].label, s.items[i].value, s.items[i].tone);
+}
+#endif

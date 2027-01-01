@@ -1,12 +1,80 @@
 # RL-NX handoff
 
-Updated 2026-12-31. **v1.0.5 (Stages 196-197, build 5004) is the newest release**; before it v1.0.4 (Stages 193-195, build 5001), v1.0.3 (Stages 191-192, build 4996), v1.0.2 (Stages 185-190, build 4992), v1.0.1 (Stages 180-184, build 4984) and v1.0.0 (Stage 179, build 4978). History: **Stage 173, build 4962** (flown 2026-12-23, baseline, not released) Stage 174, build 4964 (flown 2026-12-23) and Stage 175, build 4973 (flown 2026-12-23, installed; performance work paused by the user) and Stage 176 = version 1.0.0 (default 1280x720 wide, Extras tab). Older releases were removed from GitHub by the user; the last public one was v0.2.3. This file governs project procedures and records implementation history. [60FPS-PLAN.md](60FPS-PLAN.md) is the current performance roadmap and contains the measurement method, experiment priorities and proposed acceptance tests. Use this summary for current status. Earlier plans in §§7–8, the stage log, `HANDOFF_GUIDE.md` and `docs/archive/` describe earlier builds. Retain their correctness constraints and measured failure cases.
+Updated 2027-01-01. **v1.0.6 (Stages 198-204, build 5012) is the newest release**; before it v1.0.5 (Stages 196-197, build 5004), v1.0.4 (Stages 193-195, build 5001), v1.0.3 (Stages 191-192, build 4996), v1.0.2 (Stages 185-190, build 4992), v1.0.1 (Stages 180-184, build 4984) and v1.0.0 (Stage 179, build 4978). History: **Stage 173, build 4962** (flown 2026-12-23, baseline, not released) Stage 174, build 4964 (flown 2026-12-23) and Stage 175, build 4973 (flown 2026-12-23, installed; performance work paused by the user) and Stage 176 = version 1.0.0 (default 1280x720 wide, Extras tab). Older releases were removed from GitHub by the user; the last public one was v0.2.3. This file governs project procedures and records implementation history. [60FPS-PLAN.md](60FPS-PLAN.md) is the current performance roadmap and contains the measurement method, experiment priorities and proposed acceptance tests. Use this summary for current status. Earlier plans in §§7–8, the stage log, `HANDOFF_GUIDE.md` and `docs/archive/` describe earlier builds. Retain their correctness constraints and measured failure cases.
 
 **Goal — sustained 60 game frames per second in every mission.** Keep handheld 720p output, retail CPU 1020 MHz, GPU 460.8 MHz handheld profile and EMC 1331 MHz. Preserve game speed, graphics, menu videos, `BP 0x66`, audio and controls. Track display cadence separately from game updates.
 
 **Standard to optimize for (user, 2026-12-22): 1280x720 wide with HD textures on**, stock handheld clocks. Measure, compare and accept every build in that mode; other resolutions only need to keep working. Baseline for that mode: `4962`, `LOGS 12232026-094621` (table below).
 
 **Known-good performance baseline before HD and wide (640x480): build 4866** (log `E:/ROGUELEADER-NXLOGS/LOGS 12192026-153315/log.txt`, user: highly performant, no audio or visual faults). Compare every later build against this log with benchmark145.py. If a later build regresses, reinstall 4866 from `build-switch/tmp/stage147/RogueLeader-NX.nro` (SHA-256 `dbfd339a0ff5442792789705dd1b44260c1bc02baaeabb3acf24b9a5f112d0e4`) and its source state from the Stage 147 handoff.
+
+## Stage 204 and version 1.0.6: loading screen in the game's font (2027-01-01, build 5012, started on the Switch by the user, released)
+
+Released build `5012` = Stages 198-204. NRO `build-switch/tmp/rel106/pkg/`, 23,937,878 B, SHA-256 `e12a3107dcdda74f54d8901eda83a498f1be112e968638f78f4f5ea864dae2c6`, ELF `rel106/RL-NX-1.0.6.elf`; `initial_cache.bin` unchanged since 1.0.4. Install: `rel106/deploy106.py backup`, then `install` (rollback on the card: `RogueLeader-NX.5010.bak`).
+
+- **Fonts at start:** `menu_font::loadFromDisc` (`main_switch.cpp`, right after `discOpen`) reads both fonts from `data.dat` through the list in `data.dir` (`fonts/<name>/info` and `/map`, uncompressed). The same letters, picture and spacing pairs as in the game's memory (only the order of the pairs differs in the small font). If it fails, `capture()` takes them from memory later and the loading screen has the 3x5 font; so has the "no disc image" screen.
+- **Drawing:** `rl_nx_boot_draw` (`menu_switch.cpp`), `paintBoot` (`menu_paint.h`): black, yellow name, red to yellow bar in a gold frame, step and percent. One upload per picture (at most 3 MiB at 1080p). `rl_nx_boot_end` gives the memory back at the game's first picture.
+- **Checks:** PC pictures 720p and 1080p, with and without the disc's fonts; `test_stage202.py` extended; host tests: the same 8 older failures. Started on the console by the user 2027-01-01 (this exact NRO). Frame rate: see Stage 203 (5010).
+
+## Stage 203: FPS counter in the game's font (2027-01-01, build 5010, installed 2027-01-01, flown, confirmed by the user)
+
+Test build `5010` (calls itself 1.0.5). NRO `build-switch/tmp/stage203/pkg/`, 23,925,590 B, SHA-256 `237c7ac76bb03c6e863d2eb783802079680b8281aca2c4b7904a4d4888aec99f`, ELF `stage203/RL-NX-stage203.elf`. Install: `stage203/deploy203.py backup`, then `install` (rollback on the card: `RogueLeader-NX.5009.bak`).
+
+- `rl_nx_fps_draw` (`menu_switch.cpp`, called from `backend_present.cpp`) paints the counter with `menu_paint.h` and repaints and uploads it only when the number, the font or the screen size changes. `menu_picture_*` take a picture number now (menu, counter). Same place and about the same size as before; "FPS" has a fixed place.
+- Checks: PC pictures at 720p and 1080p, `test_stage202.py` extended, host tests: the same 8 older failures. 
+- **Flown 2027-01-01 (`LOGS 01012027-092007`, handheld 720p, profiler off): no slowdown.** Hoth 59.6 FPS over 282 s (58.9 over 112 s in 5003 = 1.0.5), 2 of 281 seconds under 55 FPS, `gxsync` 0.09 ms (0.18); title battle 52.6 (52.9), `gxsync` 0.00. The first time the menu opens costs one frame of about 58 ms, later openings nothing over 50 ms. No fatal line. RETRY MISSION was not used in this log.
+
+## Stage 202: the - menu in the game's own style (2027-01-01, build 5009, installed 2027-01-01, menu confirmed on the Switch by the user)
+
+Test build `5009` (calls itself 1.0.5). NRO `build-switch/tmp/stage202/pkg/`, 23,921,494 B, SHA-256 `d2418a6493bfbfc802551b0b81e00ba27df530ab218a4a720fa64d721b7f6a4f`, ELF `stage202/RL-NX-stage202.elf`. Install: `stage202/deploy202.py backup`, then `install` (rollback on the card: `RogueLeader-NX.5008.bak`).
+
+- **Layout (user's request):** two tabs, GAME and CONTROLS; DEBUG only with `R2_DEBUG_MENU=1`. GAME holds the former Game and Extras rows in the same order, two columns of 8, then RETRY MISSION above UPDATE; nothing scrolls. Name top left, version and build top right, no "options" in the heading. This replaces the Stage 146/176 tab split; row ids and saved keys are unchanged.
+- **Input:** left/right change columns (on a stick row: its value), L/R change tabs. The left stick works sideways too; a slanted push counts only for its longer way (`hotkeys.cpp`). `replay145.py` uses L from build 5009 on.
+- **Fonts:** `src/runtime/menu_font.cpp` copies FranklinGotCdITC_24 and FranklinGothicNo2_24 out of the game's memory (gText `0x7FE1CB00` + 0x18), read-only, about 1.3 s after the start. Until then the 3x5 font (`switch/deko/pixel_font.h`). No font is shipped.
+- **Drawing:** `switch/src/menu_paint.h` (plain C++) paints into memory, only the parts that changed; `menu_picture_draw` (`pattern.cpp`) uploads those parts (at most 3 MiB a frame) and draws them with premultiplied alpha. The image and its copy in memory are freed when the menu closes.
+- **Checks:** walked through in the running PC program, 720p and 1080p, pixel font, Debug scrolling, RETRY MISSION in Tatooine. `test_stage202.py` (cursor, no overlaps, painting parts = painting all); host tests: the same 8 older failures only. `switch/tools/menu_preview.cpp` draws pages offline from a local font dump (`R2_FONT_DUMP`, never in git). The deko3d drawing works on the console (the user: "Looks amazing"). **Not measured: the time a repaint takes there** (PC: about 15 ms the first time, 7 ms again, 1-2 ms a row).
+
+## Stage 201: CONTROLS tab in the - menu (2026-12-31, build 5008, installed 2026-12-31, not flown yet)
+
+Test build `5008` (calls itself 1.0.5). NRO `build-switch/tmp/stage201/pkg/`, 23,896,918 B, SHA-256 `b2105bd2ddb3619ca6cd822f89f5cdc8ced37b541e7991810b1ee14765c728aa`, ELF `stage201/RL-NX-stage201.elf`. Rollback on the card: `RogueLeader-NX.5007.bak`.
+
+- **Tab (user's request: a simple list, no remapping):** GAME, EXTRAS, CONTROLS, DEBUG. 14 read-only rows (`kControls`, `menu_switch.cpp`): button, what it does, and a longer line in the footer for the selected row. A does nothing there. It lists the default buttons; it does not follow a player's own bindings.
+- **Font:** `?` and `'` added (`switch/deko/pattern.cpp`); 5007 showed `A: SURE` without the mark.
+- **Checks:** drawn on the PC with the real font, with and without the Debug tab: fits, scrolls, no missing glyphs. `test_stage201.py`; host tests: the same 8 older failures only. Against 5007: 3 of 42,969 functions differ, all menu drawing.
+
+## Stage 200: RETRY MISSION in the - menu (2026-12-31, build 5007, installed 2026-12-31, not flown yet)
+
+Test build `5007` (calls itself 1.0.5). NRO `build-switch/tmp/stage200/pkg/`, 23,896,918 B, SHA-256 `a351f5577d19e5f9e61bad2ca34a14f673517230f7c16300fc6555b77ea33974`, ELF `stage200/RL-NX-stage200.elf`. Install: `stage200/deploy200.py backup`, then `install` (rollback on the card: `RogueLeader-NX.5006.bak`).
+
+- **Row:** last in the Game tab, A twice (the second time at `A: SURE?`); `NOT FLYING` outside a mission, in cutscenes and in the demo. An action, never saved.
+- **How (after Red Two 1.7):** the mission ends like the pause screen's ABORT (game object `+0x270`, `+0x21A`) with the game's own restart step 4 in `+0x254`, so `MissionStart` unloads and reloads the level with 3 lives. The part the attempt began with is put back (`missionStarts()`, called at the top of `MissionStart` through `adapt.py`): time of day in missions 0 and 7, the first part elsewhere. Paused: START resumes first (`mission::retryButtons`).
+- **PC checks:** Tatooine 5 restarts (in flight, paused, through the menu rows), Hoth 2; same free memory after every load, time of day kept. `R2_RETRY_TEST=<frames>,...` (PC program only), `R2_MENU_SCRIPT` takes `WAIT<ms>`. A restart from a later part of a mission is covered only by `test_stage200.py`. Host tests: the same 8 older failures (146 and 195 adjusted to the new row and function).
+- Against 5006: 13 of 42,966 functions differ, all in the menu, input, frame update and MissionStart, or by a shifted variable address.
+
+## Stage 199: L really works, L + ZR throttle only, no soft reset (2026-12-31, build 5006, installed 2026-12-31, flown: the user confirms the gentle brake works)
+
+Test build `5006` (calls itself 1.0.5). NRO `build-switch/tmp/stage199/pkg/`, 23,896,918 B, SHA-256 `ccc19a344898c04d26e85a0a8f506b3aa8c133ab39022114705c10fb07ac4b3f`, ELF `stage199/RL-NX-stage199.elf`. Install: `stage199/deploy199.py backup`, then `install` (rollback on the card: `RogueLeader-NX.5005.bak`).
+
+- **5005 flown (`LOGS 12312026-210632`): L did nothing.** `hotkeys.cpp` mutes all the game's buttons while a shortcut's button that plays nothing in the game is held, and L is in the default Minus + L (load state). The log said so: `modifiers (the game's buttons are muted while held): back leftshoulder`. The PC tests of Stage 198 ran with the shortcuts off.
+- **Fix:** L does not count as such a button while it is the gentle brake (`input::gentleBrakeOnL`). Minus still mutes, so Minus + L works as before.
+- **L + ZR = throttle without the R click** (user's choice): no boost, no S-foils; kept until ZR is let go, so releasing L first is not a late click (`throttleOnly`). ZR alone and ZL + ZR are unchanged.
+- **Soft reset (B + X + START):** START is let go for the game after a quarter of a second (`withoutReset`), so it only pauses. There is no restart in the - menu.
+- **PC checks:** `R2_BUMPER_TEST` now goes through the shortcuts' muting; it showed the fault before the fix (L -> 0) and 114 after it. Tatooine's braking lesson passed with a virtual controller's L (`stage198/lesson_pad.sh`). B + X + START for two seconds: pause menu, START resumes (`stage198/nuance.sh`). New `test_stage199.py`; host tests: the same 8 older failures only.
+- **Lesson:** test a button through the whole path, shortcuts included, not with scripted values alone.
+
+## Stage 198: L is the gentle brake (2026-12-31, build 5005, flown: L did nothing, see Stage 199)
+
+Test build `5005` (calls itself 1.0.5). NRO `build-switch/tmp/stage198/pkg/`, SHA-256 `a8f36fc6fb742cadcd733f92784754bc5860b0b2930ed26b874fc064d2324dab`, ELF `stage198/RL-NX-stage198.elf`. Install: `stage198/deploy198.py backup`, then `install`.
+
+- **Report:** the Tatooine training's gentle braking cannot be passed. The script's condition 7 wants `gStats.x3c_` between -0.8 and -0.4, condition 9 (full brake) below -0.9. ZL is a switch: always the full value and the click, so always -1.0.
+- **Change (user's choice):** L gives the left trigger 114 without the click = 60% (`gentleBrake`, `input.cpp`). ZL is unchanged and wins. Off where the player has bound L to something, and with `bumper_clicks`.
+- **Where the lessons are (level files `l00/01`-`04`, the same in all four versions):** glowing markers, radius 80; flying through one starts an 8 s lesson. Start (6084, 8040) heading (-0.71, -0.71); BRAKES (6710, 8641), straight behind the start; HARD BRAKING (8773, 7000); ROLL (5535, 9040); SPEED BOOST (9413, 6401); SPEED UP (7065, 5500); ROTATE (8625, 4509); CAMERA (10673, 5900).
+- **Throttle:** ZR reads 0.8, which passes the matching gentle throttle condition (0.4-0.8); the T-16's boost is a separate moment.
+- **Audit of what the game reads from the console (2026-12-31, source review; two items run on the PC). Both open items are fixed in Stage 199:**
+  - **ZR always gives the R click too.** On a GameCube the analog R is the throttle and only the click (`x0ec_[0]` = `kPadR`, `fn_7FC35A58`) fires the boost (T-16, A-wing, Snowspeeder) or moves the wings (X-wing, B-wing and others). PC, T-16: R at 170 without the click = normal top speed, with the click the boost, about 1.8 times as fast. Idea: L held with ZR = throttle without the click.
+  - **The original soft reset (B + X + START for half a second) ends the program:** `OSReboot` reaches code we do not run (`rfi at 81302188 outside the HLE'd context switch`). PC, `stage198/nuance.sh`.
+  - Fine: clock (only `BriefingFirstPart`), sound mode, rumble, C-stick, D-pad orders, controller 1 only. Progressive scan is gray (no component cable reported), harmless. Not checked: the special features (making of, commentary, art gallery, credits).
+- **PC checks:** Tatooine training, scripted trigger values: 114 -> -0.599, 180 with the click -> -1.000 (`R2_PAD_LOG=1` prints `[brake]`; route `build-switch/pc/route_tat198.txt`). Virtual controller (`R2_BUMPER_TEST`): L 114, ZL 180 and click, both 180 and click, other buttons as before. **The objective passes with L and fails with ZL:** same place and time, L gives GOOD JOB! and a green marker, ZL lets the 8 s clock run out (`stage198/lesson.sh`, `R2_CRAFT_AT`, PC program only). `test_stage198.py`; host tests: the same 8 older failures only.
 
 ## Version 1.0.5 (build 5004, 2026-12-31)
 

@@ -106,18 +106,12 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height, 
         kd::gpu_timing_present();
         swdk::image_slot_free(slot);
         if (p.bars) swdk::set_view(0, 0, swdk::R.width, swdk::R.height);  // RL-NX (Stage170): the overlay uses the whole window
+        rl_nx_boot_end();  // RL-NX (Stage204)
         // RL-NX: the frame-rate counter, top middle, over the game's picture. It reads real presents, not
         // the guest's retraces, so it shows what the port is actually managing (11-17 a second in level 1
-        // while the guest's own line says 59.9). Same 3x5 text box the boot screen draws, same pass.
+        // while the guest's own line says 59.9).
         if (swdk::overlay_fps_enabled()) {
-          char line[16];
-          std::snprintf(line, sizeof line, "FPS %d", int(swdk::overlay_fps() + 0.5f));
-          const char *rows[1] = {line};
-          static const float kFg[] = {1.0f, 1.0f, 1.0f, 1.0f};
-          static const float kBg[] = {0.0f, 0.0f, 0.0f, 0.6f};
-          const int kScale = int(swdk::R.height) / 180;  // 3x5 font: 4 window pixels a font pixel at 720p; RL-NX (Stage191): 6 at 1080p
-          const int width = (int(std::strlen(line)) * 4 + 1) * kScale;
-          swdk::draw_text(std::max(0, (int(swdk::R.width) - width) / 2), 8, kScale, rows, 1, kFg, kBg);
+          rl_nx_fps_draw(int(swdk::overlay_fps() + 0.5f));  // RL-NX (Stage203): in the game's own font, as the - menu
         }
         checkpoint.finish(true);
       },

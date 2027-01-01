@@ -7,11 +7,15 @@
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
+#if defined(RL_NX_PCTEST)
+#include <SDL3/SDL_init.h>  // RL-NX (Stage198)
+#endif
 #include <aurora/input.hpp>
 #include <aurora/pad.hpp>
 #include <dolphin/pad.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -285,6 +289,43 @@ std::vector<aurora::input::SourceId> s_setUp;  // controllers set up this sessio
 using aurora::binding::Binding;
 using PhysIn = aurora::binding::PhysicalInput;
 bool s_bumperClicks[4];  // per port: the clicks are on the bumpers (the triggers' whole travel is analog)
+// RL-NX (Stage198): L as the gentle brake. ZL is a switch, so the game's analog brake was always at 100% with the click, and the Tatooine
+// training's gentle braking (script condition 7: 40-80%) could not be passed. L, which the game does not use, gives 60% without the click;
+// ZL stays the full brake and wins over it. Not where the player has bound L to something.
+bool s_lSpare[4];      // per port: nothing is bound to L
+bool s_gentleHeld[4];  // per port: L is held and spare (the last poll that could read the controllers)
+constexpr u8 kGentleBrake = 114;  // PADClamp: (114 - 30) / 140 = 0.6
+void gentleBrake(u8& trigger, bool clicked, bool held) {
+    if (held && !clicked && trigger < kGentleBrake) trigger = kGentleBrake;
+}
+// RL-NX (Stage199): L with ZR: throttle only. ZR always gives the R click too, which fires the boost or moves the S-foils; on a GameCube the throttle
+// is the analog travel before the click. With L held the click is left out and L does not brake. It stays left out until ZR is let go, so that
+// letting go of L first is not a late click. With ZL down too nothing changes (the tight turn: L click, then R click).
+bool s_throttleOnly[4];
+bool throttleOnly(bool& latch, bool gentleHeld, bool leftClick, u16& button, u8& right) {
+    const bool zr = button & PAD_TRIGGER_R;
+    if (!zr) latch = false;
+    else if (gentleHeld && !leftClick) latch = true;
+    if (!latch) return false;
+    button &= u16(~PAD_TRIGGER_R);
+    right = 170;  // PADClamp: the whole throttle
+    return true;
+}
+// RL-NX (Stage199): the game's own reset (B + X + START for half a second, System/Reset.cpp) leads into the console's start-up code, which is not here: the
+// program ended. START is let go for the game before that, until B, X or START really is.
+constexpr u16 kResetButtons = PAD_BUTTON_START | PAD_BUTTON_X | PAD_BUTTON_B;
+struct ResetGuard {
+    bool held = false, off = false;
+    u64 since = 0;
+};
+u16 withoutReset(ResetGuard& g, u16 button, u64 now, u64 limit) {
+    if (!(button & PAD_BUTTON_START)) g.off = false;
+    const bool all = (button & kResetButtons) == kResetButtons;
+    if (all && !g.held) g.since = now;
+    g.held = all;
+    if (all && now - g.since >= limit) g.off = true;
+    return g.off ? u16(button & ~PAD_BUTTON_START) : button;
+}
 
 Binding buttonBinding(SDL_GamepadButton b) {
     Binding x;
@@ -323,6 +364,22 @@ void placeClicks(aurora::pad::ProfileTarget target, bool bumpers, u32 port) {
     }
 }
 
+// RL-NX (Stage198)
+bool lIsSpare(aurora::pad::ProfileTarget target) {
+    const auto& c = aurora::pad::controls();
+    for (const auto id : {c.a, c.b, c.x, c.y, c.z, c.start, c.l, c.r, c.up, c.down, c.left, c.right, c.leftX, c.leftY, c.rightX, c.rightY, c.triggerL, c.triggerR})
+        for (const auto& b : aurora::pad::bindings_for_control(target, id))
+            if (const auto* gb = b.input.control.get_if<PhysIn::GamepadButton>(); gb && gb->button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) return false;
+    return true;
+}
+void readGentleBrake() {  // RL-NX (Stage198): JoystickAccess held, after setUpControllers
+    for (u32 port = 0; port < 4; port++) {
+        const auto src = s_lSpare[port] ? aurora::pad::port_controller(port) : 0;
+        SDL_Gamepad* g = src ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src)) : nullptr;
+        s_gentleHeld[port] = g && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+    }
+}
+
 void setUpControllers() {  // JoystickAccess held
     auto& s_done = s_setUp;
     // the option changed: every controller is set up again
@@ -338,7 +395,12 @@ void setUpControllers() {  // JoystickAccess held
         const aurora::pad::Profile* prof = src ? aurora::pad::profile(target) : nullptr;
         s_curveTriggers[port] = prof && prof->settings.emulateTriggers;
         s_bumperClicks[port] = s_curveTriggers[port] && bumpers;
-        if (!src || std::find(s_done.begin(), s_done.end(), src) != s_done.end()) continue;
+        static aurora::input::SourceId s_lOf[4] = {};  // RL-NX (Stage198): whose L s_lSpare is about
+        if (!src) s_lSpare[port] = false, s_lOf[port] = 0;
+        if (!src || std::find(s_done.begin(), s_done.end(), src) != s_done.end()) {
+            if (src && s_lOf[port] != src) s_lSpare[port] = s_curveTriggers[port] && lIsSpare(target), s_lOf[port] = src;  // it changed ports
+            continue;
+        }
         s_done.push_back(src);
         aurora::pad::ProfileSettings s = prof ? prof->settings : aurora::pad::ProfileSettings{};
         if (s.useDeadzones) {
@@ -362,6 +424,8 @@ void setUpControllers() {  // JoystickAccess held
                      left ? "left" : "right", threshold * 100.f);
         }
         if (s.emulateTriggers) placeClicks(target, bumpers, port);
+        s_lSpare[port] = s_curveTriggers[port] && lIsSpare(target), s_lOf[port] = src;  // RL-NX (Stage198)
+        logf("input", "port %u: L is %s", port + 1, s_lSpare[port] ? "the gentle brake" : "bound by the player or off");
     }
 }
 
@@ -445,6 +509,7 @@ void bumperTest(const PADStatus& p1) {  // JoystickAccess held
         const char* what;
         float rt;
         int button;  // SDL_GamepadButton held, -1 none
+        float lt = 0.f;  // RL-NX (Stage198): the left trigger
     };
     static const Step kSteps[] = {
         {"nothing", 0.f, -1},
@@ -453,11 +518,22 @@ void bumperTest(const PADStatus& p1) {  // JoystickAccess held
         {"RB", 0.f, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
         {"LB", 0.f, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
         {"right stick click", 0.f, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+        {"LT 100%", 0.f, -1, 1.f},  // RL-NX (Stage198): the full brake, then with the gentle one
+        {"LT 100% + LB", 0.f, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 1.f},
+        {"nothing", 0.f, -1},
+        {"RT 100% + LB", 1.f, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},  // RL-NX (Stage199): throttle only, also after L is let go; then the click again
+        {"RT 100%, LB let go", 1.f, -1},
+        {"nothing", 0.f, -1},
+        {"right trigger 100%", 1.f, -1},
+        {"RT 100%, then + LB", 1.f, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
         {"nothing", 0.f, -1},
     };
     constexpr int kN = int(std::size(kSteps));
     if (t < 0 || step >= 2 * kN) return;
     if (!joy) {
+#if defined(RL_NX_PCTEST)
+        SDL_InitSubSystem(SDL_INIT_GAMEPAD);  // RL-NX (Stage198): this program does not start it itself, and no controller is ever added
+#endif
         SDL_VirtualJoystickDesc desc;
         SDL_INIT_INTERFACE(&desc);
         desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -466,7 +542,7 @@ void bumperTest(const PADStatus& p1) {  // JoystickAccess held
         desc.name = "Red Two bumper test pad";
         const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
         joy = id ? SDL_OpenJoystick(id) : nullptr;
-        logf("input", "bumper test: virtual gamepad %s", joy ? "attached" : SDL_GetError());
+        logf("input", "bumper test: virtual gamepad %s, a gamepad %d", joy ? "attached" : SDL_GetError(), int(SDL_IsGamepad(id)));
         if (!joy) step = 99;
         return;
     }
@@ -486,6 +562,7 @@ void bumperTest(const PADStatus& p1) {  // JoystickAccess held
     for (int b : {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK})
         SDL_SetJoystickVirtualButton(joy, b, b == s.button);
     SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, Sint16(std::lround(-32768.0 + s.rt * 65535.0)));
+    SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, Sint16(std::lround(-32768.0 + s.lt * 65535.0)));  // RL-NX (Stage198)
 }
 
 // R2_STICK_TEST=<seconds> (automated runs, with R2_BG_PADS=1; R2_GYRO_LOG=1 logs the craft's
@@ -694,8 +771,12 @@ void curvePort(PADStatus& e, int i) {
     if (!s_curveTriggers[i]) return;
     curveTrigger(e.triggerLeft, e.button & PAD_TRIGGER_L, s_bumperClicks[i]);
     curveTrigger(e.triggerRight, e.button & PAD_TRIGGER_R, s_bumperClicks[i]);
+    const bool only = throttleOnly(s_throttleOnly[i], s_gentleHeld[i], e.button & PAD_TRIGGER_L, e.button, e.triggerRight);  // RL-NX (Stage199)
+    gentleBrake(e.triggerLeft, e.button & PAD_TRIGGER_L, s_gentleHeld[i] && !only);  // RL-NX (Stage198)
 }
 }  // namespace
+
+bool gentleBrakeOnL() { return s_lSpare[0]; }  // RL-NX (Stage199)
 
 int port1Triggers(TriggerView& v) {
     if (!s_ready || !s_pads) return 0;
@@ -747,6 +828,7 @@ void poll() {
         followActiveController();
         logPort1();
         setUpControllers();
+        readGentleBrake();  // RL-NX (Stage198)
         PADRead(st);
         if (s_curveTriggers[0] && st[0].err == PAD_ERR_NONE) {  // (the test's log: after the curve)
             PADStatus p1 = st[0];
@@ -758,7 +840,11 @@ void poll() {
         memcpy(s_lastPads, st, sizeof st);
         applyRumble();
         shape();
-        bumperTest(st[0]);
+        {  // RL-NX (Stage199): what the game gets, after the hotkeys' muting
+            PADStatus seen = st[0];
+            if (hotkeys::muteGame()) seen.button = 0, seen.triggerLeft = seen.triggerRight = 0;
+            bumperTest(seen);
+        }
         stickTest(st[0]);
         gyro::apply(st[0], true);
     } else {
@@ -867,7 +953,32 @@ void poll() {
                  st[i].triggerRight, (unsigned long long)src);
         }
     }
+#if defined(RL_NX_PCTEST)  // RL-NX (Stage198): R2_CRAFT_AT="<frames in mode 1B>:<x>,<y>,<z>,<distance>": once, the player's craft that far before a place
+    static const char* craftAt = getenv("R2_CRAFT_AT");
+    if (unsigned long long at; craftAt && (lastMode & 0xFFu) == 0x1Bu) {
+        float w[4]{};
+        const u32 craft = rd32(0x7FDEFE14u);
+        if (sscanf(craftAt, "%llu:%f,%f,%f,%f", &at, &w[0], &w[1], &w[2], &w[3]) == 5 && craft && u64(scriptTime) - modeSince >= at) {
+            for (u32 i = 0; i < 3; i++) wr32(craft + 0xA8 + 4 * i, std::bit_cast<u32>(w[i] - (i == 1 ? 0.f : w[3] * std::bit_cast<float>(rd32(craft + 0x9C + 4 * i)))));
+            printf("[craft-at] %s\n", craftAt);
+            craftAt = nullptr;
+        }
+    }
+    static u32 flags[4];
+    for (u32 i = 0; padLog && (lastMode & 0xFFu) == 0x1Bu && i < 4; i++)
+        if (const u32 f = rd32(0x7FDE8294u + 4 * i); f != flags[i]) printf("[flags] %u: %08X -> %08X, vblank %llu\n", i, flags[i], f, (unsigned long long)(u64(scriptTime) - modeSince)), flags[i] = f;
+#endif
+#if defined(RL_NX_PCTEST)  // RL-NX (Stage198): the mission script's brake / throttle value (gStats.x3c_): -0.8..-0.4 gentle brake, below -0.9 full
+    if (padLog && (lastMode & 0xFFu) == 0x1Bu && s_vblank % 30 == 0) {
+        const u32 c = rd32(0x7FDEFE14u);
+        const auto f = [c](u32 o) { return c ? std::bit_cast<float>(rd32(c + o)) : 0.f; };
+        printf("[brake] L trigger %u click %d -> %.3f; craft at %.0f %.0f %.0f, ahead %.2f %.2f, vblank %llu\n", st[0].triggerLeft, (st[0].button & PAD_TRIGGER_L) != 0,
+               std::bit_cast<float>(rd32(0x7FDF052Cu)), f(0xA8), f(0xAC), f(0xB0), f(0x9C), f(0xA4), (unsigned long long)(u64(scriptTime) - modeSince));
+    }
+#endif
     const bool menu = gfx::menuOpen();
+    static ResetGuard resetGuard;  // RL-NX (Stage199): the game looks at port 1 only
+    st[0].button = withoutReset(resetGuard, st[0].button, tbNow(), kTbClock / 4);
     // After the menu closes, a controller stays idle until its buttons are let go: B (which
     // closes the menu) or A must not reach the game as a press.
     static bool heldFromMenu[PAD_CHANMAX] = {};
@@ -893,6 +1004,7 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
+    padState(0).buttons |= mission::retryButtons();  // RL-NX (Stage200)
 #if defined(RL_NX_ORACLE) || defined(RL_NX_FASTMEM_PROBE)  // RL-NX (Stage170): also the emulator (probe) build, to reach a mission
     // RL-NX (Stage167): never in the console build. R2_ORACLE_AUTOPLAY=<steps> presses one button per 45 polls (held for 12):
     // S start, A B X Y, U D L R, '.' nothing; the last step repeats. The attract demo never reaches the terrain,

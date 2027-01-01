@@ -1,4 +1,4 @@
-"""RL-NX Stage 195: ALL TECH UPGRADES is a setting that starts off and decides over the save's own passcode flag; MISSION TIME is in Extras."""
+"""RL-NX Stage 195: ALL TECH UPGRADES is a setting that starts off and decides over the save's own passcode flag; MISSION TIME is for players."""
 from pathlib import Path
 import re, subprocess, tempfile
 
@@ -8,13 +8,13 @@ menu, hle, settings = rd("switch/src/menu_switch.cpp"), rd("src/runtime/hle_game
 def rows(name):
     body = menu.split(f"int {name}[] = {{", 1)[1].split("};", 1)[0]
     return re.findall(r"\bk[A-Z]\w*", re.sub(r"//.*|/\*.*?\*/", "", body))
-assert {"kTechUpgrades", "kMissionTime"} <= set(rows("kExtraRows")) and "kMissionTime" not in rows("kDebugRows")
+assert {"kTechUpgrades", "kMissionTime"} <= set(rows("kGameRows")) and "kMissionTime" not in rows("kDebugRows")
 assert "bool techUpgrades = false;" in settings and "unlocks::" not in menu            # off by default, nothing set in the game's save
 assert '"R2_TECH_UPGRADES"' in rd("src/runtime/settings_repair.h").split("kPlayerRows[] = {", 1)[1].split("};", 1)[0]   # kept without the Debug tab
 assert "case kTechUpgrades: return &s.techUpgrades;" in menu and menu.count("*extraSwitch(kTechUpgrades)") == 2        # read at boot, shown
 assert re.search(r"case kInfiniteBombs: case kTechUpgrades:.*\n\s*\*extraSwitch\(row\) = on;", menu)
 assert re.search(r"^hle +UpgradeLevel$", rd("config/GSWE64/hooks.txt"), re.M)
-a = hle.index("u32 techUpgradeWord("); body = hle[a:hle.index("// All craft (settings)", a)]
+a = hle.index("u32 techUpgradeWord("); body = hle[a:hle.index("// RL-NX (Stage200): RETRY MISSION", a)]
 code = r"""
 #include <cstdint>
 #include <cstdio>

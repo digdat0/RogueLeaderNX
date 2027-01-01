@@ -269,13 +269,55 @@ bool s136::fifoProducer() { return rlPcThreadCore(rlPcThisThread()) == 0; }
 namespace swdk {
 // RL-NX (Stage176): R2_MENU_SCRIPT=<button>,... presses the - menu's buttons one after the other and prints what it draws
 static bool g_menuDump = false;
-void draw_rect(int x, int y, int w, int h, const float* c) { if (g_menuDump) printf("[menu-draw] rect %d %d %d %d %.2f %.2f %.2f\n", x, y, w, h, c[0], c[1], c[2]); }
-void draw_text(int x, int y, int sc, const char* const* l, int n, const float* f, const float* b) {
-    if (g_menuDump) for (int i = 0; i < n; i++) printf("[menu-draw] text %d %d %d %.2f %.2f %.2f %.2f %.2f %.2f |%s\n", x, y + i * 6 * sc, sc, f[0], f[1], f[2], b[0], b[1], b[2], l[i]);
+static std::vector<uint32_t> g_menuShown;  // RL-NX (Stage202): as the console's image: only the parts reported as changed get there
+static int g_menuStep = 0;
+static std::vector<std::array<int, 4>> g_menuNew;
+void draw_rect(int, int, int, int, const float*) {}
+void draw_text(int, int, int, const char* const*, int, const float*, const float*) {}
+static std::vector<uint32_t> g_fpsShown;  // RL-NX (Stage203): must be told about every change, as the menu
+static bool g_fpsNew = false;
+static std::vector<uint32_t> g_bootShown;  // RL-NX (Stage204): the loading screen; from row g_bootRows on it is new
+static int g_bootRows = -1, g_bootStep = 0;
+void menu_picture_changed(int which, int x0, int y0, int x1, int y1) { if (which == 2) { g_bootRows = y0; return; } if (which == 1) { g_fpsNew = true; return; } g_menuNew.push_back({x0, y0, x1, y1}); }
+void menu_picture_release(int which) { if (which == 2) { printf("[boot-draw] memory given back\n"); return; } if (which == 1) return; g_menuShown.clear(); g_menuNew.clear(); }
+void menu_picture_draw(int which, const uint32_t* p, int w, int h, int left, int top) {
+    if (which == 2) {
+        if (g_bootShown.empty() && g_bootRows != 0) printf("[boot-draw] <<< not all of it sent the first time\n");
+        g_bootShown.resize(size_t(w) * size_t(h));
+        memcpy(&g_bootShown[size_t(g_bootRows) * w], p + size_t(g_bootRows) * w, size_t(h - g_bootRows) * size_t(w) * 4);
+        printf("[boot-draw] %dx%d at %d,%d from row %d%s\n", w, h, left, top, g_bootRows, memcmp(g_bootShown.data(), p, g_bootShown.size() * 4) ? " <<< a change was not sent" : "");
+        const char* to = getenv("R2_SHOT_DIR");
+        FILE* f = to ? fopen((std::string(to) + "/boot" + std::to_string(g_bootStep++) + ".ppm").c_str(), "wb") : nullptr;
+        if (!f) return;
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (const uint32_t q : g_bootShown) { const unsigned char c[3] = {(unsigned char)q, (unsigned char)(q >> 8), (unsigned char)(q >> 16)}; fwrite(c, 1, 3, f); }
+        fclose(f);
+        return;
+    }
+    if (which == 1) {
+        if (g_fpsNew) g_fpsShown.assign(p, p + size_t(w) * size_t(h)), g_fpsNew = false;
+        if (g_fpsShown.size() != size_t(w) * size_t(h) || memcmp(g_fpsShown.data(), p, g_fpsShown.size() * 4) != 0) printf("[menu-draw] <<< the counter changed unreported\n");
+        unsigned long long sum = 0;
+        for (const uint32_t q : g_fpsShown) sum = sum * 31 + q;
+        printf("[fps-draw] %dx%d at %d,%d sum %llx\n", w, h, left, top, sum);
+        return;
+    }
+    if (g_menuShown.size() != size_t(w) * size_t(h)) g_menuShown.assign(size_t(w) * size_t(h), 0xFFFF00FF), g_menuNew.push_back({0, 0, w, h});
+    for (const auto& r : g_menuNew) for (int y = r[1]; y < r[3]; y++) memcpy(&g_menuShown[size_t(y) * w + r[0]], p + size_t(y) * w + r[0], size_t(r[2] - r[0]) * 4);
+    g_menuNew.clear();
+    if (memcmp(g_menuShown.data(), p, g_menuShown.size() * 4) != 0) printf("[menu-draw] <<< a changed part was not reported\n");
+    const char* dir = getenv("R2_SHOT_DIR");
+    if (!g_menuDump || !dir) return;
+    FILE* f = _wfopen(std::filesystem::path(std::string(dir) + "/menu" + std::to_string(g_menuStep) + ".ppm").c_str(), L"wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (const uint32_t q : g_menuShown) { const unsigned char c[3] = {(unsigned char)q, (unsigned char)(q >> 8), (unsigned char)(q >> 16)}; fwrite(c, 1, 3, f); }
+    fclose(f);
+    (void)left; (void)top;
 }
 bool overlay_fps_enabled() { return false; }
 void overlay_fps_set(bool) {}
-void surface_size(int* w, int* h) { *w = 1280; *h = 720; }
+void surface_size(int* w, int* h) { const bool tv = getenv("R2_MENU_1080") != nullptr; *w = tv ? 1920 : 1280; *h = tv ? 1080 : 720; }  // RL-NX (Stage202)
 }
 namespace rt {
 const char* symName(u32) { return nullptr; }
@@ -302,7 +344,12 @@ namespace mods { bool portable() { return true; } void texturesInit() {} }
 namespace ra { void idle() {} }
 namespace settings { const char* hotkeyDefault(int, bool) { return ""; } std::string summary() { return {}; } }
 }
+#include "menu_font.h"
 extern "C" bool rl_nx_menu_draw();
+extern "C" void rl_nx_menu_print(void);
+extern "C" void rl_nx_fps_draw(int fps);
+extern "C" void rl_nx_boot_draw(float fraction, const char* detail, const char* hint);
+extern "C" void rl_nx_boot_end();
 namespace rt::hotkeys { extern std::array<std::atomic<bool>, PadCount> s_padEdge; }
 static void menuScript(const char* e) {  // RL-NX (Stage176)
     static const char* const names[] = {"MINUS", "UP", "DOWN", "LEFT", "RIGHT", "A", "L", "R"};  // hotkeys::MenuPad
@@ -311,14 +358,27 @@ static void menuScript(const char* e) {  // RL-NX (Stage176)
     for (size_t i = 0; i < all.size();) {
         size_t j = all.find(',', i); if (j == all.npos) j = all.size();
         const std::string b = all.substr(i, j - i); i = j + 1;
+        if (b.starts_with("WAIT")) { Sleep(DWORD(atoi(b.c_str() + 4))); continue; }  // RL-NX (Stage200): WAIT<ms>
         int k = 0; while (k < 8 && b != names[k]) k++;
         if (k == 8) rt::fatal("R2_MENU_SCRIPT: unknown button %s", b.c_str());
         rt::hotkeys::s_padEdge[k] = true;
         for (int w = 0; w < 200 && rt::hotkeys::s_padEdge[k]; w++) Sleep(10);
         Sleep(120);
-        static int step = 0;
-        printf("[menu-draw] step %d %s\n", step++, b.c_str());
+        printf("[menu-draw] step %d %s\n", swdk::g_menuStep, b.c_str());
+        for (int f = 0; f < 4; f++) rl_nx_menu_draw();                     // RL-NX (Stage202): some frames, as the console draws them
         swdk::g_menuDump = true; rl_nx_menu_draw(); swdk::g_menuDump = false;
+        if (!swdk::g_menuShown.empty()) rl_nx_menu_print();
+        rl_nx_fps_draw(50 + swdk::g_menuStep / 2);  // RL-NX (Stage203): the same number twice, then the next
+        swdk::g_menuStep++;
+    }
+    if (const char* d = getenv("R2_FONT_DUMP")) {  // RL-NX (Stage202): the captured fonts, for the offline menu pictures (local only)
+        for (int k = 0; k < rlnx::menu_font::kFonts; k++) {
+            const auto& f = rlnx::menu_font::g_fonts[k];
+            if (!f.ready.load()) { printf("[menu-draw] font %d not there\n", k); continue; }
+            FILE* o = _wfopen(std::filesystem::path(std::string(d) + "/font" + std::to_string(k) + ".bin").c_str(), L"wb");
+            const int head[4] = {f.lineHeight, f.width, f.height, int(f.pairs.size())};
+            fwrite(head, 4, 4, o); fwrite(f.glyphs, sizeof f.glyphs[0], 128, o); fwrite(f.pairs.data(), sizeof f.pairs[0], f.pairs.size(), o); fwrite(f.cover.data(), 1, f.cover.size(), o); fclose(o);
+        }
     }
     printf("[menu-draw] end\n"); fflush(stdout);
 }
@@ -362,6 +422,12 @@ int main(int argc, char** argv) {
     if (!rt::memInit()) rt::fatal("could not reserve the guest address space");
     rt::tableInit();
     if (!rt::discOpen(argv[1])) rt::fatal("cannot open the disc image %s", argv[1]);
+    if (getenv("R2_MENU_SCRIPT")) {  // RL-NX (Stage204): the loading screen, as main_switch.cpp and deko/device.cpp do it
+        if (!getenv("R2_NO_DISC_FONTS")) rlnx::menu_font::loadFromDisc();
+        for (const float q : {0.0f, 0.35f, 0.80f}) rl_nx_boot_draw(q, q == 0 ? "STARTING" : q < 0.6f ? "FIRST START: UNPACKING SHADERS" : "PREPARING GRAPHICS", nullptr);
+        rl_nx_boot_end();
+        rl_nx_boot_end();
+    }
     rt::Ctx* boot = nullptr;
     rt::threadsInit(boot);
     const rt::u32 entry = rt::bootDiscSwitch();

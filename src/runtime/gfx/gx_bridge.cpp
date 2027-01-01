@@ -5047,6 +5047,7 @@ bool switchInit() {
 #if defined(RL_NX_PCTEST) // RL-NX (Stage173): PC test program
     cfg.userPath = RL_NX_PC_SD "config/";
     cfg.cachePath = RL_NX_PC_SD "cache/";
+    cfg.allowJoystickBackgroundEvents = envFlag("R2_BG_PADS");  // RL-NX (Stage198): virtual pads in a window without focus
 #endif
     cfg.desiredBackend = BACKEND_AUTO;
     cfg.msaa = 1;

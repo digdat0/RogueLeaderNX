@@ -55,8 +55,8 @@ there as it is.
 Tap **Minus** to open the options panel over the game and tap it again to close it. While it is open the
 game sees no controller input.
 
-- **Up / Down** on the D-pad or the **left stick** moves, **A** switches the row.
-- **L / R** (or **Left / Right**) changes the tab. On the three stick rows, **Left / Right** changes the value instead.
+- The **D-pad** or the **left stick** moves, **A** switches the row.
+- **L / R** changes the tab. On the three stick rows, **Left / Right** changes the value.
 
 **Game tab**
 
@@ -68,22 +68,22 @@ game sees no controller input.
 | HD TEXTURES | uses the HD texture pack, if one is installed (below). Turns itself on the first time the game finds a pack |
 | DOCKED | the picture on the TV: 720P (default) or 1080P. Handheld always uses 720p, and the game switches by itself when you dock or undock |
 | GAME LOGGING | adds detail to the log for bug reports (off by default) |
-| UPDATE | looks for a newer release on GitHub and installs it |
-
-**Extras tab** (everything is off, and the stick is as before, until you change it)
-
-| Row | What it does |
-|---|---|
+| SKIP LOGOS | runs quickly through the notices and logos at start, from the next launch |
+| SKIP CUTSCENES | press **B** in a cutscene or the opening crawl to run through it to the next gameplay |
 | INVINCIBILITY | your ship cannot be destroyed |
 | INFINITE LIVES | losing a ship does not cost a life |
 | INFINITE BOMBS | bombs, torpedoes, missiles and the other secondary weapons do not run out |
 | ALL TECH UPGRADES | every ship has every tech upgrade at its best, from the next mission. Off by default, also with a 100% save; your save is not changed |
 | MISSION TIME | Tatooine Training and Imperial Academy Heist change with the time of day. SYSTEM TIME (default) uses the console's clock; MORNING, DAY, EVENING and NIGHT pick a version from the next mission start. Back to SYSTEM TIME at every launch |
-| SKIP LOGOS | runs quickly through the notices and logos at start, from the next launch |
-| SKIP CUTSCENES | press **B** in a cutscene or the opening crawl to run through it to the next gameplay |
 | STICK SENSITIVITY | 50% to 200%: how soon the stick reaches a full turn (100% by default) |
 | STICK DEADZONE | 0% to 50%: raise it if your ship drifts with the stick let go (15% by default) |
 | STICK RESPONSE | SMOOTH (default), LINEAR, or GAMECUBE |
+| RETRY MISSION | starts the mission over from the beginning, with 3 lives. Press **A** twice |
+| UPDATE | looks for a newer release on GitHub and installs it |
+
+**Controls tab**
+
+Shows what every button does in flight. **ZL** is the full brake, **L** the gentle brake. **L + ZR** speeds up without the boost or moving the wings.
 
 Settings are remembered between runs. Delete `config/settings.cfg` to go back to the defaults.
 

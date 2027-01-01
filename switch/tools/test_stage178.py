@@ -37,5 +37,6 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([str(exe)], check=True)
 hot = (root / "src/runtime/hotkeys.cpp").read_text(encoding="utf8")
 poll = hot.split("void pollMenuPad(", 1)[1].split("\n}\n", 1)[0]
-assert "menu_stick::direction(lastStick, s_leftStickY)" in poll and "!minus" in poll.split("menu_stick::direction", 1)[1]
+assert "menu_stick::direction(lastStick, sideways ? 0 : s_leftStickY)" in poll and "menu_stick::direction(lastSide, sideways ? s_leftStickX : 0)" in poll  # RL-NX (Stage202)
+assert "!minus" in poll.split("menu_stick::direction", 1)[1]
 print("stage178 PASS")

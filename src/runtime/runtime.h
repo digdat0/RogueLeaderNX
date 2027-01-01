@@ -209,6 +209,11 @@ void setRestartProgram(const std::string& path);  // main.cpp: restarts start th
 
 // hle_game.cpp: the game's own passcode unlocks (two flag words of its progress block, kept in
 // its save), for the menu's cheats page
+namespace mission {  // RL-NX (Stage200): RETRY MISSION (hle_game.cpp)
+bool retryAvailable();  // a mission is being flown
+void retry();           // at the game's next frame
+u16 retryButtons();     // START while the game's pause screen has to close first (input.cpp)
+}
 namespace unlocks {
 enum Item : int { AllMissions, TechUpgrades, AceMode, ArtGallery, MusicHall, Documentary, Commentary, Credits, BlackWhite, Count };
 const char* name(int item);
@@ -237,6 +242,7 @@ void init(bool pads);  // pads: Aurora PAD (after the window exists); false = R2
 void poll();  // once per frame: Aurora pads/keyboard -> SI controller state
 void rumble(int chan, u32 cmd);  // SI motor bits: 0 stop, 1 rumble, 2 hard stop
 bool isPlayStation(int sdlGamepadType);  // an SDL_GamepadType of a PS3 / PS4 / PS5 controller
+bool gentleBrakeOnL();    // RL-NX (Stage199): port 1's L is the gentle brake (input.cpp), not a free button
 bool port1PlayStation();  // port 1's controller is a PlayStation one (as of the last poll; button prompts)
 // the settings' deadzone (round, rescaled) and sensitivity of the control stick or the C-stick; -1..1
 void shapeStick(float& x, float& y, bool mainStick);

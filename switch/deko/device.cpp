@@ -1828,38 +1828,18 @@ namespace {
 // The loading screen shown while Aurora preloads shaders: a title, an optional progress bar
 // (fraction < 0 hides it), a detail line and a hint line.
 struct BootScreen {
-    const char* title;
+    const char* title;  // not shown since Stage204: the screen always names the game
     float fraction;
     const char* detail;
     const char* hint;
 };
 
-// centred text of one line, `scale` window pixels per font pixel
-void draw_centred(const char* text, int top, int scale, const float fg[4], const float bg[4]) {
-    if (!text || !*text) return;
-    const int width = (int(strlen(text)) * 4 + 1) * scale;
-    draw_text(std::max(0, (int(R.width) - width) / 2), top, scale, &text, 1, fg, bg);
-}
-
 void draw_boot_screen(void* user, int stage) {
     if (stage != 1) return;
     const BootScreen& s = *static_cast<const BootScreen*>(user);
-    static const float kBackground[] = {0.025f, 0.035f, 0.05f, 1.0f};
-    static const float kText[] = {0.9f, 0.95f, 1.0f, 1.0f};
-    static const float kDim[] = {0.5f, 0.55f, 0.6f, 1.0f};
-    static const float kTrack[] = {0.12f, 0.14f, 0.18f, 1.0f};
-    static const float kFill[] = {0.35f, 0.75f, 1.0f, 1.0f};
-    draw_rect(0, 0, int(R.width), int(R.height), kBackground);
-    const int h = int(R.height);
-    draw_centred(s.title, h * 36 / 100, 6, kText, kBackground);
-    if (s.fraction >= 0.0f) {
-        const int width = int(R.width) * 3 / 4, height = std::max(8, h / 30);
-        const int left = (int(R.width) - width) / 2, top = h / 2;
-        draw_rect(left, top, width, height, kTrack);
-        draw_rect(left, top, int(float(width) * std::min(s.fraction, 1.0f)), height, kFill);
-    }
-    draw_centred(s.detail, h * 57 / 100, 4, kText, kBackground);
-    draw_centred(s.hint, h * 88 / 100, 3, kDim, kBackground);
+    static const float kBlack[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    draw_rect(0, 0, int(R.width), int(R.height), kBlack);
+    rl_nx_boot_draw(s.fraction, s.detail, s.hint);  // RL-NX (Stage204): in the game's fonts and colours, as the - menu
 }
 
 }  // namespace
@@ -1876,8 +1856,6 @@ extern "C" void rlBootProgress(float fraction, const char* detail) {
     const uint64_t now = now_ns();
     if (s_last != 0 && now - s_last < 50000000ull) return;
     s_last = now;
-    // The title names the game (upper case: the boot font has no lower-case glyphs). 20 characters at
-    // scale 6 is about 485 px wide, inside the 720p window.
     aurora_switch_dk_boot_screen("ROGUELEADER-NX LOADING", fraction, detail, nullptr);
 }
 

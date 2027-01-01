@@ -15,12 +15,13 @@ def rows(start):
 
 game = rows("int kGameRows[] = {")
 debug = rows("int kDebugRows[] = {")
-extra = rows("int kExtraRows[] = {")  # RL-NX (Stage176)
-assert game == ["kFrameRate", "kInvertFlight", "kRumble", "kHdTextures", "kDocked", "kGameLog", "kUpdate"]  # RL-NX (Stage192): DOCKED, asked for by the user
+# RL-NX (Stage202): one tab with everything, asked for by the user: the former Game rows, then the former Extras, RETRY MISSION above UPDATE
+assert game == ["kFrameRate", "kInvertFlight", "kRumble", "kHdTextures", "kDocked", "kGameLog", "kSkipLogos", "kSkipCutscenes", "kInvincible", "kInfiniteLives",
+                "kInfiniteBombs", "kTechUpgrades", "kMissionTime", "kStickSensitivity", "kStickDeadzone", "kStickCurve", "kRetryMission", "kUpdate"]
 assert debug[:3] == ["kPerfLog", "kProfiler", "kResolution"]
 assert debug[-2:] == ["kInputRecord", "kInputReplay"]
-assert len(set(game + extra + debug)) == len(game + extra + debug)
-assert set(game + extra + debug) == set(rows("enum Row {")) - {"kRowCount"}
+assert len(set(game + debug)) == len(game + debug)
+assert set(game + debug) == set(rows("enum Row {")) - {"kRowCount"}
 
 
 def extract(start, end):

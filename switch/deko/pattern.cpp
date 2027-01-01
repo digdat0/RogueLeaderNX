@@ -11,6 +11,9 @@
 // The legend is the 3x5 pixel font (text_fsh.glsl, gl_FragCoord from the top left): it says what the
 // photo must show.
 #include "dk.h"
+#include "copy_fsh_dksh.h"       // RL-NX (Stage202)
+#include "pixel_font.h"          // RL-NX (Stage202): glyph_bits
+#include "present_vsh_dksh.h"    // RL-NX (Stage202)
 
 #include <algorithm>
 #include <cctype>
@@ -23,36 +26,6 @@
 
 namespace swdk {
 namespace {
-
-// ---- text: the 3x5 pixel font, one draw per text box
-uint32_t glyph_bits(char c) {
-    static const struct {
-        char c;
-        const char* rows;
-    } kFont[] = {
-        {'0', "111101101101111"}, {'1', "010110010010111"}, {'2', "111001111100111"}, {'3', "111001111001111"},
-        {'4', "101101111001001"}, {'5', "111100111001111"}, {'6', "111100111101111"}, {'7', "111001001001001"},
-        {'8', "111101111101111"}, {'9', "111101111001111"}, {'A', "010101111101101"}, {'B', "110101110101110"},
-        {'C', "011100100100011"}, {'D', "110101101101110"}, {'E', "111100110100111"}, {'F', "111100110100100"},
-        {'G', "011100101101011"}, {'H', "101101111101101"}, {'I', "111010010010111"}, {'J', "001001001101010"},
-        {'K', "101101110101101"}, {'L', "100100100100111"}, {'M', "101111111101101"}, {'N', "110101101101101"},
-        {'O', "010101101101010"}, {'P', "110101110100100"}, {'Q', "010101101110011"}, {'R', "110101110101101"},
-        {'S', "011100010001110"}, {'T', "111010010010010"}, {'U', "101101101101111"}, {'V', "101101101101010"},
-        {'W', "101101111111101"}, {'X', "101101010101101"}, {'Y', "101101010010010"}, {'Z', "111001010100111"},
-        {'%', "101001010100101"}, {':', "000010000010000"}, {'/', "001001010100100"}, {'-', "000000111000000"},
-        {'.', "000000000000010"}, {',', "000000000010100"}, {'=', "000111000111000"}, {'(', "010100100100010"},
-        {')', "010001001001010"}, {'>', "100010001010100"}, {'<', "001010100010001"}, {'+', "000010111010000"},
-        {'_', "000000000000111"},
-    };
-    for (auto& g : kFont) {
-        if (g.c == c) {
-            uint32_t bits = 0;
-            for (int i = 0; i < 15; i++) bits = bits << 1 | uint32_t(g.rows[i] == '1');
-            return bits;
-        }
-    }
-    return 0;  // space and anything else
-}
 
 struct TextUbo {  // text_fsh.glsl, std140
     float box[4];
@@ -172,6 +145,93 @@ void draw_rect(int left, int top, int width, int height, const float color[4]) {
     t.box[2] = 1.0f;
     memcpy(t.bg, color, sizeof t.bg);
     draw_text_box(t, left, top, width, height);
+}
+
+// RL-NX (Stage202): the - menu's picture (menu_paint.h): RGBA, top row first, colours premultiplied. Only the part that changed is sent, at
+// most 3 MiB a frame (this frame's stream slice has 8 for everything), and nothing is drawn before all of it has been there once.
+namespace {
+struct MenuPicture {
+    DkImage image;
+    ImageAlloc mem;
+    int w = 0, h = 0;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // still to send
+    bool whole = false;                  // all of it has been sent once
+};
+MenuPicture g_pictures[3];  // RL-NX (Stage203): kPictureMenu, kPictureFps; RL-NX (Stage204): kPictureBoot
+}  // namespace
+
+void menu_picture_release(int which) {
+    MenuPicture& m = g_pictures[which];
+    if (m.w == 0) return;
+    image_free_later(m.mem);
+    m = MenuPicture{};
+}
+
+void menu_picture_changed(int which, int x0, int y0, int x1, int y1) {
+    if (x0 >= x1 || y0 >= y1) return;
+    MenuPicture& m = g_pictures[which];
+    if (m.y0 >= m.y1) m.x0 = x0, m.y0 = y0, m.x1 = x1, m.y1 = y1;
+    else m.x0 = std::min(m.x0, x0), m.y0 = std::min(m.y0, y0), m.x1 = std::max(m.x1, x1), m.y1 = std::max(m.y1, y1);
+}
+
+void menu_picture_draw(int which, const uint32_t* pixels, int w, int h, int left, int top) {
+    static DkShader vs{}, fs{};
+    static int loaded = 0;
+    if (loaded == 0) loaded = code_load(vs, present_vsh_dksh, present_vsh_dksh_size, "menu vertex") && code_load(fs, copy_fsh_dksh, copy_fsh_dksh_size, "menu fragment") ? 1 : -1;
+    if (loaded < 0 || left < 0 || top < 0 || left + w > int(R.width) || top + h > int(R.height)) return;
+    MenuPicture& m = g_pictures[which];
+    if (m.w != w || m.h != h) {
+        menu_picture_release(which);
+        DkImageLayoutMaker lm;
+        dkImageLayoutMakerDefaults(&lm, R.device);
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = uint32_t(w);
+        lm.dimensions[1] = uint32_t(h);
+        image_tile_size_fix(lm, uint32_t(h));
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &lm);
+        m.mem = image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+        dkImageInitialize(&m.image, &layout, m.mem.block, m.mem.offset);
+        m.w = w, m.h = h;
+        m.x1 = w, m.y1 = h;
+    }
+    if (m.y0 < m.y1) {
+        const int x0 = std::max(m.x0, 0) & ~7, x1 = std::min((m.x1 + 7) & ~7, w);
+        const uint32_t pitch = (uint32_t(x1 - x0) * 4 + DK_IMAGE_LINEAR_STRIDE_ALIGNMENT - 1) & ~uint32_t(DK_IMAGE_LINEAR_STRIDE_ALIGNMENT - 1);
+        const int y0 = std::max(m.y0, 0), rows = std::min(std::min(m.y1, h) - y0, int((3u << 20) / pitch));
+        if (rows <= 0) m.y0 = m.y1 = 0;
+        else if (StreamAlloc s = stream_alloc(pitch * uint32_t(rows), 256); s) {  // none left: the next frame tries again
+            for (int y = 0; y < rows; y++) memcpy(static_cast<uint8_t*>(s.cpu) + size_t(y) * pitch, pixels + size_t(y0 + y) * size_t(w) + x0, size_t(x1 - x0) * 4);
+            DkImageView view;
+            dkImageViewDefaults(&view, &m.image);
+            const DkCopyBuf src = {s.gpu, pitch, 0};
+            const DkImageRect r = {uint32_t(x0), uint32_t(y0), 0, uint32_t(x1 - x0), uint32_t(rows), 1};
+            dkCmdBufBarrier(R.cmd, DkBarrier_Full, 0);  // the frame before may still be reading it
+            dkCmdBufCopyBufferToImage(R.cmd, &src, &view, &r, 0);
+            dkCmdBufBarrier(R.cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            m.y0 = y0 + rows;
+            if (m.y0 >= std::min(m.y1, h)) m.whole = true, m.y0 = m.y1 = 0;
+        }
+    }
+    if (!m.whole) return;
+    const uint32_t slot = image_slot_alloc();
+    if (slot == 0) return;
+    write_image_descriptor(slot, m.image);
+    DkResHandle handle = dkMakeTextureHandle(slot, kSamplerNearestClamp);
+    const DkShader* sh[] = {&vs, &fs};
+    code_make_visible();
+    bind_2d_state(true);
+    DkBlendState bs;
+    dkBlendStateDefaults(&bs);
+    dkBlendStateSetFactors(&bs, DkBlendFactor_One, DkBlendFactor_InvSrcAlpha, DkBlendFactor_One, DkBlendFactor_InvSrcAlpha);
+    dkCmdBufBindBlendStates(R.cmd, 0, &bs, 1);
+    set_view(uint32_t(left), uint32_t(top), uint32_t(w), uint32_t(h));
+    dkCmdBufBindVtxAttribState(R.cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(R.cmd, nullptr, 0);
+    dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, sh, 2);
+    dkCmdBufBindTextures(R.cmd, DkStage_Fragment, 0, &handle, 1);
+    dkCmdBufDraw(R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    image_slot_free(slot);
 }
 
 // RL-NX: the swapchain size in pixels, so the - menu can centre its panel

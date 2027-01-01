@@ -128,6 +128,7 @@ static void keepAmmo();
 static void craftDiffProbe();
 static void resultsTest(Ctx& c);
 static void unlocksFrame();
+static void retryFrame(u32 craft, bool cinematic);  // RL-NX (Stage200)
 
 void hle_GameFrameDelta(Ctx& c) {
     frameDelta(c);
@@ -175,6 +176,7 @@ void hle_GameFrameDelta(Ctx& c) {
     craftDiffProbe();
     resultsTest(c);
     unlocksFrame();
+    retryFrame(craft, cinematic);  // RL-NX (Stage200)
     // widescreen: the flight HUD goes to the screen edges (not the menus: their layout is 4:3).
     // Nor the pause screen, drawn while the craft exists: its objectives' check marks and dots
     // sit left of the centered text and were moved out to the left (by the 4:3 margin, 240 px
@@ -1099,6 +1101,80 @@ void hle_UpgradeLevel(Ctx& c) {
     if (nv != v) wr32(kCheatFlags, v);
 }
 #endif
+
+// RL-NX (Stage200): RETRY MISSION (- menu, Game tab), after Red Two 1.7's "Retry mission". The game object (0x7FDE8000)
+// has the step to play next (+0x254: 3 mission, 4 restart, 7 results), the next mission and part (+0x258, +0x25C) and the
+// ones being played (+0x22C, +0x230). Retry ends the mission as the pause screen's ABORT does (+0x270 aborted: no results,
+// +0x21A the mission ends) but with step 4: MissionStart unloads the level, makes that step 3 with part 0, and runs again
+// with 3 lives. The part this attempt began with goes back in there: it is the time of day in missions 0 and 7.
+static std::atomic<bool> s_retryRequest{false}, s_retryOffered{false};
+static std::atomic<bool> s_retryPress{false};  // START for the pause screen (input.cpp)
+static s64 s_retryPart = -1;                   // the part MissionStart gets back, -1 none
+static u32 s_attemptMission = ~0u, s_attemptPart = 0;
+
+// called by MissionStart (0x7FC002C0) before it reads the next mission and part (build-switch/decomp/nx/adapt.py)
+void missionStarts() {
+    if (s_retryPart >= 0 && rd32(0x7FDE8254) == 3 && rd32(0x7FDE8258) == s_attemptMission) {
+        wr32(0x7FDE825C, u32(s_retryPart));
+        logf("game", "retry mission: mission %u starts again (part %u)", s_attemptMission, u32(s_retryPart));
+    }
+    s_retryPart = -1;
+    s_attemptMission = rd32(0x7FDE8258);
+    s_attemptPart = rd32(0x7FDE825C);
+}
+
+namespace mission {
+bool retryAvailable() { return s_retryOffered.load(std::memory_order_relaxed); }
+void retry() { s_retryRequest.store(true); }
+u16 retryButtons() { return s_retryPress.load(std::memory_order_relaxed) ? 0x1000 : 0; }  // PAD_BUTTON_START
+}  // namespace mission
+
+static void retryFrame(u32 craft, bool cinematic) {
+    // a mission (not the attract demo, 0x800962EF 5) with the player's craft in it, not ending, no cutscene or skip of one
+    const bool inMission = rd32(0x7FDE8254) == 3 && rd8(0x800962EF) != 5 && craft && !cinematic && !s_skip && rd8(0x7FDE821A) == 0 &&
+                           s_attemptMission == rd32(0x7FDE822C);
+    s_retryOffered.store(inMission, std::memory_order_relaxed);
+    static int pressFrames = 0, waited = 0;
+    static bool pending = false;
+    if (pressFrames > 0 && --pressFrames == 0) s_retryPress.store(false, std::memory_order_relaxed);
+#if defined(RL_NX_PCTEST)  // R2_RETRY_TEST=<frames of play>[,<frames>...]: asks for it that long after each start
+    static const char* test = getenv("R2_RETRY_TEST");
+    static int played = 0;
+    if (!inMission) played = 0;
+    else if (test && *test && ++played == atoi(test)) {
+        s_retryRequest.store(true);
+        const char* next = strchr(test, ',');
+        test = next ? next + 1 : "";
+    }
+#endif
+    if (s_retryRequest.exchange(false)) pending = true, waited = 0;
+    if (!pending) return;
+    // The pause screen has a loop of its own, which only its own choices leave: START resumes it first.
+    const bool paused = rd32(0x7FDE8668) == 2;
+    if (paused || (!inMission && waited > 0 && waited < 240)) {
+        if (paused && waited % 40 == 0) {
+            if (waited == 0) logf("game", "retry mission: paused, START resumes first");
+            s_retryPress.store(true, std::memory_order_relaxed);
+            pressFrames = 3;
+        }
+        if (++waited >= 240) {
+            logf("game", "retry mission: the pause screen did not close, nothing done");
+            pending = false;
+        }
+        return;
+    }
+    pending = false;
+    if (!inMission) {
+        logf("game", "retry mission: not in a mission now, nothing done");
+        return;
+    }
+    s_retryPart = s_attemptPart;
+    wr32(0x7FDE8258, s_attemptMission);
+    wr32(0x7FDE8254, 4);
+    wr8(0x7FDE8270, 1);
+    wr8(0x7FDE821A, 1);
+    logf("game", "retry mission: mission %u (began at part %u, now %u) ends", s_attemptMission, s_attemptPart, rd32(0x7FDE8230));
+}
 
 // All craft (settings): CraftMask (0x7FCB9544; mission r3, game mode r4) builds the hangar's
 // craft for a mission from the craft passcodes' unlock bits (+0x658: 0x400 .. 0x40000, 0x200000;

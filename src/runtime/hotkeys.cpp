@@ -95,6 +95,7 @@ bool contains(const Set& held, const Set& combo) {
     return true;
 }
 
+int s_leftStickX = 0;  // RL-NX (Stage202): as the next one, for the menu's two columns
 int s_leftStickY = 0;  // RL-NX (Stage178): for the - menu, from the same query as the buttons; not in the set, which would make a flown stick part of every combination
 
 Set heldPad() {
@@ -103,7 +104,7 @@ Set heldPad() {
     if (!joy) return last;
     Set s;
     int n = 0;
-    s_leftStickY = 0;  // RL-NX (Stage178)
+    s_leftStickX = s_leftStickY = 0;  // RL-NX (Stage178)
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (!ids) return last = s;
     for (int i = 0; i < n; i++) {
@@ -113,6 +114,7 @@ Set heldPad() {
             if (SDL_GetGamepadButton(g, SDL_GamepadButton(b))) s.push_back(b);
         // RL-NX (Stage178): of several controllers, the stick pushed furthest
         if (const int y = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY); std::abs(y) > std::abs(s_leftStickY)) s_leftStickY = y;
+        if (const int x = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX); std::abs(x) > std::abs(s_leftStickX)) s_leftStickX = x;
         for (SDL_GamepadAxis a : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER})
             if (SDL_GetGamepadAxis(g, a) > 16000) s.push_back(kAxis + int(a));
     }
@@ -164,6 +166,10 @@ void refreshModifiers() {
         if (combo(a, 0).size() > 1) key.append(setting(a, true));
         key.push_back(';');
     }
+    // RL-NX (Stage199): L plays something in the game now (gentle brake, throttle only), so holding it alone must not mute the game: Stage 198's L
+    // did nothing on the console. Minus + L still loads a state (Minus mutes).
+    const bool lPlays = input::gentleBrakeOnL();
+    if (lPlays) key.push_back('L');
     if (set.get() == s_bindingsSeen && key == s_modifierKey) return;
     s_bindingsSeen = set.get();
     s_modifierKey = key;
@@ -181,6 +187,7 @@ void refreshModifiers() {
             if (const auto* x = b.input.control.get_if<PhysicalInput::GamepadAxis>()) bound.push_back(kAxis + int(x->axis));
         }
     }
+    if (lPlays) bound.push_back(int(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER));  // RL-NX (Stage199)
     s_modifiers.clear();
     for (int a = 0; a < settings::HkCount; a++) {
         const Set& c = combo(a, 0);
@@ -347,8 +354,13 @@ void pollMenuPad(const Set& held) {
     }
     // RL-NX (Stage178): the left stick pushed up or down is a press of the d-pad. A stick still held from flying when
     // the menu opens moves nothing: its push was latched, and dropped, while the menu was closed.
-    static int lastStick = 0;
-    const int stick = rlnx::menu_stick::direction(lastStick, s_leftStickY);
+    static int lastStick = 0, lastSide = 0;
+    // RL-NX (Stage202): a slanted push counts only for the way it goes further, or a press down would also change columns or values
+    const bool sideways = std::abs(s_leftStickX) > std::abs(s_leftStickY);
+    const int side = rlnx::menu_stick::direction(lastSide, sideways ? s_leftStickX : 0);
+    if (side != 0 && side != lastSide && !minus) s_padEdge[size_t(side < 0 ? PadLeft : PadRight)].store(true, std::memory_order_relaxed);
+    lastSide = side;
+    const int stick = rlnx::menu_stick::direction(lastStick, sideways ? 0 : s_leftStickY);
     if (stick != 0 && stick != lastStick && !minus) s_padEdge[size_t(stick < 0 ? PadUp : PadDown)].store(true, std::memory_order_relaxed);
     lastStick = stick;
 }
@@ -357,7 +369,11 @@ void pollMenuPad(const Set& held) {
 void tick() {
     // RL-NX: the - menu's edges come from the same controller query as the hotkeys (pollMenuPad below), so
     // there is exactly one SDL controller query a vblank. R2_MENU_PAD=0 leaves the menu without input (bisect).
+#if defined(RL_NX_PCTEST)  // RL-NX (Stage199): the controller test goes through the hotkeys' muting too, as on the console (Stage 198's L was muted there)
+    static const bool test = envFlag("R2_HOTKEY_TEST") || getenv("R2_BUMPER_TEST");
+#else
     static const bool test = envFlag("R2_HOTKEY_TEST");
+#endif
     // R2_TEXTURE_TOGGLE_TEST=<seconds>: the texture pack hotkey's action once, then (automated
     // runs take no hotkeys)
     if (static const char* tt = getenv("R2_TEXTURE_TOGGLE_TEST"); tt) {

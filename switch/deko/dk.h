@@ -32,6 +32,9 @@
 // presented picture (the 3x5 text pass above).
 // RL-NX: true if it recorded anything (only while the panel is open)
 extern "C" bool rl_nx_menu_draw();
+extern "C" void rl_nx_boot_draw(float fraction, const char* detail, const char* hint);  // RL-NX (Stage204): the loading screen (menu_switch.cpp)
+extern "C" void rl_nx_boot_end();                                                      // the game draws now: gives the memory back
+extern "C" void rl_nx_fps_draw(int fps);  // RL-NX (Stage203): the FPS counter in the game's font (menu_switch.cpp)
 
 namespace swdk {
 
@@ -330,6 +333,11 @@ void draw_rect(int left, int top, int width, int height, const float color[4]);
 // renderer manages (11-17 a second in level 1), and that gap is the performance story. R2_FPS=0 hides it.
 float overlay_fps();
 void surface_size(int* w, int* h);  // RL-NX: swapchain pixels (the - menu centres its panel)
+// RL-NX (Stage202): the - menu's picture, RL-NX (Stage203) and the FPS counter's (pattern.cpp); render worker, inside the present pass
+enum { kPictureMenu = 0, kPictureFps = 1, kPictureBoot = 2 };  // RL-NX (Stage203)
+void menu_picture_changed(int which, int x0, int y0, int x1, int y1);  // this part of it is new
+void menu_picture_draw(int which, const uint32_t* pixels, int w, int h, int left, int top);
+void menu_picture_release(int which);                       // the menu is closed: gives its memory back
 bool overlay_fps_enabled();
 void overlay_fps_set(bool on);  // RL-NX: the - menu's FRAME RATE row
 

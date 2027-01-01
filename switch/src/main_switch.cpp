@@ -16,6 +16,7 @@
 #include <zlib.h>    // RL-NX (Stage133): crc32 for initial_cache.bin verification
 #include <zstd.h>    // RL-NX (Stage133): streaming zstd extraction of initial_cache.bin
 
+#include "menu_font.h"  // RL-NX (Stage204)
 #include "settings_repair.h" // RL-NX (Stage187): missing or zeroed speed rows in settings.cfg
 #include "hd_auto.h"       // RL-NX (Stage179): HD TEXTURES on by itself when a pack is there
 #include "hw/musyx_dsp.h"  // rt::audio::init (the MusyX/DSP interface this file provides)
@@ -496,6 +497,7 @@ int main(int argc, char** argv) {
     }
     banner("disc: %s", disc.c_str());
     if (!rt::discOpen(disc)) rt::fatal("cannot open the disc image %s", disc.c_str());
+    rlnx::menu_font::loadFromDisc();  // RL-NX (Stage204): the game's own fonts for the loading screen and the - menu
 
     rt::Ctx* boot = nullptr;
     rt::threadsInit(boot);
